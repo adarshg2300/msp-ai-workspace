@@ -3,13 +3,17 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import {
-  AlertTriangle,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   FolderGit2,
   GitBranch,
   Lock,
   Plus,
   Trash2,
+  Webhook,
   X,
   XCircle,
 } from 'lucide-react';
@@ -32,17 +36,30 @@ export function ProjectsView() {
   const { state, tenantProjects, createDemoProject, refreshProdStatus } = useWorkspace();
   const isProd = state.appMode === 'prod';
   const defaultOwner = state.prodConfig.githubOrg || 'adarshg2300';
+  const defaultJiraUrl = state.prodConfig.jiraSiteUrl || 'https://guptaag0018.atlassian.net';
 
   const [selectedId, setSelectedId] = useState<string>(tenantProjects[0]?.id ?? '');
   const [contextTab, setContextTab] = useState<
     'claudeMd' | 'architectureSummary' | 'businessRules' | 'testingGuide' | 'lessonsLearned'
   >('claudeMd');
   const [modalOpen, setModalOpen] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Full multi-project form inputs
+  // Clean Expand/Collapse panels on project detail so UI stays crisp
+  const [openSections, setOpenSections] = useState({
+    webhooks: true,
+    readiness: false,
+    context: false,
+  });
+
+  // Full multi-project form inputs (including per-project integrations!)
   const [newName, setNewName] = useState('');
   const [newKey, setNewKey] = useState('');
   const [newRepo, setNewRepo] = useState('');
+  const [newJiraUrl, setNewJiraUrl] = useState('');
+  const [newGhSecret, setNewGhSecret] = useState('');
+  const [newJiraSecret, setNewJiraSecret] = useState('');
+  const [newAiProvider, setNewAiProvider] = useState<'inherit' | 'gemini' | 'groq' | 'anthropic'>('inherit');
   const [newStack, setNewStack] = useState('TypeScript, Next.js, PostgreSQL');
   const [newTicketSys, setNewTicketSys] = useState<'Jira' | 'Azure DevOps' | 'Linear'>('Jira');
   const [newOverview, setNewOverview] = useState('');
@@ -52,11 +69,25 @@ export function ProjectsView() {
   const [newMaxFiles, setNewMaxFiles] = useState(25);
   const [newMaxLines, setNewMaxLines] = useState(800);
   const [newCoveragePct, setNewCoveragePct] = useState(80);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const selectedProject = tenantProjects.find((p) => p.id === selectedId) ?? tenantProjects[0];
+
+  const origin =
+    typeof window !== 'undefined' && window.location.origin
+      ? window.location.origin
+      : 'https://msp-ai-workspace.onrender.com';
+
+  const copyValue = (id: string, val: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(val).catch(() => {});
+    }
+    setCopiedKey(id);
+    setTimeout(() => setCopiedKey(null), 1500);
+  };
 
   const getReadinessScore = (p: Project) => {
     const values = Object.values(p.readiness);
@@ -68,6 +99,10 @@ export function ProjectsView() {
     setNewName('');
     setNewKey('');
     setNewRepo('');
+    setNewJiraUrl('');
+    setNewGhSecret('');
+    setNewJiraSecret('');
+    setNewAiProvider('inherit');
     setNewOverview('');
     setNewBusinessRules('');
     setNewTestCmd('npm run typecheck && npm test');
@@ -75,6 +110,7 @@ export function ProjectsView() {
     setNewMaxFiles(25);
     setNewMaxLines(800);
     setNewCoveragePct(80);
+    setAdvancedOpen(false);
     setFormError(null);
   };
 
@@ -127,7 +163,15 @@ export function ProjectsView() {
       shadowMode: !newAutoMerge,
     };
 
-    // PRODUCTION MODE: Save permanently to Cloud Neon PostgreSQL
+    const integrationConfig = {
+      githubRepo: fullRepoName,
+      githubWebhookSecret: newGhSecret.trim() || undefined,
+      jiraSiteUrl: newJiraUrl.trim() || undefined,
+      jiraProjectKey: cleanKey,
+      jiraWebhookSecret: newJiraSecret.trim() || undefined,
+      aiProvider: newAiProvider,
+    };
+
     if (isProd) {
       setSaving(true);
       try {
@@ -143,6 +187,7 @@ export function ProjectsView() {
             repoFullName: fullRepoName,
             readiness,
             workflowSettings,
+            integrationConfig,
             contextDocs,
           }),
         });
@@ -165,7 +210,6 @@ export function ProjectsView() {
       return;
     }
 
-    // DEMO MODE: Local workspace state
     const res = createDemoProject({
       key: cleanKey,
       name: newName.trim(),
@@ -204,9 +248,7 @@ export function ProjectsView() {
       });
       if (res.ok) {
         await refreshProdStatus();
-        if (selectedId === project.id) {
-          setSelectedId('');
-        }
+        if (selectedId === project.id) setSelectedId('');
       }
     } finally {
       setDeletingId(null);
@@ -222,7 +264,7 @@ export function ProjectsView() {
           </h1>
           <p className="text-xs text-ink-500">
             {isProd
-              ? 'Create and manage multiple production projects directly in PostgreSQL.'
+              ? 'Each project has its own repository, Jira/ticket integration, dedicated webhook URLs, and rules.'
               : 'Inspect repository connections, technology stacks, context completeness, and readiness gates.'}
           </p>
         </div>
@@ -230,9 +272,8 @@ export function ProjectsView() {
           type="button"
           onClick={() => {
             setFormError(null);
-            if (!newRepo && isProd && defaultOwner) {
-              setNewRepo(`${defaultOwner}/`);
-            }
+            if (!newRepo && isProd && defaultOwner) setNewRepo(`${defaultOwner}/`);
+            if (!newJiraUrl && isProd && defaultJiraUrl) setNewJiraUrl(defaultJiraUrl);
             setModalOpen(true);
           }}
           className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-neutral-800"
@@ -252,7 +293,7 @@ export function ProjectsView() {
             No {isProd ? 'production ' : ''}projects added yet
           </h2>
           <p className="mx-auto mt-1 max-w-md text-xs text-neutral-500">
-            Add your repository, Jira/Linear project key, tech stack, and workflow rules to start delivering tickets.
+            Add your project with its own GitHub repository and Jira key — dedicated webhooks will be generated automatically.
           </p>
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <button
@@ -263,16 +304,16 @@ export function ProjectsView() {
               <Plus className="h-3.5 w-3.5" /> Add Project
             </button>
             <Link
-              href="/integrations"
+              href="/guide"
               className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-4 py-2 text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
             >
-              View Live Integrations
+              Open Setup Guide
             </Link>
           </div>
         </div>
       )}
 
-      {/* Project Cards Grid */}
+      {/* Project Selector Cards */}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         {tenantProjects.map((project) => {
           const score = getReadinessScore(project);
@@ -303,7 +344,7 @@ export function ProjectsView() {
                   {isProd
                     ? fullyReady
                       ? 'Active'
-                      : 'Setup Incomplete'
+                      : 'Setup Pending'
                     : fullyReady
                     ? 'Ready (Demo)'
                     : 'Config Incomplete'}
@@ -343,13 +384,19 @@ export function ProjectsView() {
         })}
       </div>
 
-      {/* Selected Project Detail */}
+      {/* Selected Project Detail — Clean Summary + Expand/Collapse Panels */}
       {selectedProject && (
-        <div className="grid gap-6 xl:grid-cols-12">
-          <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-card xl:col-span-7">
+        <div className="space-y-4">
+          {/* Top Overview Card */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card">
             <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-200 pb-4">
               <div>
-                <h2 className="text-base font-extrabold text-ink-900">{selectedProject.name}</h2>
+                <div className="flex items-center gap-2">
+                  <span className="rounded bg-ink-900 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-400">
+                    {selectedProject.key}
+                  </span>
+                  <h2 className="text-base font-extrabold text-ink-900">{selectedProject.name}</h2>
+                </div>
                 <p className="mt-1 text-xs text-ink-600">{selectedProject.description}</p>
               </div>
               <div className="flex items-center gap-2">
@@ -363,8 +410,7 @@ export function ProjectsView() {
                     type="button"
                     disabled={deletingId === selectedProject.id}
                     onClick={() => handleDeleteProdProject(selectedProject)}
-                    title="Delete project from PostgreSQL"
-                    className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                     {deletingId === selectedProject.id ? 'Deleting...' : 'Delete'}
@@ -373,158 +419,302 @@ export function ProjectsView() {
               </div>
             </div>
 
-            <div>
-              <h3 className="text-xs font-bold uppercase tracking-wide text-ink-500">
-                Connected Repositories
-              </h3>
-              <div className="mt-2 space-y-2.5">
-                {selectedProject.repositories.map((repo) => (
-                  <div
-                    key={repo.id}
-                    className="rounded-lg border border-slate-200 bg-surface-50 p-3.5 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 font-mono font-bold text-ink-900">
-                        <FolderGit2 className="h-4 w-4 text-blue-600" />
-                        {repo.fullName}
-                      </div>
-                      <ConnectionPill state={repo.connectionState} isProd={isProd} />
-                    </div>
-                    <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-ink-600">
-                      <span className="inline-flex items-center gap-1 font-mono">
-                        <GitBranch className="h-3 w-3 text-emerald-600" /> AI Target:{' '}
-                        <strong>{repo.defaultBranch}</strong>
-                      </span>
-                      <span className="inline-flex items-center gap-1 font-mono">
-                        <Lock className="h-3 w-3 text-red-600" /> Protected:{' '}
-                        {repo.protectedBranches.join(', ')}
-                      </span>
-                      <span>Synced: {formatDateTime(repo.lastSyncedAt)}</span>
-                    </div>
-                    {repo.activeModuleLocks.length > 0 && (
-                      <div className="mt-2 rounded bg-amber-50 px-2 py-1 font-mono text-[10px] text-amber-900">
-                        Active Module Leases:{' '}
-                        {repo.activeModuleLocks.map((l) => `${l.module} (${l.ticketKey})`).join(', ')}
-                      </div>
-                    )}
-                  </div>
-                ))}
+            <div className="mt-4 grid gap-3 sm:grid-cols-4">
+              <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
+                <div className="text-ink-500">Repository</div>
+                <div className="mt-0.5 truncate font-mono font-bold text-ink-900">
+                  {selectedProject.integrationConfig?.githubRepo ||
+                    selectedProject.repositories[0]?.fullName ||
+                    'Not set'}
+                </div>
               </div>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="rounded-lg border border-slate-200 p-3 text-xs">
+              <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
                 <div className="text-ink-500">Diff Budget</div>
                 <div className="mt-0.5 font-mono font-bold text-ink-900">
                   {selectedProject.workflowSettings.diffBudgetFiles} files /{' '}
                   {selectedProject.workflowSettings.diffBudgetLines} lines
                 </div>
               </div>
-              <div className="rounded-lg border border-slate-200 p-3 text-xs">
-                <div className="text-ink-500">Coverage Threshold</div>
+              <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
+                <div className="text-ink-500">Coverage Floor</div>
                 <div className="mt-0.5 font-mono font-bold text-ink-900">
-                  {Math.round(selectedProject.workflowSettings.coverageThreshold * 100)}% changed lines
+                  {Math.round(selectedProject.workflowSettings.coverageThreshold * 100)}%
                 </div>
               </div>
-              <div className="rounded-lg border border-slate-200 p-3 text-xs">
+              <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
                 <div className="text-ink-500">Merge Policy</div>
                 <div className="mt-0.5 font-bold text-ink-900">
                   {selectedProject.workflowSettings.autoMergeToDevelop
-                    ? 'Auto-merge to develop'
-                    : 'Manual PR merge'}
+                    ? 'Auto → develop'
+                    : 'Manual PR'}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Project Readiness Checklist */}
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card xl:col-span-5">
-            <h3 className="text-sm font-bold text-ink-900">Project Readiness</h3>
-            <p className="mt-0.5 text-xs text-ink-500">
-              Context and branch safety status for {selectedProject.name}.
-            </p>
-
-            {getReadinessScore(selectedProject).done < READINESS_LABELS.length && !isProd && (
-              <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <span>
-                  <strong>Incomplete Setup:</strong> Add architecture docs, business rules, or ADRs to reach 100%.
+          {/* Expandable Panel 1: Dedicated Per-Project Webhooks & Repos */}
+          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card">
+            <button
+              type="button"
+              onClick={() => setOpenSections((s) => ({ ...s, webhooks: !s.webhooks }))}
+              className="flex w-full items-center justify-between px-5 py-3.5 text-left hover:bg-surface-50/70"
+            >
+              <div className="flex items-center gap-2">
+                {openSections.webhooks ? (
+                  <ChevronDown className="h-4 w-4 text-ink-500" />
+                ) : (
+                  <ChevronRight className="h-4 w-4 text-ink-500" />
+                )}
+                <Webhook className="h-4 w-4 text-blue-600" />
+                <span className="text-sm font-extrabold text-ink-900">
+                  Dedicated Webhooks &amp; Repository ({selectedProject.key})
                 </span>
               </div>
-            )}
+              <span className="font-mono text-[11px] font-semibold text-emerald-700">
+                develop-only · master protected
+              </span>
+            </button>
 
-            <div className="mt-4 space-y-2">
-              {READINESS_LABELS.map((item) => {
-                const ok = selectedProject.readiness[item.key];
-                return (
-                  <div
-                    key={item.key}
-                    className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs ${
-                      ok ? 'border-emerald-200 bg-emerald-50/40' : 'border-slate-200 bg-slate-50/60'
-                    }`}
-                  >
-                    <span className="font-medium text-ink-900">{item.label}</span>
-                    {ok ? (
-                      <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Ready
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 font-semibold text-slate-500">
-                        <XCircle className="h-3.5 w-3.5" /> Optional
-                      </span>
-                    )}
+            {openSections.webhooks && (
+              <div className="space-y-3 border-t border-slate-100 p-5 text-xs">
+                {isProd && (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-ink-900">GitHub Webhook URL</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyValue(
+                              'proj-gh-url',
+                              `${origin}/api/webhooks/github?project=${encodeURIComponent(selectedProject.key)}`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 hover:underline"
+                        >
+                          {copiedKey === 'proj-gh-url' ? (
+                            <><Check className="h-3 w-3 text-emerald-600" /> Copied</>
+                          ) : (
+                            <><Copy className="h-3 w-3" /> Copy</>
+                          )}
+                        </button>
+                      </div>
+                      <div className="mt-1 break-all font-mono text-[11px] text-blue-700">
+                        {`${origin}/api/webhooks/github?project=${encodeURIComponent(selectedProject.key)}`}
+                      </div>
+                      {selectedProject.integrationConfig?.githubWebhookSecret && (
+                        <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2">
+                          <span className="font-mono text-[10px] text-ink-600">
+                            Secret: {selectedProject.integrationConfig.githubWebhookSecret.slice(0, 12)}••••
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyValue(
+                                'proj-gh-sec',
+                                selectedProject.integrationConfig!.githubWebhookSecret
+                              )
+                            }
+                            className="text-[10px] font-bold text-blue-700 hover:underline"
+                          >
+                            {copiedKey === 'proj-gh-sec' ? 'Copied!' : 'Copy Secret'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-ink-900">
+                          {selectedProject.ticketSystem} Webhook URL
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyValue(
+                              'proj-jira-url',
+                              `${origin}/api/webhooks/jira?project=${encodeURIComponent(selectedProject.key)}`
+                            )
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 hover:underline"
+                        >
+                          {copiedKey === 'proj-jira-url' ? (
+                            <><Check className="h-3 w-3 text-emerald-600" /> Copied</>
+                          ) : (
+                            <><Copy className="h-3 w-3" /> Copy</>
+                          )}
+                        </button>
+                      </div>
+                      <div className="mt-1 break-all font-mono text-[11px] text-blue-700">
+                        {`${origin}/api/webhooks/jira?project=${encodeURIComponent(selectedProject.key)}`}
+                      </div>
+                      {selectedProject.integrationConfig?.jiraWebhookSecret && (
+                        <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2">
+                          <span className="font-mono text-[10px] text-ink-600">
+                            Secret: {selectedProject.integrationConfig.jiraWebhookSecret.slice(0, 12)}••••
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyValue(
+                                'proj-jira-sec',
+                                selectedProject.integrationConfig!.jiraWebhookSecret
+                              )
+                            }
+                            className="text-[10px] font-bold text-blue-700 hover:underline"
+                          >
+                            {copiedKey === 'proj-jira-sec' ? 'Copied!' : 'Copy Secret'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                );
-              })}
-            </div>
+                )}
+
+                {selectedProject.repositories.map((repo) => (
+                  <div
+                    key={repo.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white p-3"
+                  >
+                    <div className="flex items-center gap-2 font-mono font-bold text-ink-900">
+                      <FolderGit2 className="h-4 w-4 text-blue-600" />
+                      {repo.fullName}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-ink-600">
+                      <span className="inline-flex items-center gap-1 font-mono">
+                        <GitBranch className="h-3 w-3 text-emerald-600" /> Target: <strong>{repo.defaultBranch}</strong>
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-mono">
+                        <Lock className="h-3 w-3 text-red-600" /> Protected: {repo.protectedBranches.join(', ')}
+                      </span>
+                      <span>Synced: {formatDateTime(repo.lastSyncedAt)}</span>
+                    </div>
+                  </div>
+                ))}
+
+                {isProd && (
+                  <div className="flex justify-end">
+                    <Link
+                      href="/integrations"
+                      className="text-[11px] font-bold text-blue-700 hover:underline"
+                    >
+                      Edit repo / Jira URL / secrets in Integrations →
+                    </Link>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* Project Context Docs */}
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card xl:col-span-12">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
-              <div>
-                <h3 className="text-sm font-extrabold text-ink-900">
-                  Project Context — {selectedProject.name}
-                </h3>
-                <p className="text-xs text-ink-500">
-                  Isolated rules and instructions loaded by agents when working on this project.
-                </p>
+          {/* Expandable Panel 2: Project Readiness Checklist */}
+          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card">
+            <button
+              type="button"
+              onClick={() => setOpenSections((s) => ({ ...s, readiness: !s.readiness }))}
+              className="flex w-full items-center justify-between px-5 py-3.5 text-left hover:bg-surface-50/70"
+            >
+              <div className="flex items-center gap-2">
+                {openSections.readiness ? (
+                  <ChevronDown className="h-4 w-4 text-ink-500" />
+                ) : (
+                  <ChevronRight className="h-4 w-4 text-ink-500" />
+                )}
+                <span className="text-sm font-extrabold text-ink-900">
+                  Project Readiness Checklist
+                </span>
               </div>
-              <div className="flex flex-wrap gap-1">
-                {(
-                  [
-                    { id: 'claudeMd', label: 'CLAUDE.md' },
-                    { id: 'architectureSummary', label: 'Architecture' },
-                    { id: 'businessRules', label: 'Business Rules' },
-                    { id: 'testingGuide', label: 'Testing Guide' },
-                    { id: 'lessonsLearned', label: 'Lessons' },
-                  ] as const
-                ).map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setContextTab(t.id)}
-                    className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-bold transition ${
-                      contextTab === t.id
-                        ? 'bg-ink-900 text-amber-400'
-                        : 'border border-slate-200 bg-surface-50 text-ink-700 hover:bg-surface-100'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-            </div>
+              <span className="font-mono text-xs font-bold text-ink-700">
+                {getReadinessScore(selectedProject).done}/{READINESS_LABELS.length} ready
+              </span>
+            </button>
 
-            <pre className="mt-3 whitespace-pre-wrap rounded-lg bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100">
-              {selectedProject.contextPreview?.[contextTab] ??
-                `# ${selectedProject.name} (${selectedProject.key})\n- Stack: ${selectedProject.techStack.join(', ')}\n- Target Branch: develop (master protected)\n- Add custom rules when creating or updating this project.`}
-            </pre>
+            {openSections.readiness && (
+              <div className="grid gap-2 border-t border-slate-100 p-5 sm:grid-cols-2">
+                {READINESS_LABELS.map((item) => {
+                  const ok = selectedProject.readiness[item.key];
+                  return (
+                    <div
+                      key={item.key}
+                      className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs ${
+                        ok ? 'border-emerald-200 bg-emerald-50/40' : 'border-slate-200 bg-slate-50/60'
+                      }`}
+                    >
+                      <span className="font-medium text-ink-900">{item.label}</span>
+                      {ok ? (
+                        <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Ready
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 font-semibold text-slate-500">
+                          <XCircle className="h-3.5 w-3.5" /> Optional
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Expandable Panel 3: Project Context Docs */}
+          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card">
+            <button
+              type="button"
+              onClick={() => setOpenSections((s) => ({ ...s, context: !s.context }))}
+              className="flex w-full items-center justify-between px-5 py-3.5 text-left hover:bg-surface-50/70"
+            >
+              <div className="flex items-center gap-2">
+                {openSections.context ? (
+                  <ChevronDown className="h-4 w-4 text-ink-500" />
+                ) : (
+                  <ChevronRight className="h-4 w-4 text-ink-500" />
+                )}
+                <span className="text-sm font-extrabold text-ink-900">
+                  Project Context &amp; Rules (CLAUDE.md / Architecture / Testing)
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold text-ink-500">
+                {openSections.context ? 'Hide' : 'Expand'}
+              </span>
+            </button>
+
+            {openSections.context && (
+              <div className="border-t border-slate-100 p-5">
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      { id: 'claudeMd', label: 'CLAUDE.md' },
+                      { id: 'architectureSummary', label: 'Architecture' },
+                      { id: 'businessRules', label: 'Business Rules' },
+                      { id: 'testingGuide', label: 'Testing Guide' },
+                      { id: 'lessonsLearned', label: 'Lessons' },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setContextTab(t.id)}
+                      className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-bold transition ${
+                        contextTab === t.id
+                          ? 'bg-ink-900 text-amber-400'
+                          : 'border border-slate-200 bg-surface-50 text-ink-700 hover:bg-surface-100'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <pre className="mt-3 whitespace-pre-wrap rounded-lg bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100">
+                  {selectedProject.contextPreview?.[contextTab] ??
+                    `# ${selectedProject.name} (${selectedProject.key})\n- Stack: ${selectedProject.techStack.join(', ')}\n- Target Branch: develop (master protected)`}
+                </pre>
+              </div>
+            )}
           </div>
         </div>
       )}
 
-      {/* Add Project Modal (Persists to PostgreSQL in Prod Mode!) */}
+      {/* Add Project Modal (With Per-Project Integration Fields + Collapsible Advanced Rules) */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-elevated">
@@ -535,7 +725,7 @@ export function ProjectsView() {
                 </h2>
                 <p className="text-[11px] text-ink-500">
                   {isProd
-                    ? 'Saves directly to your PostgreSQL database. You can add as many projects as you need.'
+                    ? 'Har project ke liye apna alag GitHub repo, Jira site & dedicated webhook URL auto-generate hoga.'
                     : 'Creates an isolated demo project in local workspace storage.'}
                 </p>
               </div>
@@ -558,7 +748,7 @@ export function ProjectsView() {
                   type="text"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
-                  placeholder="e.g., My AI Project or Billing API"
+                  placeholder="e.g., My AI Project or Payments API"
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
@@ -603,6 +793,21 @@ export function ProjectsView() {
                 />
               </div>
 
+              {isProd && (
+                <div>
+                  <label className="block font-bold text-ink-800">
+                    Project Jira Site URL (optional — defaults to global site)
+                  </label>
+                  <input
+                    type="url"
+                    value={newJiraUrl}
+                    onChange={(e) => setNewJiraUrl(e.target.value)}
+                    placeholder={defaultJiraUrl}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
+                  />
+                </div>
+              )}
+
               <div>
                 <label className="block font-bold text-ink-800">Tech Stack (comma separated)</label>
                 <input
@@ -614,81 +819,133 @@ export function ProjectsView() {
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="block font-bold text-ink-800">Max Files</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={200}
-                    value={newMaxFiles}
-                    onChange={(e) => setNewMaxFiles(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-ink-800">Max Lines</label>
-                  <input
-                    type="number"
-                    min={50}
-                    max={5000}
-                    value={newMaxLines}
-                    onChange={(e) => setNewMaxLines(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-ink-800">Coverage %</label>
-                  <input
-                    type="number"
-                    min={10}
-                    max={100}
-                    value={newCoveragePct}
-                    onChange={(e) => setNewCoveragePct(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-                  />
-                </div>
-              </div>
+              {/* Collapsible Advanced: Custom Webhook Secrets, Diff Budget, Context Rules */}
+              <div className="rounded-lg border border-slate-200 bg-surface-50">
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOpen((v) => !v)}
+                  className="flex w-full items-center justify-between px-3 py-2 text-left font-bold text-ink-800"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {advancedOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    Advanced Settings (Custom Webhook Secrets, Diff Budget, Rules)
+                  </span>
+                  <span className="text-[10px] font-medium text-ink-500">Optional</span>
+                </button>
 
-              <label className="flex items-center gap-2 rounded-lg border border-slate-200 bg-surface-50 px-3 py-2 font-medium text-ink-800">
-                <input
-                  type="checkbox"
-                  checked={newAutoMerge}
-                  onChange={(e) => setNewAutoMerge(e.target.checked)}
-                />
-                Allow autonomous merge into <code className="font-mono font-bold">develop</code> (master always protected)
-              </label>
+                {advancedOpen && (
+                  <div className="space-y-3 border-t border-slate-200 bg-white p-3">
+                    {isProd && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block font-semibold text-ink-700">
+                            GitHub Webhook Secret
+                          </label>
+                          <input
+                            type="text"
+                            value={newGhSecret}
+                            onChange={(e) => setNewGhSecret(e.target.value)}
+                            placeholder="Auto-generated if empty"
+                            className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-ink-700">
+                            Jira Webhook Secret
+                          </label>
+                          <input
+                            type="text"
+                            value={newJiraSecret}
+                            onChange={(e) => setNewJiraSecret(e.target.value)}
+                            placeholder="Auto-generated if empty"
+                            className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                          />
+                        </div>
+                      </div>
+                    )}
 
-              <div>
-                <label className="block font-bold text-ink-800">Project Overview &amp; Architecture</label>
-                <textarea
-                  rows={2}
-                  value={newOverview}
-                  onChange={(e) => setNewOverview(e.target.value)}
-                  placeholder="Briefly describe what this project does and its architecture..."
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="block font-semibold text-ink-700">Max Files</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          value={newMaxFiles}
+                          onChange={(e) => setNewMaxFiles(Number(e.target.value))}
+                          className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-ink-700">Max Lines</label>
+                        <input
+                          type="number"
+                          min={50}
+                          max={5000}
+                          value={newMaxLines}
+                          onChange={(e) => setNewMaxLines(Number(e.target.value))}
+                          className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-ink-700">Coverage %</label>
+                        <input
+                          type="number"
+                          min={10}
+                          max={100}
+                          value={newCoveragePct}
+                          onChange={(e) => setNewCoveragePct(Number(e.target.value))}
+                          className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                        />
+                      </div>
+                    </div>
 
-              <div>
-                <label className="block font-bold text-ink-800">Business Rules &amp; Constraints</label>
-                <textarea
-                  rows={2}
-                  value={newBusinessRules}
-                  onChange={(e) => setNewBusinessRules(e.target.value)}
-                  placeholder="Key business rules, API contracts, security rules..."
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-                />
-              </div>
+                    <label className="flex items-center gap-2 font-medium text-ink-800">
+                      <input
+                        type="checkbox"
+                        checked={newAutoMerge}
+                        onChange={(e) => setNewAutoMerge(e.target.checked)}
+                      />
+                      Allow autonomous merge into <code className="font-mono font-bold">develop</code>
+                    </label>
 
-              <div>
-                <label className="block font-bold text-ink-800">Build &amp; Test Command</label>
-                <input
-                  type="text"
-                  value={newTestCmd}
-                  onChange={(e) => setNewTestCmd(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
-                />
+                    <div>
+                      <label className="block font-semibold text-ink-700">Overview &amp; Architecture</label>
+                      <textarea
+                        rows={2}
+                        value={newOverview}
+                        onChange={(e) => setNewOverview(e.target.value)}
+                        placeholder="Briefly describe architecture & modules..."
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-ink-700">Business Rules</label>
+                      <textarea
+                        rows={2}
+                        value={newBusinessRules}
+                        onChange={(e) => setNewBusinessRules(e.target.value)}
+                        placeholder="Key constraints & security rules..."
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-ink-700">Build &amp; Test Command</label>
+                      <input
+                        type="text"
+                        value={newTestCmd}
+                        onChange={(e) => setNewTestCmd(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-2">

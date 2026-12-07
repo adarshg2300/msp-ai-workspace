@@ -1,25 +1,43 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import {
   AlertTriangle,
   Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Database,
+  Eye,
+  EyeOff,
+  FolderGit2,
   GitBranch,
+  Pencil,
   Plug,
+  Plus,
   RefreshCw,
+  Save,
   ShieldCheck,
   Ticket,
   Webhook,
   XCircle,
 } from 'lucide-react';
-import type { IntegrationConnectionState } from '@/domain/models/types';
+import type { IntegrationConnectionState, ProjectIntegrationConfig } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
 import { WebhookSimulator } from '@/components/integrations/WebhookSimulator';
+
+interface LiveProjectSummary {
+  id: string;
+  projectKey: string;
+  name: string;
+  ticketSystem: string;
+  ticketSystemState: string;
+  integrationConfig: ProjectIntegrationConfig;
+}
 
 interface LiveProdStatus {
   database: {
@@ -38,19 +56,13 @@ interface LiveProdStatus {
     jiraSiteUrl: string;
     jiraConnected: boolean;
     jiraWebhookConfigured: boolean;
-    records: Array<{
-      provider: string;
-      name: string;
-      connectionState: string;
-      webhookHealth: string;
-      lastSyncAt: string | null;
-    }>;
   };
   counts: {
     projects: number;
     tickets: number;
     events: number;
   };
+  projects: LiveProjectSummary[];
   events: Array<{
     id: string;
     level: string;
@@ -67,6 +79,16 @@ export function IntegrationsView() {
   const [loadingLive, setLoadingLive] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  // Accordion expand/collapse state per project + activity section
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [activityExpanded, setActivityExpanded] = useState(true);
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+
+  // Inline per-project integration editing
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState<Partial<ProjectIntegrationConfig>>({});
+  const [savingEdit, setSavingEdit] = useState(false);
+
   const fetchLiveStatus = useCallback(async () => {
     setLoadingLive(true);
     try {
@@ -74,7 +96,14 @@ export function IntegrationsView() {
       if (res.ok) {
         const json = await res.json();
         if (json?.ok && json?.data) {
-          setLiveStatus(json.data as LiveProdStatus);
+          const data = json.data as LiveProdStatus;
+          setLiveStatus(data);
+          // Expand the first project by default so user sees its dedicated webhooks cleanly
+          if (data.projects?.length > 0) {
+            setExpandedProjects((prev) =>
+              Object.keys(prev).length > 0 ? prev : { [data.projects[0].id]: true }
+            );
+          }
         }
       }
       await refreshProdStatus();
@@ -89,7 +118,7 @@ export function IntegrationsView() {
     }
   }, [state.appMode, fetchLiveStatus]);
 
-  const copyUrl = (id: string, value: string) => {
+  const copyText = (id: string, value: string) => {
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
       navigator.clipboard.writeText(value).catch(() => {});
     }
@@ -97,114 +126,65 @@ export function IntegrationsView() {
     setTimeout(() => setCopiedId(null), 1500);
   };
 
+  const toggleProjectExpand = (id: string) => {
+    setExpandedProjects((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const startEditProject = (proj: LiveProjectSummary) => {
+    setEditingProjectId(proj.id);
+    setEditForm({ ...proj.integrationConfig });
+    setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
+  };
+
+  const saveEditProject = async (projectId: string) => {
+    setSavingEdit(true);
+    try {
+      const res = await fetch(`/api/prod/projects/${encodeURIComponent(projectId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ integrationConfig: editForm }),
+      });
+      if (res.ok) {
+        setEditingProjectId(null);
+        await fetchLiveStatus();
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   // =========================================================================
-  // PRODUCTION MODE — Clean, Real Live Connections & Webhooks Only
+  // PRODUCTION MODE — Shared Infra + Per-Project Expandable Integrations & Webhooks
   // =========================================================================
   if (state.appMode === 'prod') {
     const origin =
       typeof window !== 'undefined' && window.location.origin
         ? window.location.origin
         : 'https://msp-ai-workspace.onrender.com';
-    const githubWebhookUrl = `${origin}/api/webhooks/github`;
-    const jiraWebhookUrl = `${origin}/api/webhooks/jira`;
 
     const live = liveStatus?.liveIntegrations;
     const db = liveStatus?.database;
-    const ghRecord = live?.records.find((r) => r.provider === 'github');
-    const jiraRecord = live?.records.find((r) => r.provider === 'jira');
-
-    const connectedCards = [
-      {
-        id: 'postgres',
-        title: 'PostgreSQL 16 Database',
-        subtitle: 'Neon Cloud · Primary State & Audit Store',
-        connected: Boolean(db?.connected),
-        badge: db?.connected ? `Connected (${db.latencyMs ?? 0}ms)` : 'Disconnected',
-        icon: Database,
-        details: [
-          { label: 'Engine', value: db?.mode === 'postgresql' ? 'PostgreSQL 16 (SSL)' : 'Memory Fallback' },
-          { label: 'Active Projects', value: String(liveStatus?.counts.projects ?? 0) },
-          { label: 'Live Tickets', value: String(liveStatus?.counts.tickets ?? 0) },
-        ],
-        webhookUrl: null as string | null,
-      },
-      {
-        id: 'ai',
-        title: 'AI Model Engine',
-        subtitle: 'Free-Tier / Cost-Capped Agent Runtime',
-        connected: Boolean(live?.aiConfigured),
-        badge: live?.aiConfigured ? 'Connected' : 'Not Configured',
-        icon: Bot,
-        details: [
-          { label: 'Provider', value: (live?.aiProvider || 'none').toUpperCase() },
-          { label: 'Model', value: live?.aiModel || 'Not set' },
-          { label: 'Budget Hard-Stop', value: 'Active' },
-        ],
-        webhookUrl: null as string | null,
-      },
-      {
-        id: 'github',
-        title: 'GitHub Repository & Webhook',
-        subtitle: 'Source Control · develop-only AI Guardrail',
-        connected: Boolean(live?.githubConnected),
-        badge: live?.githubConnected ? 'Connected' : 'Not Connected',
-        icon: GitBranch,
-        details: [
-          {
-            label: 'Repository',
-            value: live?.githubConnected ? `${live.githubOrg}/${live.githubRepo}` : 'Not set',
-          },
-          {
-            label: 'Webhook Security',
-            value: live?.githubWebhookConfigured ? 'HMAC-SHA256 Active' : 'Secret Missing',
-          },
-          {
-            label: 'Last Sync',
-            value: ghRecord?.lastSyncAt ? formatDateTime(ghRecord.lastSyncAt) : 'Active',
-          },
-        ],
-        webhookUrl: githubWebhookUrl,
-      },
-      {
-        id: 'jira',
-        title: 'Jira Cloud & Webhook',
-        subtitle: 'Issue Intake · Auto-Sync to PostgreSQL',
-        connected: Boolean(live?.jiraConnected),
-        badge: live?.jiraConnected ? 'Connected' : 'Not Connected',
-        icon: Ticket,
-        details: [
-          { label: 'Site URL', value: live?.jiraSiteUrl || 'Not set' },
-          {
-            label: 'Webhook Security',
-            value: live?.jiraWebhookConfigured ? 'HMAC-SHA256 Active' : 'Secret Missing',
-          },
-          {
-            label: 'Last Sync',
-            value: jiraRecord?.lastSyncAt ? formatDateTime(jiraRecord.lastSyncAt) : 'Active',
-          },
-        ],
-        webhookUrl: jiraWebhookUrl,
-      },
-    ];
-
-    const connectedCount = connectedCards.filter((c) => c.connected).length;
+    const prodProjects = liveStatus?.projects ?? [];
 
     return (
       <div className="space-y-6">
+        {/* Clean Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-extrabold tracking-tight text-ink-900">
-              Connected Services &amp; Live Webhooks
+              Integrations &amp; Per-Project Webhooks
             </h1>
             <p className="text-xs text-ink-500">
-              Live production status of your connected database, AI engine, GitHub, and Jira webhooks.
+              Har project ka apna alag GitHub repo, Jira site, aur dedicated Webhook URL + secret configure kar sakte ho.
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">
-              <ShieldCheck className="h-4 w-4 text-emerald-600" />
-              {connectedCount}/4 Live Connected
-            </span>
+            <Link
+              href="/projects"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Project
+            </Link>
             <button
               type="button"
               onClick={fetchLiveStatus}
@@ -217,139 +197,459 @@ export function IntegrationsView() {
           </div>
         </div>
 
-        {/* 4 Live Production Integration Cards */}
+        {/* Section 1: Shared Platform Infrastructure (Compact 2-Column) */}
         <div className="grid gap-4 md:grid-cols-2">
-          {connectedCards.map((card) => {
-            const Icon = card.icon;
-            return (
-              <div
-                key={card.id}
-                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 shadow-card"
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white p-4 shadow-card">
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700">
+                <Database className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="text-sm font-extrabold text-ink-900">PostgreSQL 16 (Neon Cloud)</div>
+                <div className="text-[11px] text-ink-500">
+                  {liveStatus?.counts.projects ?? 0} project(s) · {liveStatus?.counts.tickets ?? 0} live ticket(s)
+                </div>
+              </div>
+            </div>
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                db?.connected
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  : 'border-slate-200 bg-slate-100 text-slate-600'
+              }`}
+            >
+              <CheckCircle2 className="h-3 w-3" />
+              {db?.connected ? `Connected (${db.latencyMs ?? 0}ms)` : 'Checking...'}
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white p-4 shadow-card">
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700">
+                <Bot className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="text-sm font-extrabold text-ink-900">
+                  AI Engine · {(live?.aiProvider || 'gemini').toUpperCase()}
+                </div>
+                <div className="font-mono text-[11px] text-ink-500">
+                  {live?.aiModel || 'gemini-3.5-flash-lite'} · Budget Hard-Stop ON
+                </div>
+              </div>
+            </div>
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                live?.aiConfigured
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  : 'border-amber-200 bg-amber-50 text-amber-800'
+              }`}
+            >
+              <ShieldCheck className="h-3 w-3" />
+              {live?.aiConfigured ? 'Live Connected' : 'Not Configured'}
+            </span>
+          </div>
+        </div>
+
+        {/* Section 2: Per-Project Expandable Integrations & Dedicated Webhooks */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-extrabold text-ink-900">
+                Per-Project Integrations &amp; Dedicated Webhooks ({prodProjects.length})
+              </h2>
+              <p className="text-[11px] text-ink-500">
+                Click any project row to expand its dedicated GitHub/Jira webhook URLs, secrets, and settings.
+              </p>
+            </div>
+            {prodProjects.length > 1 && (
+              <div className="flex items-center gap-2 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandedProjects(
+                      Object.fromEntries(prodProjects.map((p) => [p.id, true]))
+                    )
+                  }
+                  className="text-blue-700 hover:underline"
+                >
+                  Expand All
+                </button>
+                <span className="text-slate-300">|</span>
+                <button
+                  type="button"
+                  onClick={() => setExpandedProjects({})}
+                  className="text-ink-600 hover:underline"
+                >
+                  Collapse All
+                </button>
+              </div>
+            )}
+          </div>
+
+          {prodProjects.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center">
+              <FolderGit2 className="mx-auto h-7 w-7 text-slate-400" />
+              <p className="mt-2 text-xs font-semibold text-ink-700">
+                No production projects yet. Create a project to generate its dedicated GitHub &amp; Jira webhooks.
+              </p>
+              <Link
+                href="/projects"
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-neutral-800"
               >
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <div
-                        className={`flex h-9 w-9 items-center justify-center rounded-lg ${
-                          card.connected
-                            ? 'bg-emerald-50 text-emerald-700'
-                            : 'bg-slate-100 text-slate-500'
-                        }`}
+                <Plus className="h-3.5 w-3.5" /> Add First Project
+              </Link>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {prodProjects.map((proj) => {
+                const isOpen = Boolean(expandedProjects[proj.id]);
+                const isEditing = editingProjectId === proj.id;
+                const cfg = proj.integrationConfig;
+                const ghUrl = `${origin}/api/webhooks/github?project=${encodeURIComponent(proj.projectKey)}`;
+                const jiraUrl = `${origin}/api/webhooks/jira?project=${encodeURIComponent(proj.projectKey)}`;
+                const ghSecretKey = `${proj.id}-gh`;
+                const jiraSecretKey = `${proj.id}-jira`;
+
+                return (
+                  <div
+                    key={proj.id}
+                    className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card"
+                  >
+                    {/* Accordion Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 hover:bg-surface-50/70">
+                      <button
+                        type="button"
+                        onClick={() => toggleProjectExpand(proj.id)}
+                        className="flex flex-1 items-center gap-3 text-left"
                       >
-                        <Icon className="h-4 w-4" />
-                      </div>
-                      <div>
-                        <h2 className="text-sm font-extrabold text-ink-900">{card.title}</h2>
-                        <span className="text-[11px] text-ink-500">{card.subtitle}</span>
-                      </div>
-                    </div>
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold ${
-                        card.connected
-                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                          : 'border-slate-200 bg-slate-100 text-slate-600'
-                      }`}
-                    >
-                      {card.connected ? (
-                        <CheckCircle2 className="h-3 w-3" />
-                      ) : (
-                        <XCircle className="h-3 w-3" />
-                      )}
-                      {card.badge}
-                    </span>
-                  </div>
-
-                  <div className="mt-4 space-y-1.5 rounded-lg border border-slate-100 bg-surface-50 p-3 text-xs">
-                    {card.details.map((row) => (
-                      <div key={row.label} className="flex items-center justify-between gap-2">
-                        <span className="text-ink-500">{row.label}</span>
-                        <span className="truncate font-mono font-semibold text-ink-900">
-                          {row.value}
+                        {isOpen ? (
+                          <ChevronDown className="h-4 w-4 shrink-0 text-ink-500" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4 shrink-0 text-ink-500" />
+                        )}
+                        <span className="rounded bg-ink-900 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-400">
+                          {proj.projectKey}
                         </span>
-                      </div>
-                    ))}
-                  </div>
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-extrabold text-ink-900">
+                            {proj.name}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-ink-500">
+                            {cfg.githubRepo || 'No repo set'} · {cfg.jiraSiteUrl || 'No Jira URL set'}
+                          </div>
+                        </div>
+                      </button>
 
-                  {card.webhookUrl && (
-                    <div className="mt-3 rounded-lg border border-slate-200 bg-white p-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-ink-700">
-                          <Webhook className="h-3.5 w-3.5 text-blue-600" />
-                          Live Webhook Endpoint
+                      <div className="flex items-center gap-2">
+                        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                          <Webhook className="h-3 w-3" /> Isolated Webhooks
                         </span>
                         <button
                           type="button"
-                          onClick={() => copyUrl(card.id, card.webhookUrl!)}
-                          className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[10px] font-bold text-ink-700 hover:bg-surface-50"
+                          onClick={() => startEditProject(proj)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-ink-700 hover:bg-surface-50"
                         >
-                          {copiedId === card.id ? (
-                            <>
-                              <Check className="h-3 w-3 text-emerald-600" /> Copied
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3 w-3" /> Copy URL
-                            </>
-                          )}
+                          <Pencil className="h-3 w-3" /> Edit
                         </button>
                       </div>
-                      <div className="mt-1 break-all font-mono text-[11px] text-blue-700">
-                        {card.webhookUrl}
-                      </div>
                     </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+
+                    {/* Accordion Expanded Body */}
+                    {isOpen && (
+                      <div className="border-t border-slate-100 bg-surface-50/40 p-4">
+                        {isEditing ? (
+                          <div className="space-y-3 rounded-lg border border-blue-200 bg-white p-4 text-xs">
+                            <div className="font-bold text-ink-900">
+                              Edit Dedicated Integrations for {proj.projectKey}
+                            </div>
+                            <div className="grid gap-3 md:grid-cols-2">
+                              <div>
+                                <label className="block font-semibold text-ink-700">
+                                  GitHub Repository (owner/repo)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editForm.githubRepo ?? ''}
+                                  onChange={(e) =>
+                                    setEditForm((f) => ({ ...f, githubRepo: e.target.value }))
+                                  }
+                                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="block font-semibold text-ink-700">
+                                  GitHub Webhook Secret
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editForm.githubWebhookSecret ?? ''}
+                                  onChange={(e) =>
+                                    setEditForm((f) => ({ ...f, githubWebhookSecret: e.target.value }))
+                                  }
+                                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="block font-semibold text-ink-700">
+                                  Jira Site URL
+                                </label>
+                                <input
+                                  type="url"
+                                  value={editForm.jiraSiteUrl ?? ''}
+                                  onChange={(e) =>
+                                    setEditForm((f) => ({ ...f, jiraSiteUrl: e.target.value }))
+                                  }
+                                  placeholder="https://your-site.atlassian.net"
+                                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="block font-semibold text-ink-700">
+                                  Jira Webhook Secret
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editForm.jiraWebhookSecret ?? ''}
+                                  onChange={(e) =>
+                                    setEditForm((f) => ({ ...f, jiraWebhookSecret: e.target.value }))
+                                  }
+                                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                                />
+                              </div>
+                            </div>
+                            <div className="flex justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => setEditingProjectId(null)}
+                                className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingEdit}
+                                onClick={() => saveEditProject(proj.id)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-neutral-900 px-3.5 py-1.5 font-bold text-white hover:bg-neutral-800 disabled:opacity-50"
+                              >
+                                <Save className="h-3.5 w-3.5" />
+                                {savingEdit ? 'Saving...' : 'Save to PostgreSQL'}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="grid gap-4 md:grid-cols-2">
+                            {/* GitHub Webhook Card for this Project */}
+                            <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs">
+                              <div className="flex items-center justify-between">
+                                <span className="inline-flex items-center gap-1.5 font-bold text-ink-900">
+                                  <GitBranch className="h-3.5 w-3.5 text-emerald-600" />
+                                  GitHub Webhook ({proj.projectKey})
+                                </span>
+                                <span className="font-mono text-[10px] font-semibold text-emerald-700">
+                                  HMAC-SHA256
+                                </span>
+                              </div>
+                              <div className="mt-2 text-[11px] text-ink-600">
+                                Repo: <span className="font-mono font-bold text-ink-900">{cfg.githubRepo || 'Not configured'}</span>
+                              </div>
+
+                              <div className="mt-2.5 rounded border border-slate-200 bg-surface-50 p-2">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[10px] font-bold uppercase text-ink-500">Payload URL</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => copyText(`${proj.id}-gh-url`, ghUrl)}
+                                    className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 hover:underline"
+                                  >
+                                    {copiedId === `${proj.id}-gh-url` ? (
+                                      <><Check className="h-3 w-3 text-emerald-600" /> Copied</>
+                                    ) : (
+                                      <><Copy className="h-3 w-3" /> Copy</>
+                                    )}
+                                  </button>
+                                </div>
+                                <div className="mt-0.5 break-all font-mono text-[11px] text-blue-700">{ghUrl}</div>
+                              </div>
+
+                              <div className="mt-2 rounded border border-slate-200 bg-surface-50 p-2">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[10px] font-bold uppercase text-ink-500">Webhook Secret</span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setRevealedSecrets((s) => ({ ...s, [ghSecretKey]: !s[ghSecretKey] }))
+                                      }
+                                      className="text-ink-500 hover:text-ink-900"
+                                      aria-label="Toggle secret visibility"
+                                    >
+                                      {revealedSecrets[ghSecretKey] ? (
+                                        <EyeOff className="h-3 w-3" />
+                                      ) : (
+                                        <Eye className="h-3 w-3" />
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyText(ghSecretKey, cfg.githubWebhookSecret)}
+                                      className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 hover:underline"
+                                    >
+                                      {copiedId === ghSecretKey ? (
+                                        <><Check className="h-3 w-3 text-emerald-600" /> Copied</>
+                                      ) : (
+                                        <><Copy className="h-3 w-3" /> Copy</>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="mt-0.5 break-all font-mono text-[11px] text-ink-800">
+                                  {revealedSecrets[ghSecretKey]
+                                    ? cfg.githubWebhookSecret
+                                    : `${cfg.githubWebhookSecret.slice(0, 12)}••••••••••••`}
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Jira Webhook Card for this Project */}
+                            <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs">
+                              <div className="flex items-center justify-between">
+                                <span className="inline-flex items-center gap-1.5 font-bold text-ink-900">
+                                  <Ticket className="h-3.5 w-3.5 text-blue-600" />
+                                  {proj.ticketSystem} Webhook ({proj.projectKey})
+                                </span>
+                                <span className="font-mono text-[10px] font-semibold text-blue-700">
+                                  JQL: project = {cfg.jiraProjectKey || proj.projectKey}
+                                </span>
+                              </div>
+                              <div className="mt-2 text-[11px] text-ink-600">
+                                Site: <span className="font-mono font-bold text-ink-900">{cfg.jiraSiteUrl || 'Global Jira Site'}</span>
+                              </div>
+
+                              <div className="mt-2.5 rounded border border-slate-200 bg-surface-50 p-2">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[10px] font-bold uppercase text-ink-500">Webhook URL</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => copyText(`${proj.id}-jira-url`, jiraUrl)}
+                                    className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 hover:underline"
+                                  >
+                                    {copiedId === `${proj.id}-jira-url` ? (
+                                      <><Check className="h-3 w-3 text-emerald-600" /> Copied</>
+                                    ) : (
+                                      <><Copy className="h-3 w-3" /> Copy</>
+                                    )}
+                                  </button>
+                                </div>
+                                <div className="mt-0.5 break-all font-mono text-[11px] text-blue-700">{jiraUrl}</div>
+                              </div>
+
+                              <div className="mt-2 rounded border border-slate-200 bg-surface-50 p-2">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-[10px] font-bold uppercase text-ink-500">Webhook Secret</span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setRevealedSecrets((s) => ({ ...s, [jiraSecretKey]: !s[jiraSecretKey] }))
+                                      }
+                                      className="text-ink-500 hover:text-ink-900"
+                                      aria-label="Toggle secret visibility"
+                                    >
+                                      {revealedSecrets[jiraSecretKey] ? (
+                                        <EyeOff className="h-3 w-3" />
+                                      ) : (
+                                        <Eye className="h-3 w-3" />
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyText(jiraSecretKey, cfg.jiraWebhookSecret)}
+                                      className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 hover:underline"
+                                    >
+                                      {copiedId === jiraSecretKey ? (
+                                        <><Check className="h-3 w-3 text-emerald-600" /> Copied</>
+                                      ) : (
+                                        <><Copy className="h-3 w-3" /> Copy</>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                                <div className="mt-0.5 break-all font-mono text-[11px] text-ink-800">
+                                  {revealedSecrets[jiraSecretKey]
+                                    ? cfg.jiraWebhookSecret
+                                    : `${cfg.jiraWebhookSecret.slice(0, 12)}••••••••••••`}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
-        {/* Recent Live Events from Neon PostgreSQL */}
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <div>
-              <h2 className="text-sm font-extrabold text-ink-900">Recent Live Webhook &amp; System Activity</h2>
-              <p className="text-[11px] text-ink-500">
-                Real-time events persisted in your PostgreSQL database.
-              </p>
+        {/* Section 3: Collapsible Live Webhook Activity Feed */}
+        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card">
+          <button
+            type="button"
+            onClick={() => setActivityExpanded((v) => !v)}
+            className="flex w-full items-center justify-between px-5 py-3.5 text-left hover:bg-surface-50/70"
+          >
+            <div className="flex items-center gap-2">
+              {activityExpanded ? (
+                <ChevronDown className="h-4 w-4 text-ink-500" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-ink-500" />
+              )}
+              <span className="text-sm font-extrabold text-ink-900">
+                Recent Live Webhook &amp; System Activity
+              </span>
             </div>
             <span className="font-mono text-[11px] font-semibold text-ink-500">
               {liveStatus?.events.length ?? 0} event(s)
             </span>
-          </div>
+          </button>
 
-          {!liveStatus || liveStatus.events.length === 0 ? (
-            <p className="py-6 text-center text-xs text-ink-500">
-              No webhook events yet. Create an issue in Jira or open a PR on GitHub to see live events here.
-            </p>
-          ) : (
-            <div className="mt-3 divide-y divide-slate-100">
-              {liveStatus.events.slice(0, 8).map((ev) => (
-                <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                        ev.level === 'SUCCESS'
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : ev.level === 'BLOCKED' || ev.level === 'ERROR'
-                          ? 'bg-red-50 text-red-700'
-                          : 'bg-blue-50 text-blue-700'
-                      }`}
-                    >
-                      {ev.level}
-                    </span>
-                    {ev.ticketKey && (
-                      <span className="rounded bg-ink-900 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-400">
-                        {ev.ticketKey}
+          {activityExpanded && (
+            <div className="border-t border-slate-100 px-5 pb-4">
+              {!liveStatus || liveStatus.events.length === 0 ? (
+                <p className="py-5 text-center text-xs text-ink-500">
+                  No webhook events yet. Trigger a GitHub push/PR or create a Jira ticket to see live events.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {liveStatus.events.slice(0, 10).map((ev) => (
+                    <div key={ev.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                            ev.level === 'SUCCESS'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : ev.level === 'BLOCKED' || ev.level === 'ERROR'
+                              ? 'bg-red-50 text-red-700'
+                              : 'bg-blue-50 text-blue-700'
+                          }`}
+                        >
+                          {ev.level}
+                        </span>
+                        {ev.ticketKey && (
+                          <span className="rounded bg-ink-900 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-400">
+                            {ev.ticketKey}
+                          </span>
+                        )}
+                        <span className="text-ink-800">{ev.summary}</span>
+                      </div>
+                      <span className="font-mono text-[11px] text-ink-500">
+                        {formatDateTime(ev.createdAt)}
                       </span>
-                    )}
-                    <span className="text-ink-800">{ev.summary}</span>
-                  </div>
-                  <span className="font-mono text-[11px] text-ink-500">
-                    {formatDateTime(ev.createdAt)}
-                  </span>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              )}
             </div>
           )}
         </div>
@@ -358,7 +658,7 @@ export function IntegrationsView() {
   }
 
   // =========================================================================
-  // DEMO MODE — Unchanged interactive simulator for local demo exploration
+  // DEMO MODE — Unchanged interactive simulator
   // =========================================================================
   const categories = ['ALL', 'Ticket System', 'Git Host', 'Notifications', 'AI Runtime', 'Security & Storage'];
   const items = state.integrations.filter(
@@ -381,10 +681,8 @@ export function IntegrationsView() {
         </span>
       </div>
 
-      {/* Interactive Webhook Gateway Simulator */}
       <WebhookSimulator />
 
-      {/* Category Pills */}
       <div className="flex flex-wrap gap-1.5">
         {categories.map((cat) => (
           <button
@@ -402,7 +700,6 @@ export function IntegrationsView() {
         ))}
       </div>
 
-      {/* Integration Grid */}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {items.map((item) => {
           const isConnected = item.connectionState === 'Connected (demo)';

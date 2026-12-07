@@ -1,20 +1,24 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   ArrowRight,
   BookOpen,
+  Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
   Copy,
+  Database,
   ExternalLink,
+  FolderGit2,
   FolderPlus,
   GitBranch,
   KeyRound,
-  Layers,
-  Lock,
   Terminal,
   Webhook,
 } from 'lucide-react';
@@ -25,10 +29,9 @@ const CLAUDE_MD_TEMPLATE = `# CLAUDE.md — Project Constitution (Loaded by All 
 Describe your application purpose, core domain, and primary services in 4–6 lines.
 
 ## Tech Stack & Commands
-- Language / Framework: TypeScript / Next.js (or Python / FastAPI, Kotlin / Android)
-- Lint & Typecheck: npm run lint && npm run typecheck
+- Language / Framework: TypeScript / Next.js / PostgreSQL
+- Lint & Typecheck: npm run typecheck
 - Unit Tests: npm test
-- E2E Tests: npm run test:e2e
 
 ## Branching & PR Rules
 - Always branch ai/<TICKET-KEY>-<slug> from the latest develop branch.
@@ -37,11 +40,9 @@ Describe your application purpose, core domain, and primary services in 4–6 li
 
 ## Never Do
 - Never weaken or delete existing tests to make the suite pass.
-- Never edit .github/workflows/**, infra/**, CODEOWNERS, or .env files.
-- Never run database migrations or production deployments autonomously.`;
+- Never edit .github/workflows/**, infra/**, CODEOWNERS, or .env files.`;
 
-const SETTINGS_JSON_TEMPLATE = `// .claude/settings.json — Enforced inside every Agent sandbox
-{
+const SETTINGS_JSON_TEMPLATE = `{
   "permissions": {
     "deny": [
       "Bash(git push --force:*)",
@@ -49,8 +50,6 @@ const SETTINGS_JSON_TEMPLATE = `// .claude/settings.json — Enforced inside eve
       "Bash(git push origin master:*)",
       "Bash(git push origin main:*)",
       "Bash(git checkout master:*)",
-      "Bash(curl:*)",
-      "Bash(wget:*)",
       "Read(./.env*)",
       "Read(./secrets/**)",
       "Edit(./.github/workflows/**)",
@@ -66,27 +65,64 @@ const SETTINGS_JSON_TEMPLATE = `// .claude/settings.json — Enforced inside eve
   }
 }`;
 
-const ENV_TEMPLATE = `# Production Platform Environment (Inject per-tenant secrets from HashiCorp Vault)
-ANTHROPIC_API_KEY=sk-ant-***              # From console.anthropic.com -> API Keys
-TEMPORAL_ADDRESS=temporal.internal:7233   # Temporal Cloud or self-hosted Helm
-POSTGRES_DSN=postgresql://.../msp_runs    # Stores ticket_runs, contracts (JSONB), module_locks
-S3_AUDIT_BUCKET=s3://msp-audit-prod       # 1-year immutable transcripts, diffs & test logs
+const ENV_TEMPLATE = `# MSP AI WORKSPACE — Free-Tier Environment Template
+APP_PORT=3000
+MSP_API_KEY=msp_api_change_me
 
-# Jira Service Account (msp-ai-bot: Browse, Comment, Transition — NO admin/delete)
-JIRA_BASE_URL=https://your-org.atlassian.net
-JIRA_WEBHOOK_SECRET=whsec_***             # Shared HMAC secret verified by FastAPI Gateway
+# PostgreSQL 16 (Neon Free Cloud or Local Docker)
+DATABASE_URL=postgresql://user:pass@ep-xxxx-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require
+PGSSLMODE=require
 
-# GitHub (4 Separate GitHub Apps — 1h short-lived installation tokens)
-GITHUB_APP_DEVELOPER_ID=***               # Contents write on ai/* only, PR write
-GITHUB_APP_TESTER_ID=***                  # Checks write (ai/test-verification), Contents read
-GITHUB_APP_REVIEWER_ID=***                # Pull request reviews write, Contents read
-GITHUB_APP_MERGER_ID=***                  # Merge into develop ONLY (no master bypass)`;
+# Free AI Engine (gemini | groq | anthropic | none)
+AI_PROVIDER=gemini
+GEMINI_API_KEY=AIza...
+GEMINI_MODEL=gemini-3.5-flash-lite
+
+# Strict Cost Guardrails
+MONTHLY_BUDGET_USD=10.00
+PER_TICKET_LIMIT_USD=0.50
+BUDGET_HARD_STOP=true
+
+# Default GitHub & Jira Credentials (Per-project overrides configured in /projects & /integrations)
+GITHUB_ORG=your-username
+GITHUB_REPO=your-repo
+GITHUB_TOKEN=github_pat_...
+GITHUB_WEBHOOK_SECRET=whsec_gh_...
+JIRA_BASE_URL=https://your-site.atlassian.net
+JIRA_EMAIL=you@example.com
+JIRA_API_TOKEN=ATATT...
+JIRA_WEBHOOK_SECRET=whsec_jira_...`;
+
+const STEP_IDS = ['step1', 'step2', 'step3', 'step4', 'step5', 'step6', 'step7'] as const;
+type StepId = (typeof STEP_IDS)[number];
 
 export function SetupGuideView() {
   const router = useRouter();
-  const { state, setAppMode, updateProdConfig, createDemoProject } = useWorkspace();
+  const { state, tenantProjects, setAppMode, updateProdConfig, createDemoProject } = useWorkspace();
   const cfg = state.prodConfig;
+  const isProd = state.appMode === 'prod';
 
+  // Selected project for dynamic per-project webhook URLs (?project=KEY)
+  const [selectedProjectKey, setSelectedProjectKey] = useState<string>(
+    tenantProjects[0]?.key || cfg.jiraProjectKey || 'KAN'
+  );
+  const activeProject = useMemo(
+    () => tenantProjects.find((p) => p.key === selectedProjectKey) ?? tenantProjects[0],
+    [tenantProjects, selectedProjectKey]
+  );
+
+  // Clean Expand/Collapse Accordion state (only Step 1 expanded initially unless in quick setup)
+  const [expanded, setExpanded] = useState<Record<StepId, boolean>>({
+    step1: true,
+    step2: true,
+    step3: false,
+    step4: true,
+    step5: true,
+    step6: false,
+    step7: false,
+  });
+
+  // Quick interactive credential inputs (also preserves E2E onboarding flow)
   const [claudeKeyInput, setClaudeKeyInput] = useState('');
   const [githubOrg, setGithubOrg] = useState(cfg.githubOrg || '');
   const [githubRepo, setGithubRepo] = useState(cfg.githubRepo || '');
@@ -94,17 +130,65 @@ export function SetupGuideView() {
   const [jiraKey, setJiraKey] = useState(cfg.jiraProjectKey || '');
   const [projectStack, setProjectStack] = useState('TypeScript, Next.js, PostgreSQL');
   const [projectOverview, setProjectOverview] = useState('');
-  const [projectRules, setProjectRules] = useState('');
   const [templateTab, setTemplateTab] = useState<'claude' | 'settings' | 'env'>('claude');
-  const [copiedTab, setCopiedTab] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const origin =
+    typeof window !== 'undefined' && window.location.origin
+      ? window.location.origin
+      : 'https://msp-ai-workspace.onrender.com';
+
+  const effectiveProjectKey = (activeProject?.key || selectedProjectKey || 'KAN').toUpperCase();
+  const perProjectGithubWebhook = `${origin}/api/webhooks/github?project=${encodeURIComponent(effectiveProjectKey)}`;
+  const perProjectJiraWebhook = `${origin}/api/webhooks/jira?project=${encodeURIComponent(effectiveProjectKey)}`;
+  const perProjectGhSecret =
+    activeProject?.integrationConfig?.githubWebhookSecret || 'whsec_gh_<project>_secret';
+  const perProjectJiraSecret =
+    activeProject?.integrationConfig?.jiraWebhookSecret || 'whsec_jira_<project>_secret';
 
   const readinessItems = [
-    { label: 'Claude Model Provider Key', done: cfg.claudeKeyConfigured },
-    { label: 'GitHub Repository & 4 Apps', done: Boolean(cfg.githubOrg && cfg.githubRepo && cfg.githubAppsInstalled) },
+    { label: 'AI Model Engine', done: cfg.claudeKeyConfigured },
+    { label: 'GitHub Repository & Token', done: Boolean(cfg.githubOrg && cfg.githubRepo && cfg.githubAppsInstalled) },
     { label: 'Master Branch Protection', done: cfg.masterProtectionVerified },
-    { label: 'Jira Project & Webhook', done: Boolean(cfg.jiraSiteUrl && cfg.jiraProjectKey && cfg.jiraWebhookConfigured) },
+    { label: 'Jira Cloud & Webhook', done: Boolean(cfg.jiraSiteUrl && cfg.jiraProjectKey && cfg.jiraWebhookConfigured) },
   ];
   const readyCount = readinessItems.filter((r) => r.done).length;
+
+  const toggleStep = (id: StepId) => {
+    setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const expandAll = () => {
+    setExpanded({
+      step1: true,
+      step2: true,
+      step3: true,
+      step4: true,
+      step5: true,
+      step6: true,
+      step7: true,
+    });
+  };
+
+  const collapseAll = () => {
+    setExpanded({
+      step1: false,
+      step2: false,
+      step3: false,
+      step4: false,
+      step5: false,
+      step6: false,
+      step7: false,
+    });
+  };
+
+  const copyText = (id: string, value: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(value).catch(() => {});
+    }
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1500);
+  };
 
   const handleSaveClaude = (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,7 +196,7 @@ export function SetupGuideView() {
     const masked =
       cleaned.length > 8
         ? `${cleaned.slice(0, 7)}••••••${cleaned.slice(-4)}`
-        : 'sk-ant-••••••configured';
+        : 'configured';
     updateProdConfig({
       claudeKeyConfigured: true,
       claudeKeyMasked: masked,
@@ -148,15 +232,15 @@ export function SetupGuideView() {
     const overview =
       projectOverview.trim() ||
       `Production project ${orgName}/${repoName} connected in Prod Setup Mode.`;
-    const rules =
-      projectRules.trim() ||
-      'Follow CLAUDE.md coding standards, enforce tenant isolation, and target develop branch only.';
 
     const res = createDemoProject({
       key,
       name: `${repoName} (Real Setup)`,
       description: overview,
-      techStack: projectStack.split(',').map((s) => s.trim()).filter(Boolean),
+      techStack: projectStack
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
       ticketSystem: 'Jira',
       ticketSystemState: 'Connected (demo)',
       repositories: [
@@ -191,25 +275,17 @@ export function SetupGuideView() {
       },
       environment: 'prod',
       contextPreview: {
-        claudeMd: `# CLAUDE.md — ${orgName}/${repoName}\n- Overview: ${overview}\n- Stack: ${projectStack}\n- Jira Project: ${key} (${jiraUrl || 'https://your-org.atlassian.net'})\n- Model Provider: ${cfg.claudeProvider}\n- Branching: ai/<TICKET>-<slug> -> develop ONLY (master protected).`,
+        claudeMd: `# CLAUDE.md — ${orgName}/${repoName}\n- Overview: ${overview}\n- Stack: ${projectStack}\n- Jira Project: ${key}\n- Branching: ai/<TICKET>-<slug> -> develop ONLY (master protected).`,
         architectureSummary: overview,
-        businessRules: rules,
-        testingGuide: 'Run project unit, integration, and E2E test suites inside isolated Testcontainers before A4 Code Review.',
-        lessonsLearned: 'Onboarded via Setup Guide — recurring findings will be added here via human-approved PRs.',
+        businessRules: 'Target develop only; enforce tenant isolation and diff budgets.',
+        testingGuide: 'Run unit, integration, and E2E tests before code review.',
+        lessonsLearned: 'Onboarded via Setup Guide.',
       },
     });
     if (res.ok) {
       setAppMode('prod');
       router.push('/projects');
     }
-  };
-
-  const copyText = (key: string, value: string) => {
-    if (typeof navigator !== 'undefined' && navigator.clipboard) {
-      navigator.clipboard.writeText(value).catch(() => {});
-    }
-    setCopiedTab(key);
-    setTimeout(() => setCopiedTab(null), 1500);
   };
 
   const activeTemplate =
@@ -220,403 +296,689 @@ export function SetupGuideView() {
       : ENV_TEMPLATE;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-8">
-      {/* Header */}
-      <div className="flex flex-col justify-between gap-4 border-b border-neutral-200 pb-6 sm:flex-row sm:items-end">
+    <div className="mx-auto max-w-5xl space-y-6">
+      {/* Clean Header + Readiness + Expand/Collapse Controls */}
+      <div className="flex flex-col justify-between gap-4 border-b border-neutral-200 pb-5 sm:flex-row sm:items-end">
         <div>
           <div className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 bg-white px-3 py-1 text-[11px] font-semibold text-neutral-700">
             <BookOpen className="h-3.5 w-3.5 text-blue-600" />
-            Setup &amp; Connection Guide
+            Step-by-Step Setup Guide (100% Free Stack)
           </div>
           <h1 className="mt-2.5 text-2xl font-bold tracking-tight text-neutral-900">
-            How to Connect Jira, GitHub &amp; Claude — and Run Your Own Project
+            Complete Production &amp; Per-Project Setup Guide
           </h1>
-          <p className="mt-1.5 max-w-2xl text-sm text-neutral-600">
-            Follow this step-by-step guide to see exactly where to get each API key, how to configure webhooks &amp; branch protection, and how to onboard a real project.
+          <p className="mt-1 max-w-2xl text-xs text-neutral-600">
+            Click any step below to expand or collapse exact setup instructions, copyable per-project webhook URLs, and zero-billing configurations.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="rounded-lg border border-neutral-200 bg-white px-3 py-2 font-mono text-xs font-semibold text-neutral-800">
             Readiness: {readyCount}/4
           </span>
-          <Link
-            href="/workflow"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-4 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
+          <button
+            type="button"
+            onClick={expandAll}
+            className="rounded-lg border border-neutral-200 bg-white px-2.5 py-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-50"
           >
-            Open Live Pipeline <ArrowRight className="h-3.5 w-3.5" />
-          </Link>
+            Expand All
+          </button>
+          <button
+            type="button"
+            onClick={collapseAll}
+            className="rounded-lg border border-neutral-200 bg-white px-2.5 py-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-50"
+          >
+            Collapse All
+          </button>
         </div>
       </div>
 
-      {/* Section 1: Where to Get Keys & Connect (3 Clean Interactive Setup Cards) */}
-      <section className="space-y-4">
-        <div>
-          <h2 className="text-base font-bold text-neutral-900">
-            Part 1 — Where to Get Each Credential &amp; Connect It
-          </h2>
-          <p className="text-xs text-neutral-500">
-            In this browser app, keys are only masked and stored locally for setup verification — never sent to third-party servers. In production, store all tokens inside HashiCorp Vault.
-          </p>
+      {/* Live Status Strip + Project Context Selector */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-card">
+        <div className="flex flex-wrap items-center gap-2">
+          {readinessItems.map((item) => (
+            <span
+              key={item.label}
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
+                item.done
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  : 'border-slate-200 bg-slate-50 text-slate-600'
+              }`}
+            >
+              <CheckCircle2 className={`h-3.5 w-3.5 ${item.done ? 'text-emerald-600' : 'text-slate-400'}`} />
+              {item.label}
+            </span>
+          ))}
         </div>
 
-        <div className="grid gap-5 lg:grid-cols-3">
-          {/* Card 1: Claude / Anthropic */}
-          <form
-            onSubmit={handleSaveClaude}
-            className="flex flex-col justify-between rounded-xl border border-neutral-200 bg-white p-5"
-          >
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-neutral-900">
-                  <KeyRound className="h-4 w-4 text-violet-600" />
-                  1. Claude LLM (Anthropic)
-                </span>
-                {cfg.claudeKeyConfigured ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
-                    <CheckCircle2 className="h-3 w-3" /> Configured
-                  </span>
-                ) : (
-                  <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-[10px] font-medium text-neutral-500">
-                    Not set
-                  </span>
-                )}
-              </div>
+        {tenantProjects.length > 0 && (
+          <div className="flex items-center gap-2 text-xs">
+            <label htmlFor="guide-project-select" className="font-semibold text-ink-600">
+              Webhook URLs for project:
+            </label>
+            <select
+              id="guide-project-select"
+              value={effectiveProjectKey}
+              onChange={(e) => setSelectedProjectKey(e.target.value)}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs font-bold text-ink-900"
+            >
+              {tenantProjects.map((p) => (
+                <option key={p.id} value={p.key}>
+                  {p.key} — {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </div>
 
-              <div className="rounded-lg bg-neutral-50 p-3 text-xs text-neutral-700 space-y-1">
-                <div className="font-semibold text-neutral-900">Where to get it:</div>
-                <ol className="list-decimal space-y-1 pl-4 text-[11px]">
-                  <li>
-                    Go to <span className="font-mono font-semibold text-blue-700">console.anthropic.com</span>
-                  </li>
-                  <li>Open <strong>API Keys → Create Key</strong> (starts with <code>sk-ant-</code>).</li>
-                  <li>Or use <strong>AWS Bedrock / Google Vertex AI</strong> for client data residency.</li>
-                </ol>
-              </div>
+      {/* =================================================================== */}
+      {/* 7 CLEAN EXPANDABLE / COLLAPSIBLE SETUP STEPS                         */}
+      {/* =================================================================== */}
+      <div className="space-y-3">
+        {/* STEP 1: Create & Configure Multiple Projects */}
+        <AccordionStep
+          stepNumber={1}
+          title="Add Your Project(s) — Multiple Projects Supported"
+          subtitle="Har project ka apna alag GitHub repo, Jira key, diff budget, aur isolated webhooks"
+          badge={tenantProjects.length > 0 ? `${tenantProjects.length} Project(s)` : 'Start Here'}
+          badgeTone={tenantProjects.length > 0 ? 'green' : 'blue'}
+          icon={FolderGit2}
+          open={expanded.step1}
+          onToggle={() => toggleStep('step1')}
+        >
+          <div className="space-y-3 text-xs text-ink-700">
+            <p>
+              <strong>Projects</strong> page se tum jitne chaho utne alag-alag client ya personal projects add kar sakte ho — sab seedha tumhare <strong>PostgreSQL database</strong> me save hote hain.
+            </p>
+            <ol className="list-decimal space-y-1.5 pl-5">
+              <li>
+                Open{' '}
+                <Link href="/projects" className="font-bold text-blue-700 underline">
+                  Projects &amp; Repositories (/projects)
+                </Link>{' '}
+                aur <strong>Add Project</strong> button dabao.
+              </li>
+              <li>
+                <strong>Project Name</strong> (e.g. <code>Payments API</code>) aur unique <strong>Project / Jira Key</strong> (e.g. <code>PAY</code> ya <code>KAN</code>) daalo.
+              </li>
+              <li>
+                <strong>GitHub Repository</strong> me exact <code>owner/repo</code> daalo (e.g. <code>adarshg2300/payments-api</code>).
+              </li>
+              <li>
+                <em>Optional (Advanced):</em> Project-specific Jira Site URL, custom webhook secrets (blank chhodoge to unique secret auto-generate ho jayega), Diff Budget (max files/lines), Coverage %, aur <code>CLAUDE.md</code> business rules fill karo.
+              </li>
+              <li>
+                <strong>Save Project</strong> click karte hi us project ke liye <strong>unique GitHub &amp; Jira Webhook URLs</strong> automatically ready ho jaate hain!
+              </li>
+            </ol>
 
-              <div>
-                <label className="block text-[11px] font-semibold text-neutral-700">Model Provider</label>
-                <select
-                  value={cfg.claudeProvider}
-                  onChange={(e) =>
-                    updateProdConfig({
-                      claudeProvider: e.target.value as typeof cfg.claudeProvider,
-                    })
-                  }
-                  className="mt-1 w-full rounded-lg border border-neutral-200 bg-white px-2.5 py-2 text-xs font-medium"
-                >
-                  <option value="Anthropic API">Anthropic API (Default)</option>
-                  <option value="AWS Bedrock">Amazon Bedrock (AWS Clients)</option>
-                  <option value="Google Vertex AI">Google Vertex AI (GCP Clients)</option>
-                </select>
+            {/* Quick inline project bootstrap (preserves one-click onboarding workflow) */}
+            <div className="mt-3 rounded-lg border border-slate-200 bg-surface-50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-ink-900">Quick Project Bootstrap</div>
+                  <div className="text-[11px] text-ink-500">
+                    Ya seedha /projects page se full PostgreSQL form use karo.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="onboard-real-project-btn"
+                    onClick={handleOnboardRealProject}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-ink-900 hover:bg-slate-100"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" /> Quick Onboard
+                  </button>
+                  <Link
+                    href="/projects"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
+                  >
+                    Go to Projects <ArrowRight className="h-3.5 w-3.5" />
+                  </Link>
+                </div>
               </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-neutral-700">
-                  API Key (masked locally)
-                </label>
+              <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
                 <input
-                  type="password"
-                  value={claudeKeyInput}
-                  onChange={(e) => setClaudeKeyInput(e.target.value)}
-                  placeholder={cfg.claudeKeyMasked || 'sk-ant-api03-...'}
-                  className="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-2 font-mono text-xs"
+                  type="text"
+                  value={projectStack}
+                  onChange={(e) => setProjectStack(e.target.value)}
+                  placeholder="Tech stack (e.g., TypeScript, Next.js)"
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                />
+                <input
+                  type="text"
+                  value={projectOverview}
+                  onChange={(e) => setProjectOverview(e.target.value)}
+                  placeholder="Short project overview (optional)"
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                 />
               </div>
             </div>
-
-            <button
-              type="submit"
-              data-testid="save-prod-claude-btn"
-              className="mt-4 w-full rounded-lg bg-neutral-900 px-3 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
-            >
-              Save Claude Provider Setup
-            </button>
-          </form>
-
-          {/* Card 2: GitHub Apps */}
-          <form
-            onSubmit={handleSaveGitHub}
-            className="flex flex-col justify-between rounded-xl border border-neutral-200 bg-white p-5"
-          >
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-neutral-900">
-                  <GitBranch className="h-4 w-4 text-neutral-900" />
-                  2. GitHub Repo &amp; 4 Bot Apps
-                </span>
-                {cfg.githubAppsInstalled ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
-                    <CheckCircle2 className="h-3 w-3" /> Configured
-                  </span>
-                ) : (
-                  <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-[10px] font-medium text-neutral-500">
-                    Not set
-                  </span>
-                )}
-              </div>
-
-              <div className="rounded-lg bg-neutral-50 p-3 text-xs text-neutral-700 space-y-1">
-                <div className="font-semibold text-neutral-900">Where to create GitHub Apps:</div>
-                <ol className="list-decimal space-y-1 pl-4 text-[11px]">
-                  <li>
-                    Open <strong>GitHub Org → Settings → Developer settings → GitHub Apps</strong>.
-                  </li>
-                  <li>Create 4 separate apps: <code>msp-ai-developer</code> (push <code>ai/*</code>), <code>tester</code>, <code>reviewer</code>, <code>merger</code> (<code>develop</code> only).</li>
-                  <li>Add Ruleset on <code>master</code>: Require PR + human CODEOWNERS, zero bypass actors.</li>
-                </ol>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700">GitHub Org</label>
-                  <input
-                    type="text"
-                    required
-                    value={githubOrg}
-                    onChange={(e) => setGithubOrg(e.target.value)}
-                    placeholder="acme-corp"
-                    className="mt-1 w-full rounded-lg border border-neutral-200 px-2.5 py-2 font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700">Repository</label>
-                  <input
-                    type="text"
-                    required
-                    value={githubRepo}
-                    onChange={(e) => setGithubRepo(e.target.value)}
-                    placeholder="checkout-api"
-                    className="mt-1 w-full rounded-lg border border-neutral-200 px-2.5 py-2 font-mono text-xs"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              data-testid="save-prod-github-btn"
-              className="mt-4 w-full rounded-lg bg-neutral-900 px-3 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
-            >
-              Save GitHub Repo &amp; Protection
-            </button>
-          </form>
-
-          {/* Card 3: Jira Cloud & Webhook */}
-          <form
-            onSubmit={handleSaveJira}
-            className="flex flex-col justify-between rounded-xl border border-neutral-200 bg-white p-5"
-          >
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-neutral-900">
-                  <Webhook className="h-4 w-4 text-blue-600" />
-                  3. Jira Cloud &amp; Webhook
-                </span>
-                {cfg.jiraWebhookConfigured ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
-                    <CheckCircle2 className="h-3 w-3" /> Configured
-                  </span>
-                ) : (
-                  <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-[10px] font-medium text-neutral-500">
-                    Not set
-                  </span>
-                )}
-              </div>
-
-              <div className="rounded-lg bg-neutral-50 p-3 text-xs text-neutral-700 space-y-1">
-                <div className="font-semibold text-neutral-900">Where to set up Jira:</div>
-                <ol className="list-decimal space-y-1 pl-4 text-[11px]">
-                  <li>Create service user <code>msp-ai-bot</code> (Browse, Comment, Transition — no admin).</li>
-                  <li>Get API token at <span className="font-mono font-semibold text-blue-700">id.atlassian.com/manage-profile/security/api-tokens</span>.</li>
-                  <li>Go to <strong>Jira Settings → System → Webhooks</strong>, set URL <code>https://&lt;gateway&gt;/webhooks/jira/tenant</code> and JQL <code>labels = ai-eligible</code>.</li>
-                </ol>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2">
-                  <label className="block text-[11px] font-semibold text-neutral-700">Jira Site URL</label>
-                  <input
-                    type="text"
-                    required
-                    value={jiraUrl}
-                    onChange={(e) => setJiraUrl(e.target.value)}
-                    placeholder="https://org.atlassian.net"
-                    className="mt-1 w-full rounded-lg border border-neutral-200 px-2.5 py-2 font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-neutral-700">Key</label>
-                  <input
-                    type="text"
-                    required
-                    value={jiraKey}
-                    onChange={(e) => setJiraKey(e.target.value)}
-                    placeholder="MSP"
-                    className="mt-1 w-full rounded-lg border border-neutral-200 px-2.5 py-2 font-mono text-xs uppercase"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              data-testid="save-prod-jira-btn"
-              className="mt-4 w-full rounded-lg bg-neutral-900 px-3 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
-            >
-              Save Jira Webhook Setup
-            </button>
-          </form>
-        </div>
-      </section>
-
-      {/* Section 2: Onboard Your Real Project Directly */}
-      <section className="rounded-xl border border-neutral-200 bg-white p-6">
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-neutral-100 pb-4">
-          <div>
-            <h2 className="flex items-center gap-2 text-base font-bold text-neutral-900">
-              <FolderPlus className="h-4 w-4 text-emerald-600" />
-              Part 2 — Add Your Real Project &amp; Bootstrap Its Context
-            </h2>
-            <p className="mt-1 text-xs text-neutral-600">
-              Once your project is added with its overview &amp; business rules, all 5 independent agents automatically load that project&apos;s{' '}
-              <code className="font-mono">CLAUDE.md</code> context whenever you create or import a task for it.
-            </p>
           </div>
-          <Link href="/projects" className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:underline">
-            View Existing Projects <ExternalLink className="h-3 w-3" />
+        </AccordionStep>
+
+        {/* STEP 2: AI Engine (Free Tier First) */}
+        <AccordionStep
+          stepNumber={2}
+          title="Connect AI Model Engine (₹0 Free Tier — Gemini / Groq / Claude)"
+          subtitle="A1–A5 agents ko zero-cost free tier ya strict budget hard-stop ke saath connect karo"
+          badge={cfg.claudeKeyConfigured ? 'Connected' : 'Required'}
+          badgeTone={cfg.claudeKeyConfigured ? 'green' : 'amber'}
+          icon={Bot}
+          open={expanded.step2}
+          onToggle={() => toggleStep('step2')}
+        >
+          <div className="space-y-3 text-xs text-ink-700">
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3">
+                <div className="font-bold text-emerald-900">Option A: Google Gemini (₹0 Free)</div>
+                <p className="mt-1 text-[11px] text-ink-600">
+                  No credit card required. Best for free production &amp; testing.
+                </p>
+                <a
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-2 inline-flex items-center gap-1 font-bold text-blue-700 underline"
+                >
+                  Open Google AI Studio <ExternalLink className="h-3 w-3" />
+                </a>
+                <div className="mt-2 font-mono text-[10px] text-ink-700">
+                  AI_PROVIDER=gemini<br />
+                  GEMINI_MODEL=gemini-3.5-flash-lite
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
+                <div className="font-bold text-ink-900">Option B: Groq Cloud (₹0 Free)</div>
+                <p className="mt-1 text-[11px] text-ink-600">
+                  Ultra-fast free Llama 3.3 70B inference.
+                </p>
+                <a
+                  href="https://console.groq.com/keys"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-2 inline-flex items-center gap-1 font-bold text-blue-700 underline"
+                >
+                  Open Groq Console <ExternalLink className="h-3 w-3" />
+                </a>
+                <div className="mt-2 font-mono text-[10px] text-ink-700">
+                  AI_PROVIDER=groq<br />
+                  GROQ_API_KEY=gsk_...
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
+                <div className="font-bold text-ink-900">Option C: Anthropic Claude (Paid)</div>
+                <p className="mt-1 text-[11px] text-ink-600">
+                  Prompt caching enabled (up to 90% cheaper). Disable auto-reload!
+                </p>
+                <a
+                  href="https://console.anthropic.com"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-2 inline-flex items-center gap-1 font-bold text-blue-700 underline"
+                >
+                  Open Anthropic Console <ExternalLink className="h-3 w-3" />
+                </a>
+                <div className="mt-2 font-mono text-[10px] text-ink-700">
+                  AI_PROVIDER=anthropic<br />
+                  BUDGET_HARD_STOP=true
+                </div>
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveClaude} className="flex flex-wrap items-center gap-2 pt-1">
+              <KeyRound className="h-4 w-4 text-ink-500" />
+              <input
+                type="password"
+                value={claudeKeyInput}
+                onChange={(e) => setClaudeKeyInput(e.target.value)}
+                placeholder="sk-ant-api03-..."
+                className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
+              />
+              <button
+                type="submit"
+                data-testid="save-prod-claude-btn"
+                className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
+              >
+                {cfg.claudeKeyConfigured ? 'Update Key Status' : 'Verify AI Key'}
+              </button>
+              {cfg.claudeKeyConfigured && (
+                <span className="font-mono text-[11px] font-semibold text-emerald-700">
+                  Active: {cfg.claudeKeyMasked}
+                </span>
+              )}
+            </form>
+          </div>
+        </AccordionStep>
+
+        {/* STEP 3: Free Cloud PostgreSQL (Neon) */}
+        <AccordionStep
+          stepNumber={3}
+          title="Connect PostgreSQL 16 Database (Neon Free Cloud or Local Docker)"
+          subtitle="15 production tables with JSONB contracts, multi-tenant isolation, and develop-only DB guardrails"
+          badge="₹0 Free Tier"
+          badgeTone="green"
+          icon={Database}
+          open={expanded.step3}
+          onToggle={() => toggleStep('step3')}
+        >
+          <div className="space-y-3 text-xs text-ink-700">
+            <ol className="list-decimal space-y-1.5 pl-5">
+              <li>
+                Open{' '}
+                <a
+                  href="https://console.neon.tech"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-bold text-blue-700 underline"
+                >
+                  Neon Console <ExternalLink className="h-3 w-3" />
+                </a>{' '}
+                → Login with GitHub/Google → Create project in <strong>AWS Asia Pacific (Singapore)</strong> (PostgreSQL 16).
+              </li>
+              <li>
+                Click <strong>Connect</strong> → keep <strong>Pooled connection</strong> checked → copy the <code>postgresql://...</code> URL.
+              </li>
+              <li>
+                Paste into <code>DATABASE_URL</code> (in <code>.env</code> locally and in Render Environment Variables).
+              </li>
+              <li>
+                Run schema migration once:
+                <code className="ml-1.5 rounded bg-slate-900 px-2 py-0.5 font-mono text-[11px] text-amber-300">
+                  npm run db:migrate
+                </code>
+              </li>
+              <li>
+                Verify live DB connection anytime at{' '}
+                <code className="font-mono font-bold text-blue-700">{origin}/api/health</code>.
+              </li>
+            </ol>
+          </div>
+        </AccordionStep>
+
+        {/* STEP 4: Per-Project GitHub Setup & Webhook */}
+        <AccordionStep
+          stepNumber={4}
+          title={`Per-Project GitHub Setup, Branch Protection & Webhook (${effectiveProjectKey})`}
+          subtitle="Har project ki alag repo pe develop branch, master protection, aur project-scoped webhook lagao"
+          badge={cfg.githubAppsInstalled ? 'Connected' : 'Configure'}
+          badgeTone={cfg.githubAppsInstalled ? 'green' : 'amber'}
+          icon={GitBranch}
+          open={expanded.step4}
+          onToggle={() => toggleStep('step4')}
+        >
+          <div className="space-y-3 text-xs text-ink-700">
+            <ol className="list-decimal space-y-1.5 pl-5">
+              <li>
+                <strong>Create <code>develop</code> branch:</strong> Apni project repo me <code>main</code>/<code>master</code> se <code>develop</code> branch create karo. AI agents sirf <code>develop</code> ko target karenge.
+              </li>
+              <li>
+                <strong>Protect <code>main</code> / <code>master</code>:</strong> Repo → <strong>Settings → Rules → Rulesets → New branch ruleset</strong> → target <code>main</code> &amp; <code>master</code> → Enable <em>Require a pull request before merging</em> + <em>Block force pushes</em>.
+              </li>
+              <li>
+                <strong>Fine-Grained PAT (Free):</strong>{' '}
+                <a
+                  href="https://github.com/settings/personal-access-tokens/new"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-bold text-blue-700 underline"
+                >
+                  Generate Token <ExternalLink className="h-3 w-3" />
+                </a>{' '}
+                → Select repo → Permissions: <strong>Contents (Read &amp; write)</strong>, <strong>Pull requests (Read &amp; write)</strong>, <strong>Commit statuses (Read &amp; write)</strong>.
+              </li>
+              <li>
+                <strong>Add Dedicated Webhook for Project <code>{effectiveProjectKey}</code>:</strong> Repo → <strong>Settings → Webhooks → Add webhook</strong>:
+                <ul className="mt-1.5 list-disc space-y-1 pl-5 text-[11px]">
+                  <li>Content type: <code>application/json</code></li>
+                  <li>Events (select individual): <strong>Pull requests</strong>, <strong>Pushes</strong>, <strong>Issue comments</strong>, <strong>Check suites</strong></li>
+                </ul>
+              </li>
+            </ol>
+
+            {/* Copyable Per-Project GitHub Webhook Box */}
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <CopyBox
+                label={`Payload URL (${effectiveProjectKey})`}
+                value={perProjectGithubWebhook}
+                copied={copiedId === 'guide-gh-url'}
+                onCopy={() => copyText('guide-gh-url', perProjectGithubWebhook)}
+              />
+              <CopyBox
+                label={`Webhook Secret (${effectiveProjectKey})`}
+                value={perProjectGhSecret}
+                masked
+                copied={copiedId === 'guide-gh-sec'}
+                onCopy={() => copyText('guide-gh-sec', perProjectGhSecret)}
+              />
+            </div>
+
+            <form onSubmit={handleSaveGitHub} className="grid gap-2 pt-1 sm:grid-cols-3">
+              <input
+                type="text"
+                value={githubOrg}
+                onChange={(e) => setGithubOrg(e.target.value)}
+                placeholder="acme-corp"
+                className="rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
+              />
+              <input
+                type="text"
+                value={githubRepo}
+                onChange={(e) => setGithubRepo(e.target.value)}
+                placeholder="checkout-api"
+                className="rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
+              />
+              <button
+                type="submit"
+                data-testid="save-prod-github-btn"
+                className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
+              >
+                Save GitHub Config
+              </button>
+            </form>
+          </div>
+        </AccordionStep>
+
+        {/* STEP 5: Per-Project Jira Cloud Setup & Webhook */}
+        <AccordionStep
+          stepNumber={5}
+          title={`Per-Project Jira Cloud Setup & Webhook (${effectiveProjectKey})`}
+          subtitle="Alag-alag Jira projects ke tickets ko seedha unke dedicated MSP project me auto-sync karo"
+          badge={cfg.jiraWebhookConfigured ? 'Connected' : 'Configure'}
+          badgeTone={cfg.jiraWebhookConfigured ? 'green' : 'amber'}
+          icon={Webhook}
+          open={expanded.step5}
+          onToggle={() => toggleStep('step5')}
+        >
+          <div className="space-y-3 text-xs text-ink-700">
+            <ol className="list-decimal space-y-1.5 pl-5">
+              <li>
+                <strong>Create Jira Cloud API Token:</strong>{' '}
+                <a
+                  href="https://id.atlassian.com/manage-profile/security/api-tokens"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-bold text-blue-700 underline"
+                >
+                  Atlassian API Tokens <ExternalLink className="h-3 w-3" />
+                </a>{' '}
+                → Create token → Save <code>JIRA_BASE_URL</code>, <code>JIRA_EMAIL</code>, <code>JIRA_API_TOKEN</code> in Render/<code>.env</code>.
+              </li>
+              <li>
+                <strong>Create Dedicated Webhook for Project <code>{effectiveProjectKey}</code>:</strong> Jira → <strong>Settings (⚙️) → System → WebHooks → Create a WebHook</strong>:
+                <ul className="mt-1.5 list-disc space-y-1 pl-5 text-[11px]">
+                  <li>JQL Filter: <code>project = {effectiveProjectKey}</code> *(taaki sirf is project ke issues yaha aayein!)*</li>
+                  <li>Issue events: <strong>created</strong>, <strong>updated</strong> · Comment events: <strong>created</strong></li>
+                </ul>
+              </li>
+            </ol>
+
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <CopyBox
+                label={`Jira Webhook URL (${effectiveProjectKey})`}
+                value={perProjectJiraWebhook}
+                copied={copiedId === 'guide-jira-url'}
+                onCopy={() => copyText('guide-jira-url', perProjectJiraWebhook)}
+              />
+              <CopyBox
+                label={`Jira Webhook Secret (${effectiveProjectKey})`}
+                value={perProjectJiraSecret}
+                masked
+                copied={copiedId === 'guide-jira-sec'}
+                onCopy={() => copyText('guide-jira-sec', perProjectJiraSecret)}
+              />
+            </div>
+
+            <form onSubmit={handleSaveJira} className="grid gap-2 pt-1 sm:grid-cols-3">
+              <input
+                type="url"
+                value={jiraUrl}
+                onChange={(e) => setJiraUrl(e.target.value)}
+                placeholder="https://org.atlassian.net"
+                className="rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs"
+              />
+              <input
+                type="text"
+                value={jiraKey}
+                onChange={(e) => setJiraKey(e.target.value)}
+                placeholder="MSP"
+                className="rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs uppercase"
+              />
+              <button
+                type="submit"
+                data-testid="save-prod-jira-btn"
+                className="rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-neutral-800"
+              >
+                Save Jira Config
+              </button>
+            </form>
+          </div>
+        </AccordionStep>
+
+        {/* STEP 6: Free 24x7 Hosting (Render / Docker / Kubernetes) */}
+        <AccordionStep
+          stepNumber={6}
+          title="Deploy Free 24×7 (Render.com Cloud / Local Docker / Kubernetes)"
+          subtitle="₹0 hosting, auto-deploy on git push, and zero idle compute waste"
+          badge="₹0 / Month"
+          badgeTone="green"
+          icon={Cloud}
+          open={expanded.step6}
+          onToggle={() => toggleStep('step6')}
+        >
+          <div className="grid gap-3 text-xs md:grid-cols-3">
+            <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
+              <div className="font-bold text-ink-900">1. Render.com (Free Cloud)</div>
+              <p className="mt-1 text-[11px] text-ink-600">
+                Uses <code>render.yaml</code> Blueprint (Singapore region). Auto-deploys on every push to <code>main</code>.
+              </p>
+              <p className="mt-1.5 text-[11px] text-ink-600">
+                <strong>24×7 Awake Tip:</strong> Add free 10-min HTTP monitor on{' '}
+                <a href="https://uptimerobot.com" target="_blank" rel="noreferrer" className="font-bold text-blue-700 underline">
+                  UptimeRobot
+                </a>{' '}
+                pointing to <code>/api/health</code>.
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
+              <div className="font-bold text-ink-900">2. Local Docker Stack</div>
+              <p className="mt-1 text-[11px] text-ink-600">
+                Runs optimized 227MB Alpine backend + PostgreSQL 16 + Adminer GUI:
+              </p>
+              <pre className="mt-1.5 rounded bg-slate-900 p-2 font-mono text-[10px] text-emerald-300">
+                bash scripts/docker-up.sh --with-gui
+              </pre>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
+              <div className="font-bold text-ink-900">3. Free Kubernetes (kind / k3s)</div>
+              <p className="mt-1 text-[11px] text-ink-600">
+                Includes StatefulSet, HPA (1–3 pods), ResourceQuota, NetworkPolicy &amp; ephemeral Agent Jobs:
+              </p>
+              <pre className="mt-1.5 rounded bg-slate-900 p-2 font-mono text-[10px] text-emerald-300">
+                npm run k8s:deploy
+              </pre>
+            </div>
+          </div>
+        </AccordionStep>
+
+        {/* STEP 7: Copyable Repo Templates */}
+        <AccordionStep
+          stepNumber={7}
+          title="Copyable Repo Templates (CLAUDE.md, .claude/settings.json, .env)"
+          subtitle="Drop these into any onboarded repository so agents follow strict security & coding guardrails"
+          badge="Templates"
+          badgeTone="slate"
+          icon={Terminal}
+          open={expanded.step7}
+          onToggle={() => toggleStep('step7')}
+        >
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex gap-1.5">
+                {(
+                  [
+                    { id: 'claude', label: 'CLAUDE.md' },
+                    { id: 'settings', label: '.claude/settings.json' },
+                    { id: 'env', label: '.env.example' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setTemplateTab(tab.id)}
+                    className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-bold ${
+                      templateTab === tab.id
+                        ? 'bg-ink-900 text-amber-400'
+                        : 'border border-slate-200 bg-surface-50 text-ink-700 hover:bg-surface-100'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => copyText(`tpl-${templateTab}`, activeTemplate)}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-ink-800 hover:bg-surface-50"
+              >
+                {copiedId === `tpl-${templateTab}` ? (
+                  <><Check className="h-3.5 w-3.5 text-emerald-600" /> Copied</>
+                ) : (
+                  <><Copy className="h-3.5 w-3.5" /> Copy Template</>
+                )}
+              </button>
+            </div>
+            <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-slate-100">
+              {activeTemplate}
+            </pre>
+          </div>
+        </AccordionStep>
+      </div>
+
+      {/* Clean Footer CTA */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 shadow-card">
+        <div className="text-xs text-ink-600">
+          {isProd
+            ? 'All set? Manage per-project webhooks in Integrations or add more projects in Projects.'
+            : 'Switch to Prod mode in the top bar anytime to work with your live PostgreSQL workspace.'}
+        </div>
+        <div className="flex items-center gap-2">
+          <Link
+            href="/integrations"
+            className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-ink-800 hover:bg-surface-50"
+          >
+            Open Webhooks
+          </Link>
+          <Link
+            href="/projects"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-neutral-800"
+          >
+            Manage Projects <ArrowRight className="h-3.5 w-3.5" />
           </Link>
         </div>
+      </div>
+    </div>
+  );
+}
 
-        <div className="mt-4 grid gap-4 md:grid-cols-2">
-          <div>
-            <label className="block text-xs font-semibold text-neutral-700">Tech Stack</label>
-            <input
-              type="text"
-              value={projectStack}
-              onChange={(e) => setProjectStack(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-2 text-xs"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-neutral-700">Project Overview (Architecture &amp; Modules)</label>
-            <input
-              type="text"
-              value={projectOverview}
-              onChange={(e) => setProjectOverview(e.target.value)}
-              placeholder="e.g., Customer checkout API handling cart, Stripe payments, and order webhooks"
-              className="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-2 text-xs"
-            />
-          </div>
-          <div className="md:col-span-2">
-            <label className="block text-xs font-semibold text-neutral-700">Business Rules &amp; Constraints (docs/business-rules.md)</label>
-            <input
-              type="text"
-              value={projectRules}
-              onChange={(e) => setProjectRules(e.target.value)}
-              placeholder="e.g., All refunds require tenant_id validation; never store raw card numbers; SLA timeout <= 4.5s"
-              className="mt-1 w-full rounded-lg border border-neutral-200 px-3 py-2 text-xs"
-            />
-          </div>
-        </div>
+function AccordionStep({
+  stepNumber,
+  title,
+  subtitle,
+  badge,
+  badgeTone,
+  icon: Icon,
+  open,
+  onToggle,
+  children,
+}: {
+  stepNumber: number;
+  title: string;
+  subtitle: string;
+  badge: string;
+  badgeTone: 'green' | 'amber' | 'blue' | 'slate';
+  icon: React.ComponentType<{ className?: string }>;
+  open: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}) {
+  const badgeStyles: Record<typeof badgeTone, string> = {
+    green: 'border-emerald-200 bg-emerald-50 text-emerald-700',
+    amber: 'border-amber-200 bg-amber-50 text-amber-800',
+    blue: 'border-blue-200 bg-blue-50 text-blue-700',
+    slate: 'border-slate-200 bg-slate-100 text-slate-700',
+  };
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-          <span className="inline-flex items-center gap-1.5 text-xs text-neutral-500">
-            <Lock className="h-3.5 w-3.5 text-rose-600" />
-            Protected default: AI targets <code className="font-mono font-semibold text-neutral-900">develop</code> only; <code className="font-mono font-semibold text-rose-700">master</code> stays human-only.
+  return (
+    <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card">
+      <button
+        type="button"
+        onClick={onToggle}
+        className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left transition hover:bg-surface-50/70"
+      >
+        <div className="flex min-w-0 items-center gap-3">
+          {open ? (
+            <ChevronDown className="h-4 w-4 shrink-0 text-ink-500" />
+          ) : (
+            <ChevronRight className="h-4 w-4 shrink-0 text-ink-500" />
+          )}
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-ink-900 font-mono text-xs font-bold text-amber-400">
+            {stepNumber}
           </span>
-          <button
-            type="button"
-            data-testid="onboard-real-project-btn"
-            onClick={handleOnboardRealProject}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-700"
-          >
-            <FolderPlus className="h-4 w-4" />
-            Add Project to Workspace &amp; View Context
-          </button>
-        </div>
-      </section>
-
-      {/* Section 3: Copy-Ready Repo Files (CLAUDE.md, .claude/settings.json, .env) */}
-      <section className="rounded-xl border border-neutral-200 bg-white p-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-100 pb-4">
-          <div>
-            <h2 className="flex items-center gap-2 text-base font-bold text-neutral-900">
-              <Terminal className="h-4 w-4 text-neutral-700" />
-              Part 3 — Files to Add Inside Your Real Git Repository
-            </h2>
-            <p className="mt-1 text-xs text-neutral-500">
-              Copy these files into your repository root so every Claude Agent SDK container enforces the same standards and safety rules.
-            </p>
-          </div>
-          <div className="flex items-center gap-1 rounded-lg border border-neutral-200 bg-neutral-50 p-1 text-xs">
-            {(
-              [
-                { id: 'claude', label: 'CLAUDE.md' },
-                { id: 'settings', label: '.claude/settings.json' },
-                { id: 'env', label: '.env.production' },
-              ] as const
-            ).map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTemplateTab(t.id)}
-                className={`rounded-md px-3 py-1 font-mono text-[11px] font-semibold ${
-                  templateTab === t.id ? 'bg-white text-neutral-900 shadow-sm' : 'text-neutral-500'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="relative mt-4">
-          <button
-            type="button"
-            onClick={() => copyText(templateTab, activeTemplate)}
-            className="absolute right-3 top-3 inline-flex items-center gap-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:bg-neutral-700"
-          >
-            {copiedTab === templateTab ? (
-              <>
-                <Check className="h-3 w-3 text-emerald-400" /> Copied
-              </>
-            ) : (
-              <>
-                <Copy className="h-3 w-3" /> Copy
-              </>
-            )}
-          </button>
-          <pre className="max-h-72 overflow-auto rounded-xl bg-neutral-950 p-4 font-mono text-[11px] leading-relaxed text-neutral-100">
-            {activeTemplate}
-          </pre>
-        </div>
-      </section>
-
-      {/* Section 4: Plain-English "What Happens After You Create a Task?" */}
-      <section className="rounded-xl border border-neutral-200 bg-white p-6">
-        <h2 className="flex items-center gap-2 text-base font-bold text-neutral-900">
-          <Layers className="h-4 w-4 text-blue-600" />
-          Part 4 — What Happens Automatically After You Create a Task?
-        </h2>
-        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          {[
-            { n: '1', title: 'A1 Analyzes Spec', body: 'Reads your Jira ticket + project CLAUDE.md. Asks clarifying questions if anything is vague, or flags high-risk tasks for human approval.' },
-            { n: '2', title: 'A2 Writes Code + Tests', body: 'Creates a brand-new branch ai/<KEY> from develop, writes code & unit tests, runs local checks, and opens a Draft PR.' },
-            { n: '3', title: 'A3 Tests Before Review', body: 'Runs full unit, integration & E2E suites in a clean container. If tests fail, sends exact errors back to A2 (never wastes reviewer time).' },
-            { n: '4', title: 'A4 Reviews Independently', body: 'Starts with zero memory of A2’s reasoning. Checks security, architecture & coding standards. Any blocking fix re-runs A3 testing first.' },
-            { n: '5', title: 'A5 Merges to develop', body: 'Deterministic code checks 9 merge gates (including exact commit SHA parity), squash-merges to develop, and queues human-only master release.' },
-          ].map((s) => (
-            <div key={s.n} className="rounded-xl border border-neutral-200 bg-neutral-50/70 p-4">
-              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-neutral-900 font-mono text-xs font-bold text-white">
-                {s.n}
-              </span>
-              <h3 className="mt-2.5 text-xs font-bold text-neutral-900">{s.title}</h3>
-              <p className="mt-1 text-[11px] leading-relaxed text-neutral-600">{s.body}</p>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <Icon className="h-4 w-4 shrink-0 text-ink-600" />
+              <span className="truncate text-sm font-extrabold text-ink-900">{title}</span>
             </div>
-          ))}
+            <div className="truncate text-[11px] text-ink-500">{subtitle}</div>
+          </div>
         </div>
-      </section>
+        <span className={`shrink-0 rounded-md border px-2 py-0.5 text-[10px] font-bold ${badgeStyles[badgeTone]}`}>
+          {badge}
+        </span>
+      </button>
+
+      {open && <div className="border-t border-slate-100 px-5 py-4">{children}</div>}
+    </div>
+  );
+}
+
+function CopyBox({
+  label,
+  value,
+  masked = false,
+  copied,
+  onCopy,
+}: {
+  label: string;
+  value: string;
+  masked?: boolean;
+  copied: boolean;
+  onCopy: () => void;
+}) {
+  return (
+    <div className="rounded-lg border border-slate-200 bg-surface-50 p-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10px] font-bold uppercase text-ink-500">{label}</span>
+        <button
+          type="button"
+          onClick={onCopy}
+          className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 hover:underline"
+        >
+          {copied ? (
+            <><Check className="h-3 w-3 text-emerald-600" /> Copied</>
+          ) : (
+            <><Copy className="h-3 w-3" /> Copy</>
+          )}
+        </button>
+      </div>
+      <div className="mt-1 break-all font-mono text-[11px] text-ink-900">
+        {masked && value.length > 14 ? `${value.slice(0, 12)}••••••••••••` : value}
+      </div>
     </div>
   );
 }
