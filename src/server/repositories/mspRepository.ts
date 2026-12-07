@@ -1090,6 +1090,33 @@ export async function createTicket(
   return { ok: true, ticket: created };
 }
 
+export async function deleteTicket(
+  tenantId: string,
+  ticketIdOrKey: string
+): Promise<{ deleted: boolean }> {
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const before = mem.tickets.length;
+    mem.tickets = mem.tickets.filter(
+      (t) => !(t.tenantId === tenantId && (t.id === ticketIdOrKey || t.ticketKey === ticketIdOrKey))
+    );
+    return { deleted: mem.tickets.length < before };
+  }
+
+  const res = await dbQuery(
+    `DELETE FROM tickets WHERE tenant_id = $1 AND (id = $2 OR ticket_key = $2) RETURNING ticket_key`,
+    [tenantId, ticketIdOrKey]
+  );
+  if (res.rows.length > 0) {
+    await dbQuery(
+      `INSERT INTO activity_events (tenant_id, agent_id, level, summary)
+       VALUES ($1, 'Orchestrator', 'INFO', $2)`,
+      [tenantId, `Ticket ${String(res.rows[0].ticket_key)} deleted from Production.`]
+    ).catch(() => {});
+  }
+  return { deleted: res.rows.length > 0 };
+}
+
 export async function transitionTicketState(
   tenantId: string,
   idOrKey: string,

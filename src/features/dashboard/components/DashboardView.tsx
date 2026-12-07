@@ -50,8 +50,8 @@ export function DashboardView() {
       <div className="flex flex-col justify-between gap-5 border-b border-neutral-200 pb-7 lg:flex-row lg:items-end">
         <div className="max-w-2xl">
           <div className="inline-flex items-center gap-2 rounded-full border border-neutral-200 bg-white px-3 py-1 text-[11px] font-medium text-neutral-600">
-            <span className={`h-1.5 w-1.5 rounded-full ${isProd ? 'bg-blue-600' : 'bg-emerald-500'}`} />
-            {isProd ? 'Production Setup Mode' : 'Interactive Demo Workspace'}
+            <span className={`h-1.5 w-1.5 rounded-full ${isProd ? 'bg-emerald-600' : 'bg-emerald-500'}`} />
+            {isProd ? 'Live Production Workspace' : 'Interactive Sandbox Workspace'}
           </div>
           <h1 className="mt-3 text-2xl font-bold tracking-tight text-neutral-900 sm:text-3xl">
             From Ticket to Verified Code in <code className="font-mono text-emerald-700">develop</code>.

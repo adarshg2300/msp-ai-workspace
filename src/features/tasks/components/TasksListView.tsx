@@ -9,8 +9,10 @@ import {
   ExternalLink,
   Filter,
   Plus,
+  RefreshCw,
   Search,
   ShieldAlert,
+  Trash2,
   Workflow,
 } from 'lucide-react';
 import type { PriorityLevel, RiskLevel, WorkflowState } from '@/domain/models/types';
@@ -25,7 +27,54 @@ import {
 const PAGE_SIZE = 6;
 
 export function TasksListView() {
-  const { tenantTickets, tenantProjects, selectActiveTicket } = useWorkspace();
+  const { state, tenantTickets, tenantProjects, selectActiveTicket, refreshProdStatus } = useWorkspace();
+  const isProd = state.appMode === 'prod';
+
+  const [syncingJira, setSyncingJira] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const handleSyncFromJira = async () => {
+    setSyncingJira(true);
+    setSyncMessage(null);
+    try {
+      const res = await fetch('/api/prod/tickets/sync-jira', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.ok) {
+        setSyncMessage(json?.error?.message || 'Jira sync failed.');
+      } else {
+        const d = json.data;
+        setSyncMessage(
+          d.importedCount > 0
+            ? `Synced ${d.importedCount} new issue(s) from Jira Cloud (${d.importedKeys.join(', ')}).`
+            : `Scanned ${d.scanned} Jira issue(s) — all already up to date.`
+        );
+        await refreshProdStatus();
+      }
+    } catch (err) {
+      setSyncMessage(err instanceof Error ? err.message : 'Network error syncing Jira.');
+    } finally {
+      setSyncingJira(false);
+    }
+  };
+
+  const handleDeleteTicket = async (ticketId: string) => {
+    setDeletingId(ticketId);
+    try {
+      const res = await fetch(`/api/prod/tickets/${encodeURIComponent(ticketId)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        await refreshProdStatus();
+      }
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<WorkflowState | 'ALL'>('ALL');
@@ -130,15 +179,34 @@ export function TasksListView() {
             Manage AI-eligible software tickets and human-only out-of-scope tasks across {tenantProjects.length} projects.
           </p>
         </div>
-        <Link
-          href="/tasks/new"
-          data-testid="tasks-create-btn"
-          className="inline-flex items-center gap-1.5 self-start rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-ink-900 shadow-sm hover:bg-amber-500"
-        >
-          <Plus className="h-4 w-4 stroke-[2.5]" />
-          Create New Task
-        </Link>
+        <div className="flex flex-wrap items-center gap-2 self-start">
+          {isProd && (
+            <button
+              type="button"
+              disabled={syncingJira}
+              onClick={handleSyncFromJira}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-ink-800 hover:bg-surface-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingJira ? 'animate-spin' : ''}`} />
+              {syncingJira ? 'Syncing Jira...' : 'Sync from Jira'}
+            </button>
+          )}
+          <Link
+            href="/tasks/new"
+            data-testid="tasks-create-btn"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-neutral-800"
+          >
+            <Plus className="h-4 w-4 stroke-[2.5]" />
+            Create New Task
+          </Link>
+        </div>
       </div>
+
+      {syncMessage && (
+        <div className="rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-900">
+          {syncMessage}
+        </div>
+      )}
 
       {/* Filters Bar */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-card">
@@ -364,6 +432,17 @@ export function TasksListView() {
                           <Workflow className="h-3 w-3" /> Graph
                         </Link>
                       )}
+                      {isProd && (
+                        <button
+                          type="button"
+                          disabled={deletingId === ticket.id}
+                          onClick={() => handleDeleteTicket(ticket.id)}
+                          title="Delete ticket from PostgreSQL"
+                          className="inline-flex items-center rounded-md border border-red-200 bg-red-50 p-1 text-red-700 hover:bg-red-100 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -372,7 +451,11 @@ export function TasksListView() {
                 <tr>
                   <td colSpan={9} className="px-4 py-10 text-center text-xs text-ink-500">
                     <Filter className="mx-auto h-5 w-5 text-ink-400" />
-                    <p className="mt-2 font-semibold text-ink-700">No tickets match the current filters.</p>
+                    <p className="mt-2 font-semibold text-ink-700">
+                      {isProd && tenantTickets.length === 0
+                        ? 'No tasks yet. Create a task manually or click "Sync from Jira" above.'
+                        : 'No tickets match the current filters.'}
+                    </p>
                   </td>
                 </tr>
               )}

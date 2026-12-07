@@ -1002,26 +1002,39 @@ export function WorkflowView() {
                       className="inline-flex shrink-0 items-center gap-1 font-semibold text-neutral-700 hover:text-neutral-900"
                     >
                       <FileCode2 className="h-3.5 w-3.5" />
-                      {showExtraDetails ? 'Hide JSON & Prod Swap' : 'JSON & Prod Swap'}
+                      {state.appMode === 'prod'
+                        ? showExtraDetails
+                          ? 'Hide JSON Contract'
+                          : 'JSON Contract'
+                        : showExtraDetails
+                        ? 'Hide JSON & Prod Swap'
+                        : 'JSON & Prod Swap'}
                       {showExtraDetails ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Optional Collapsible Raw JSON + Real Production Swap */}
+              {/* Optional Collapsible Raw JSON (+ Production Swap only in Sandbox) */}
               {showExtraDetails && (
-                <div className="grid gap-4 border-t border-neutral-100 pt-4 md:grid-cols-2">
-                  <div className="space-y-2 text-xs">
-                    <div className="font-semibold text-neutral-900">Demo → Real Production Replacement</div>
-                    {stageHint.productionReplacement.map((swap, i) => (
-                      <div key={i} className="space-y-1 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-[11px]">
-                        <div><strong>Demo:</strong> <span className="font-mono">{swap.demoNow}</span></div>
-                        <div><strong>Real Prod:</strong> <span className="font-mono text-emerald-800">{swap.realProduction}</span></div>
-                        <div className="text-neutral-600">{swap.howToReplace}</div>
-                      </div>
-                    ))}
-                  </div>
+                <div
+                  className={cn(
+                    'grid gap-4 border-t border-neutral-100 pt-4',
+                    state.appMode === 'prod' ? 'grid-cols-1' : 'md:grid-cols-2'
+                  )}
+                >
+                  {state.appMode !== 'prod' && (
+                    <div className="space-y-2 text-xs">
+                      <div className="font-semibold text-neutral-900">Production Runtime Mapping</div>
+                      {stageHint.productionReplacement.map((swap, i) => (
+                        <div key={i} className="space-y-1 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-[11px]">
+                          <div><strong>Local:</strong> <span className="font-mono">{swap.demoNow}</span></div>
+                          <div><strong>Production:</strong> <span className="font-mono text-emerald-800">{swap.realProduction}</span></div>
+                          <div className="text-neutral-600">{swap.howToReplace}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div className="text-xs">
                     <div className="font-semibold text-neutral-900">
                       {activeJsonContract ? `Validated Contract: ${activeJsonContract.name}` : 'Validated JSON Contract'}

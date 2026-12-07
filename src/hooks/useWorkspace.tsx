@@ -310,8 +310,16 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         technicalLog: (e.technicalLog as string | undefined) || undefined,
       }));
 
+      const hadSavedPref = Boolean(
+        typeof window !== 'undefined' && window.localStorage.getItem(STORAGE_KEY)
+      );
+      const isLiveCloudBackend =
+        dbConnected &&
+        Boolean(live?.aiConfigured || live?.githubConnected || live?.jiraConnected);
+
       setState((prev) => ({
         ...prev,
+        appMode: !hadSavedPref && isLiveCloudBackend ? 'prod' : prev.appMode,
         prodConfig: {
           ...prev.prodConfig,
           claudeKeyConfigured: Boolean(live?.aiConfigured || prev.prodConfig.claudeKeyConfigured),

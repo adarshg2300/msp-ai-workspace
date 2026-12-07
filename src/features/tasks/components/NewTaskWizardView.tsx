@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
@@ -38,7 +38,8 @@ const STEPS = [
 
 export function NewTaskWizardView() {
   const router = useRouter();
-  const { state, tenantProjects, tenantTickets, createTask } = useWorkspace();
+  const { state, tenantProjects, tenantTickets, createTask, refreshProdStatus } = useWorkspace();
+  const isProd = state.appMode === 'prod';
 
   const defaultProject =
     tenantProjects.find((p) => p.repositories.some((r) => r.connectionState === 'Connected (demo)')) ??
@@ -67,10 +68,27 @@ export function NewTaskWizardView() {
     runE2eTests: true,
   });
 
+  const [syncToJira, setSyncToJira] = useState(true);
+  const [customTicketKey, setCustomTicketKey] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
   const [newModule, setNewModule] = useState('');
   const [newLink, setNewLink] = useState('');
   const [newAttachmentName, setNewAttachmentName] = useState('');
   const [submitAttempted, setSubmitAttempted] = useState(false);
+
+  // Sync default project/repo once live projects hydrate from PostgreSQL
+  useEffect(() => {
+    if (tenantProjects.length > 0 && !tenantProjects.some((p) => p.id === form.projectId)) {
+      const first = tenantProjects[0];
+      setForm((prev) => ({
+        ...prev,
+        projectId: first.id,
+        repositoryId: first.repositories[0]?.id ?? '',
+      }));
+    }
+  }, [tenantProjects, form.projectId]);
 
   const selectedProject = useMemo(
     () => tenantProjects.find((p) => p.id === form.projectId),
@@ -91,9 +109,53 @@ export function NewTaskWizardView() {
     }));
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     setSubmitAttempted(true);
+    setSubmitError(null);
     if (!validation.valid) return;
+
+    // PRODUCTION MODE: Persist directly to PostgreSQL (+ optional Jira Cloud 2-way issue creation)
+    if (isProd) {
+      setSubmitting(true);
+      try {
+        const repoObj = selectedProject?.repositories.find((r) => r.id === form.repositoryId);
+        const res = await fetch('/api/prod/tickets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: form.projectId,
+            projectKey: selectedProject?.key,
+            ticketKey: customTicketKey.trim() || undefined,
+            title: form.title.trim(),
+            description: form.description.trim(),
+            category: form.category,
+            priority: form.priority,
+            risk: form.riskReview,
+            repositoryName:
+              repoObj?.fullName ||
+              selectedProject?.integrationConfig?.githubRepo ||
+              '',
+            targetBranch: 'develop',
+            expectedBehaviour: form.expectedBehaviour.trim(),
+            rawAcceptanceCriteria: form.acceptanceCriteria.filter((c) => c.trim()),
+            relevantModules: form.relevantModules,
+            syncToJira: syncToJira && selectedProject?.ticketSystem === 'Jira',
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.ok) {
+          setSubmitError(json?.error?.message || 'Failed to save task to PostgreSQL.');
+          return;
+        }
+        await refreshProdStatus();
+        router.push('/tasks');
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : 'Network error creating task.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
 
     const res = createTask(form);
     if (res.ok && res.createdTicketId) {
@@ -113,7 +175,7 @@ export function NewTaskWizardView() {
         <GitBranch className="mx-auto h-8 w-8 text-neutral-400" />
         <h1 className="mt-3 text-lg font-bold text-neutral-900">Add a Project First</h1>
         <p className="mt-1.5 text-xs leading-relaxed text-neutral-500">
-          Production Mode starts clean with zero dummy projects. Add your real repository (Web, Android, API) first so all 5 agents load its <code className="font-mono">CLAUDE.md</code> context when you create a task.
+          Add your repository and project key first so tasks link directly to your repo, Jira project, and <code className="font-mono">CLAUDE.md</code> context.
         </p>
         <div className="mt-5 flex flex-wrap justify-center gap-2.5">
           <Link
@@ -371,7 +433,7 @@ export function NewTaskWizardView() {
             <div>
               <div className="flex items-center justify-between">
                 <label className="text-xs font-bold text-ink-800">
-                  Acceptance Criteria (Leave blank to trigger NEEDS_INFO clarification demo)
+                  Acceptance Criteria (Leave blank if A1 should ask clarifying questions)
                 </label>
                 <button
                   type="button"
@@ -469,13 +531,13 @@ export function NewTaskWizardView() {
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-ink-800">Reference Links / Simulated Attachments</label>
+                <label className="block text-xs font-bold text-ink-800">Reference Links &amp; Attachments</label>
                 <div className="mt-1 flex gap-2">
                   <input
                     type="text"
                     value={newLink}
                     onChange={(e) => setNewLink(e.target.value)}
-                    placeholder="https://wiki.demo.local/adr-12"
+                    placeholder="https://docs.your-company.com/spec-12"
                     className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
                   />
                   <button
@@ -592,23 +654,62 @@ export function NewTaskWizardView() {
                 </div>
               </div>
 
-              <div className="sm:col-span-2">
-                <label htmlFor="task-scenario" className="block text-xs font-bold text-ink-800">
-                  Simulation Behaviour / Demo Scenario
-                </label>
-                <select
-                  id="task-scenario"
-                  value={form.scenarioId}
-                  onChange={(e) => setForm((f) => ({ ...f, scenarioId: e.target.value as DemoScenarioId }))}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
-                >
-                  {DEMO_SCENARIOS.map((sc) => (
-                    <option key={sc.id} value={sc.id}>
-                      {sc.title}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {isProd ? (
+                <div className="space-y-3 rounded-lg border border-slate-200 bg-surface-50 p-3.5 sm:col-span-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-ink-900">
+                        Platform Sync ({selectedProject?.ticketSystem || 'Jira'})
+                      </div>
+                      <div className="text-[11px] text-ink-500">
+                        Manual tasks save directly to PostgreSQL. Enable below to also create a linked issue in Jira Cloud.
+                      </div>
+                    </div>
+                    {selectedProject?.ticketSystem === 'Jira' && (
+                      <label className="inline-flex items-center gap-2 rounded-md border border-emerald-200 bg-white px-3 py-1.5 text-xs font-bold text-emerald-800">
+                        <input
+                          type="checkbox"
+                          checked={syncToJira}
+                          onChange={(e) => setSyncToJira(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        Also create in Jira ({selectedProject.integrationConfig?.jiraProjectKey || selectedProject.key})
+                      </label>
+                    )}
+                  </div>
+                  <div>
+                    <label htmlFor="custom-ticket-key" className="block text-[11px] font-semibold text-ink-700">
+                      Custom Ticket Key (optional — auto-assigned from Jira or sequence if empty)
+                    </label>
+                    <input
+                      id="custom-ticket-key"
+                      type="text"
+                      value={customTicketKey}
+                      onChange={(e) => setCustomTicketKey(e.target.value)}
+                      placeholder={`e.g., ${selectedProject?.key || 'KAN'}-101`}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs uppercase"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="sm:col-span-2">
+                  <label htmlFor="task-scenario" className="block text-xs font-bold text-ink-800">
+                    Simulation Behaviour / Scenario
+                  </label>
+                  <select
+                    id="task-scenario"
+                    value={form.scenarioId}
+                    onChange={(e) => setForm((f) => ({ ...f, scenarioId: e.target.value as DemoScenarioId }))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                  >
+                    {DEMO_SCENARIOS.map((sc) => (
+                      <option key={sc.id} value={sc.id}>
+                        {sc.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
@@ -638,15 +739,37 @@ export function NewTaskWizardView() {
           <div className="space-y-4">
             <h2 className="text-base font-bold text-ink-900">Step 4: Review &amp; Submit</h2>
 
-            <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 text-xs text-amber-950">
-              <div className="flex items-center gap-1.5 font-bold">
-                <AlertTriangle className="h-4 w-4 text-amber-600" />
-                Demo Mode Execution Notice
+            {submitError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-700">
+                {submitError}
               </div>
-              <p className="mt-1 text-amber-900/90">
-                Submitting creates a persistent local demo ticket and starts the deterministic simulation engine. No real GitHub branches, Jira issues, or Anthropic API charges are created.
-              </p>
-            </div>
+            )}
+
+            {isProd ? (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-950">
+                <div className="flex items-center gap-1.5 font-bold">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                  Live Production Persistence
+                </div>
+                <p className="mt-1 text-emerald-900/90">
+                  Submitting saves this task permanently into PostgreSQL
+                  {syncToJira && selectedProject?.ticketSystem === 'Jira'
+                    ? ` and creates a linked issue in Jira Cloud (${selectedProject.integrationConfig?.jiraProjectKey || selectedProject.key})`
+                    : ''}
+                  . Autonomous target branch is locked to <code className="font-mono font-bold">develop</code>.
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 text-xs text-amber-950">
+                <div className="flex items-center gap-1.5 font-bold">
+                  <AlertTriangle className="h-4 w-4 text-amber-600" />
+                  Sandbox Execution Notice
+                </div>
+                <p className="mt-1 text-amber-900/90">
+                  Submitting runs the local simulation engine without calling external APIs or modifying remote repositories.
+                </p>
+              </div>
+            )}
 
             {validation.warnings.length > 0 && (
               <div className="rounded-lg border border-amber-200 bg-white p-3.5 text-xs text-amber-900">
@@ -673,7 +796,7 @@ export function NewTaskWizardView() {
               <div>
                 <dt className="font-semibold text-ink-500">Project &amp; Repository</dt>
                 <dd className="mt-0.5 font-mono text-ink-900">
-                  {selectedProject?.name} ({selectedProject?.repositories.find((r) => r.id === form.repositoryId)?.fullName})
+                  {selectedProject?.name} ({selectedProject?.repositories.find((r) => r.id === form.repositoryId)?.fullName || selectedProject?.integrationConfig?.githubRepo})
                 </dd>
               </div>
               <div>
@@ -725,12 +848,17 @@ export function NewTaskWizardView() {
           ) : (
             <button
               type="button"
+              disabled={submitting}
               data-testid="wizard-submit-btn"
               onClick={handleSubmit}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-5 py-2 text-xs font-extrabold text-ink-900 shadow-sm hover:bg-amber-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-5 py-2 text-xs font-extrabold text-white shadow-sm hover:bg-neutral-800 disabled:opacity-50"
             >
               <CheckCircle2 className="h-4 w-4" />
-              Create Task &amp; Start Workflow
+              {submitting
+                ? 'Creating Task...'
+                : isProd
+                ? 'Create Task'
+                : 'Create Task & Start Workflow'}
             </button>
           )}
         </div>
