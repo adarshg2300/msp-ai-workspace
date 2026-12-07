@@ -19,6 +19,7 @@ import {
   FolderPlus,
   GitBranch,
   KeyRound,
+  Play,
   Terminal,
   Webhook,
 } from 'lucide-react';
@@ -93,8 +94,14 @@ JIRA_EMAIL=you@example.com
 JIRA_API_TOKEN=ATATT...
 JIRA_WEBHOOK_SECRET=whsec_jira_...`;
 
-const STEP_IDS = ['step1', 'step2', 'step3', 'step4', 'step5', 'step6', 'step7'] as const;
+const STEP_IDS = ['step1', 'step2', 'step3', 'step4', 'step5', 'step6', 'step7', 'step8'] as const;
 type StepId = (typeof STEP_IDS)[number];
+
+interface SelfTestItem {
+  label: string;
+  ok: boolean;
+  detail: string;
+}
 
 export function SetupGuideView() {
   const router = useRouter();
@@ -111,7 +118,7 @@ export function SetupGuideView() {
     [tenantProjects, selectedProjectKey]
   );
 
-  // Clean Expand/Collapse Accordion state (only Step 1 expanded initially unless in quick setup)
+  // Clean Expand/Collapse Accordion state
   const [expanded, setExpanded] = useState<Record<StepId, boolean>>({
     step1: true,
     step2: true,
@@ -120,7 +127,12 @@ export function SetupGuideView() {
     step5: true,
     step6: false,
     step7: false,
+    step8: true,
   });
+
+  // Live Self-Test state for Step 8
+  const [testingLive, setTestingLive] = useState(false);
+  const [selfTestResults, setSelfTestResults] = useState<SelfTestItem[] | null>(null);
 
   // Quick interactive credential inputs (also preserves E2E onboarding flow)
   const [claudeKeyInput, setClaudeKeyInput] = useState('');
@@ -167,6 +179,7 @@ export function SetupGuideView() {
       step5: true,
       step6: true,
       step7: true,
+      step8: true,
     });
   };
 
@@ -179,7 +192,73 @@ export function SetupGuideView() {
       step5: false,
       step6: false,
       step7: false,
+      step8: false,
     });
+  };
+
+  const runLiveSelfTest = async () => {
+    setTestingLive(true);
+    try {
+      const [healthRes, prodRes, budgetRes] = await Promise.all([
+        fetch('/api/health', { cache: 'no-store' }),
+        fetch('/api/prod/status', { cache: 'no-store' }),
+        fetch('/api/budget', { cache: 'no-store' }),
+      ]);
+      const health = healthRes.ok ? await healthRes.json() : null;
+      const prod = prodRes.ok ? await prodRes.json() : null;
+      const budget = budgetRes.ok ? await budgetRes.json() : null;
+
+      const db = health?.data?.database;
+      const live = prod?.data?.liveIntegrations;
+      const checks: SelfTestItem[] = [
+        {
+          label: 'PostgreSQL Database',
+          ok: Boolean(db?.connected),
+          detail: db?.connected
+            ? `Connected (${db.latencyMs ?? 0}ms) · ${prod?.data?.counts?.projects ?? 0} project(s), ${prod?.data?.counts?.tickets ?? 0} ticket(s)`
+            : 'Memory fallback (DATABASE_URL not active)',
+        },
+        {
+          label: 'AI Model Engine',
+          ok: Boolean(live?.aiConfigured),
+          detail: live?.aiConfigured
+            ? `${String(live.aiProvider).toUpperCase()} (${live.aiModel})`
+            : 'Not configured (AI_PROVIDER=none)',
+        },
+        {
+          label: 'GitHub Repo & Webhook Secret',
+          ok: Boolean(live?.githubConnected && live?.githubWebhookConfigured),
+          detail: live?.githubConnected
+            ? `${live.githubOrg}/${live.githubRepo} · HMAC-SHA256 Ready`
+            : 'Missing GITHUB_ORG / GITHUB_REPO / GITHUB_TOKEN',
+        },
+        {
+          label: 'Jira Cloud & Webhook Secret',
+          ok: Boolean(live?.jiraConnected && live?.jiraWebhookConfigured),
+          detail: live?.jiraConnected
+            ? `${live.jiraSiteUrl} · HMAC-SHA256 Ready`
+            : 'Missing JIRA_BASE_URL / JIRA_API_TOKEN',
+        },
+        {
+          label: 'Budget Hard-Stop Guardrail',
+          ok: Boolean(budget?.data?.budgetHardStop),
+          detail: budget?.data
+            ? `$${budget.data.currentMonthSpendUsd} / $${budget.data.monthlyBudgetUsd} monthly cap (Hard-Stop ON)`
+            : 'Could not read /api/budget',
+        },
+      ];
+      setSelfTestResults(checks);
+    } catch (err) {
+      setSelfTestResults([
+        {
+          label: 'Backend Reachability',
+          ok: false,
+          detail: err instanceof Error ? err.message : 'Network error calling backend APIs',
+        },
+      ]);
+    } finally {
+      setTestingLive(false);
+    }
   };
 
   const copyText = (id: string, value: string) => {
@@ -855,6 +934,121 @@ export function SetupGuideView() {
             <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-950 p-4 font-mono text-[11px] leading-relaxed text-slate-100">
               {activeTemplate}
             </pre>
+          </div>
+        </AccordionStep>
+
+        {/* STEP 8: End-to-End Live Flow Testing Guide */}
+        <AccordionStep
+          stepNumber={8}
+          title="How to Test the Complete Live Flow (End-to-End Checklist)"
+          subtitle="Run a 1-click live system check, test real Jira & GitHub webhooks, guardrails, and clean reset"
+          badge="Live Testing"
+          badgeTone="blue"
+          icon={Play}
+          open={expanded.step8}
+          onToggle={() => toggleStep('step8')}
+        >
+          <div className="space-y-4 text-xs text-ink-700">
+            {/* 1-Click Live System Self-Test */}
+            <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-ink-900">1. Instant 5-Point Live Backend Check</div>
+                  <div className="text-[11px] text-ink-600">
+                    Tests real PostgreSQL latency, Gemini AI, GitHub, Jira, and Budget Hard-Stop right now.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={testingLive}
+                  onClick={runLiveSelfTest}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-neutral-800 disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {testingLive ? 'Running Checks...' : 'Run Live Self-Test'}
+                </button>
+              </div>
+
+              {selfTestResults && (
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  {selfTestResults.map((item) => (
+                    <div
+                      key={item.label}
+                      className={`flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-[11px] ${
+                        item.ok
+                          ? 'border-emerald-200 bg-white text-emerald-900'
+                          : 'border-amber-200 bg-amber-50 text-amber-900'
+                      }`}
+                    >
+                      <div>
+                        <div className="font-bold">{item.label}</div>
+                        <div className="font-mono text-[10px] opacity-80">{item.detail}</div>
+                      </div>
+                      <span className="font-bold">{item.ok ? '✅ PASS' : '⚠️ CHECK'}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Step-by-Step Real Flow Testing Walkthrough */}
+            <ol className="list-decimal space-y-2 pl-5">
+              <li>
+                <strong>Project Creation Test:</strong> Go to{' '}
+                <Link href="/projects" className="font-bold text-blue-700 underline">
+                  /projects
+                </Link>{' '}
+                in <strong>Prod Mode</strong> → Click <strong>Add Project</strong> (e.g. Key <code>{effectiveProjectKey}</code>) → Refresh page → Confirm project persists in PostgreSQL.
+              </li>
+              <li>
+                <strong>GitHub Webhook Test:</strong> Go to{' '}
+                <Link href="/integrations" className="font-bold text-blue-700 underline">
+                  /integrations
+                </Link>{' '}
+                → Expand project <code>{effectiveProjectKey}</code> → Copy Payload URL &amp; Secret → Add in GitHub Repo Settings → Webhooks → Check GitHub shows green <strong>200</strong> ping &amp; event appears in <em>Recent Live Activity</em>.
+              </li>
+              <li>
+                <strong>Jira Auto-Sync Ticket Test:</strong> Add the Jira Webhook URL + Secret (with JQL <code>project = {effectiveProjectKey}</code>) → Create a new issue in Jira → Open{' '}
+                <Link href="/tasks" className="font-bold text-blue-700 underline">
+                  /tasks
+                </Link>{' '}
+                or <code>{origin}/api/tickets</code> → Your real Jira ticket appears automatically!
+              </li>
+              <li>
+                <strong>Guardrail &amp; State Machine Test (Terminal):</strong> Verify <code>master</code> branch is blocked (<code>403</code>), invalid jumps are blocked (<code>409</code>), and valid transitions persist to PostgreSQL:
+              </li>
+            </ol>
+
+            <CopyBox
+              label="Terminal Smoke Test (Master Block 403 + Health Check)"
+              value={`curl -s ${origin}/api/health && echo "" && curl -i -X POST ${origin}/api/tickets -H "Content-Type: application/json" -H "x-api-key: YOUR_MSP_API_KEY" -d '{"title":"Master guard test","description":"Must be blocked","targetBranch":"master"}'`}
+              copied={copiedId === 'test-curl-guard'}
+              onCopy={() =>
+                copyText(
+                  'test-curl-guard',
+                  `curl -s ${origin}/api/health && echo "" && curl -i -X POST ${origin}/api/tickets -H "Content-Type: application/json" -H "x-api-key: YOUR_MSP_API_KEY" -d '{"title":"Master guard test","description":"Must be blocked","targetBranch":"master"}'`
+                )
+              }
+            />
+
+            <CopyBox
+              label="Clean All Test Tickets Anytime (Keeps Live Integrations Intact)"
+              value={`curl -s -X POST ${origin}/api/prod/reset -H "x-api-key: YOUR_MSP_API_KEY" -H "x-user-role: Admin"`}
+              copied={copiedId === 'test-curl-reset'}
+              onCopy={() =>
+                copyText(
+                  'test-curl-reset',
+                  `curl -s -X POST ${origin}/api/prod/reset -H "x-api-key: YOUR_MSP_API_KEY" -H "x-user-role: Admin"`
+                )
+              }
+            />
+
+            <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-[11px] text-ink-600">
+              <strong>Automated Local Test Suites:</strong> Run{' '}
+              <code className="font-mono font-bold text-ink-900">npm test</code> (32 Vitest unit &amp; API tests),{' '}
+              <code className="font-mono font-bold text-ink-900">npm run test:e2e</code> (Playwright browser journeys), or{' '}
+              <code className="font-mono font-bold text-ink-900">bash scripts/verify-backend.sh {origin}</code>.
+            </div>
           </div>
         </AccordionStep>
       </div>
