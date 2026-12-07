@@ -152,6 +152,168 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     }
   }, [state, hydrated, notify]);
 
+  // Sync real live integrations & PostgreSQL entities into Prod Mode slice
+  useEffect(() => {
+    if (!hydrated || typeof window === 'undefined') return;
+    let cancelled = false;
+
+    async function syncLiveProdBackend() {
+      try {
+        const res = await fetch('/api/prod/status', { cache: 'no-store' });
+        if (!res.ok) return;
+        const json = await res.json();
+        if (!json?.ok || !json?.data || cancelled) return;
+
+        const live = json.data.liveIntegrations;
+        const dbConnected = Boolean(json.data.database?.connected);
+        if (!dbConnected && !live?.aiConfigured && !live?.githubConnected && !live?.jiraConnected) {
+          return;
+        }
+
+        const liveProjects: Project[] = (json.data.projects || []).map((p: Record<string, unknown>) => ({
+          id: String(p.id),
+          tenantId: String(p.tenantId || 'tenant-msp-default'),
+          environment: 'prod' as const,
+          key: String(p.projectKey || 'MSP'),
+          name: String(p.name || 'MSP Project'),
+          description: String(p.description || ''),
+          techStack: Array.isArray(p.techStack) ? (p.techStack as string[]) : [],
+          ticketSystem: (p.ticketSystem as Project['ticketSystem']) || 'Jira',
+          ticketSystemState: live?.jiraConnected ? 'Connected (demo)' : 'Not connected',
+          repositories: live?.githubConnected
+            ? [
+                {
+                  id: `repo-${String(p.id)}`,
+                  name: String(live.githubRepo),
+                  fullName: `${live.githubOrg}/${live.githubRepo}`,
+                  defaultBranch: 'develop' as const,
+                  protectedBranches: ['develop', 'master', 'main'],
+                  connectionState: 'Connected (demo)' as const,
+                  lastSyncedAt: new Date().toISOString(),
+                  activeModuleLocks: [],
+                },
+              ]
+            : [],
+          readiness: {
+            rootClaudeMd: true,
+            moduleDocs: true,
+            architectureDocs: true,
+            adrs: true,
+            businessRules: true,
+            testingGuide: true,
+            gitBranchProtection: Boolean(live?.githubConnected),
+            agentPermissions: true,
+          },
+          workflowSettings: {
+            autoMergeToDevelop: true,
+            maxParallelTickets: 2,
+            diffBudgetFiles: 25,
+            diffBudgetLines: 800,
+            coverageThreshold: 0.8,
+            shadowMode: false,
+          },
+        }));
+
+        const liveTickets: Ticket[] = (json.data.tickets || []).map((t: Record<string, unknown>) => ({
+          id: String(t.id),
+          tenantId: String(t.tenantId || 'tenant-msp-default'),
+          environment: 'prod' as const,
+          key: String(t.ticketKey),
+          title: String(t.title),
+          description: String(t.description || ''),
+          category: (t.category as Ticket['category']) || 'Bug fix',
+          projectId: String(t.projectId || 'proj-msp-core'),
+          repositoryId: `repo-${String(t.projectId || 'proj-msp-core')}`,
+          repositoryName: String(t.repositoryName || `${live?.githubOrg || ''}/${live?.githubRepo || ''}`),
+          priority: (t.priority as Ticket['priority']) || 'Medium',
+          risk: (t.risk as Ticket['risk']) || 'low',
+          reporter: String(t.reporter || 'Jira Webhook'),
+          assignee: String(t.assignee || 'MSP AI Pipeline'),
+          aiEligible: Boolean(t.aiEligible ?? true),
+          outOfAutonomousScope: Boolean(t.outOfAutonomousScope ?? false),
+          targetBranch: 'develop' as const,
+          scenarioId: 'happy_path' as const,
+          state: (t.state as Ticket['state']) || 'NEW',
+          currentAgent: (t.currentAgent as Ticket['currentAgent']) ?? null,
+          branch: (t.branch as string | undefined) || undefined,
+          headSha: (t.headSha as string | undefined) || undefined,
+          pullRequestNumber: t.pullRequestNumber != null ? Number(t.pullRequestNumber) : undefined,
+          loopCount: Number(t.loopCount ?? 0),
+          maxLoops: Number(t.maxLoops ?? 3),
+          expectedBehaviour: String(t.expectedBehaviour || ''),
+          rawAcceptanceCriteria: Array.isArray(t.rawAcceptanceCriteria)
+            ? (t.rawAcceptanceCriteria as string[])
+            : [],
+          relevantModules: Array.isArray(t.relevantModules) ? (t.relevantModules as string[]) : [],
+          referenceLinks: [],
+          attachments: [],
+          requirementSpecs: [],
+          implementationReports: [],
+          testReports: [],
+          reviewReports: [],
+          mergeResults: [],
+          transitions: [],
+          agentRuns: [],
+          estimatedCostUsd: Number(t.estimatedCostUsd ?? 0),
+          createdAt: String(t.createdAt || new Date().toISOString()),
+          updatedAt: String(t.updatedAt || new Date().toISOString()),
+          startedAt: String(t.createdAt || new Date().toISOString()),
+          simulationStepIndex: 0,
+        }));
+
+        const liveEvents = (json.data.events || []).map((e: Record<string, unknown>) => ({
+          id: String(e.id),
+          tenantId: String(e.tenantId || 'tenant-msp-default'),
+          environment: 'prod' as const,
+          ticketId: (e.ticketId as string | undefined) || undefined,
+          ticketKey: (e.ticketKey as string | undefined) || undefined,
+          agentId: (e.agentId as WorkspaceState['events'][number]['agentId']) || 'Orchestrator',
+          level: (e.level as EventLevel) || 'INFO',
+          timestamp: String(e.createdAt || new Date().toISOString()),
+          summary: String(e.summary || ''),
+          technicalLog: (e.technicalLog as string | undefined) || undefined,
+        }));
+
+        setState((prev) => ({
+          ...prev,
+          prodConfig: {
+            ...prev.prodConfig,
+            claudeKeyConfigured: Boolean(live?.aiConfigured || prev.prodConfig.claudeKeyConfigured),
+            claudeKeyMasked: live?.aiConfigured
+              ? `${live.aiProvider}:${live.aiModel} (live env)`
+              : prev.prodConfig.claudeKeyMasked,
+            githubOrg: live?.githubOrg || prev.prodConfig.githubOrg,
+            githubRepo: live?.githubRepo || prev.prodConfig.githubRepo,
+            githubAppsInstalled: Boolean(live?.githubConnected || prev.prodConfig.githubAppsInstalled),
+            masterProtectionVerified: Boolean(live?.githubConnected || prev.prodConfig.masterProtectionVerified),
+            jiraSiteUrl: live?.jiraSiteUrl || prev.prodConfig.jiraSiteUrl,
+            jiraProjectKey: prev.prodConfig.jiraProjectKey || (live?.jiraConnected ? 'KAN' : ''),
+            jiraWebhookConfigured: Boolean(live?.jiraWebhookConfigured || prev.prodConfig.jiraWebhookConfigured),
+          },
+          projects: [
+            ...prev.projects.filter((p) => (p.environment ?? 'demo') !== 'prod'),
+            ...liveProjects,
+          ],
+          tickets: [
+            ...prev.tickets.filter((t) => (t.environment ?? 'demo') !== 'prod'),
+            ...liveTickets,
+          ],
+          events: [
+            ...prev.events.filter((e) => (e.environment ?? 'demo') !== 'prod'),
+            ...liveEvents,
+          ],
+        }));
+      } catch {
+        // Ignore network errors in offline/demo/test environments
+      }
+    }
+
+    syncLiveProdBackend();
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrated, state.appMode]);
+
   const setRole = useCallback(
     (role: UserRole) => {
       const matchingUser = stateRef.current.users.find((u) => u.role === role);
