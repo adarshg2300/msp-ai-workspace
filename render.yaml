@@ -1,0 +1,52 @@
+# =============================================================================
+# MSP AI WORKSPACE — Render.com Free Tier Blueprint (₹0 / $0 Forever)
+# Region: Singapore (matches Neon AWS ap-southeast-1 for lowest DB latency!)
+# =============================================================================
+services:
+  - type: web
+    name: msp-ai-workspace
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: AI_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: PGSSLMODE
+        value: require
+      - key: MONTHLY_BUDGET_USD
+        value: "10.00"
+      - key: PER_TICKET_LIMIT_USD
+        value: "0.50"
+      - key: BUDGET_HARD_STOP
+        value: "true"
+      # Secrets below are prompted securely in Render Dashboard (never stored in Git):
+      - key: DATABASE_URL
+        sync: false
+      - key: MSP_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GITHUB_ORG
+        value: adarshg2300
+      - key: GITHUB_REPO
+        value: msp-ai-workspace
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_WEBHOOK_SECRET
+        sync: false
+      - key: JIRA_BASE_URL
+        value: https://guptaag0018.atlassian.net
+      - key: JIRA_EMAIL
+        value: guptaag0018@gmail.com
+      - key: JIRA_API_TOKEN
+        sync: false
+      - key: JIRA_WEBHOOK_SECRET
+        sync: false

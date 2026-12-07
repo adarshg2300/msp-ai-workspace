@@ -1,0 +1,106 @@
+# =============================================================================
+# MSP AI WORKSPACE — Local & Self-Hosted Docker Compose Stack (100% FREE)
+#
+# Usage:
+#   Start full stack (App + PostgreSQL):   docker compose up -d --build
+#   Start with DB GUI (Adminer on :8080):  docker compose --profile tools up -d
+#   View logs:                             docker compose logs -f app
+#   Stop cleanly:                          docker compose down
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: msp-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-msp_workspace}
+      POSTGRES_USER: ${POSTGRES_USER:-msp_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-msp_local_dev_pass}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    # Memory-optimized flags for low-RAM laptops & free cloud VMs
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - max_connections=50
+      - -c
+      - work_mem=4MB
+    volumes:
+      - msp_pg_data:/var/lib/postgresql/data
+      - ./db/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./db/seed/001_seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-msp_admin} -d ${POSTGRES_DB:-msp_workspace}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: msp-backend-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-msp_admin}:${POSTGRES_PASSWORD:-msp_local_dev_pass}@postgres:5432/${POSTGRES_DB:-msp_workspace}
+      MSP_API_KEY: ${MSP_API_KEY:-msp-local-dev-api-key}
+      JIRA_WEBHOOK_SECRET: ${JIRA_WEBHOOK_SECRET:-msp-demo-jira-secret}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-msp-demo-github-secret}
+      # AI Provider (Optional — runs in zero-cost deterministic mode if left empty)
+      AI_PROVIDER: ${AI_PROVIDER:-none}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      # Cost Guardrails (Prevents surprise bills!)
+      MONTHLY_BUDGET_USD: ${MONTHLY_BUDGET_USD:-10}
+      PER_TICKET_LIMIT_USD: ${PER_TICKET_LIMIT_USD:-0.50}
+      BUDGET_HARD_STOP: ${BUDGET_HARD_STOP:-true}
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+  # Optional ultra-lightweight PostgreSQL web UI (run with: docker compose --profile tools up -d)
+  adminer:
+    image: adminer:4.8.1-standalone
+    container_name: msp-db-adminer
+    profiles: ["tools"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+
+volumes:
+  msp_pg_data:
+    driver: local

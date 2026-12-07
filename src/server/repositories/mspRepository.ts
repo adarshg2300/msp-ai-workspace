@@ -1,0 +1,1137 @@
+import crypto from 'node:crypto';
+import type { ContractKind } from '@/domain/contracts/schemas';
+import { validateContract } from '@/domain/contracts/schemas';
+import type {
+  AgentId,
+  ApprovalType,
+  EventLevel,
+  PriorityLevel,
+  RiskLevel,
+  TicketCategory,
+  UserRole,
+  WorkflowState,
+} from '@/domain/models/types';
+import { OUT_OF_SCOPE_CATEGORIES } from '@/domain/models/types';
+import {
+  canTransition,
+  checkLoopLimit,
+  validateBranchTarget,
+} from '@/domain/state-machine/workflowMachine';
+import { dbQuery, isDatabaseConfigured, withTransaction } from '@/server/db/pool';
+
+export interface DbProjectRecord {
+  id: string;
+  tenantId: string;
+  projectKey: string;
+  name: string;
+  description: string;
+  techStack: string[];
+  ticketSystem: 'Jira' | 'Azure DevOps' | 'Linear';
+  ticketSystemState: string;
+  environment: 'demo' | 'prod';
+  createdAt: string;
+}
+
+export interface DbTicketRecord {
+  id: string;
+  tenantId: string;
+  projectId: string;
+  repositoryName: string;
+  ticketKey: string;
+  title: string;
+  description: string;
+  category: TicketCategory;
+  priority: PriorityLevel;
+  risk: RiskLevel;
+  reporter: string;
+  assignee: string;
+  aiEligible: boolean;
+  outOfAutonomousScope: boolean;
+  targetBranch: 'develop';
+  state: WorkflowState;
+  currentAgent: AgentId | null;
+  branch: string | null;
+  headSha: string | null;
+  pullRequestNumber: number | null;
+  loopCount: number;
+  maxLoops: number;
+  estimatedCostUsd: number;
+  expectedBehaviour: string;
+  rawAcceptanceCriteria: string[];
+  relevantModules: string[];
+  escalationSummary: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DbTransitionRecord {
+  id: string;
+  ticketId: string;
+  fromState: WorkflowState | null;
+  toState: WorkflowState;
+  reason: string;
+  actor: string;
+  idempotencyKey: string | null;
+  createdAt: string;
+}
+
+export interface DbContractRecord {
+  id: string;
+  ticketId: string;
+  agentId: AgentId;
+  contractKind: ContractKind;
+  version: number;
+  headSha: string | null;
+  payload: unknown;
+  createdAt: string;
+}
+
+export interface DbApprovalRecord {
+  id: string;
+  tenantId: string;
+  ticketId: string;
+  ticketKey: string;
+  ticketTitle: string;
+  approvalType: ApprovalType;
+  risk: RiskLevel;
+  requestingAgent: string;
+  reason: string;
+  assignedApprover: string;
+  allowedRoles: UserRole[];
+  status: 'Pending' | 'Approved' | 'Rejected' | 'Info Requested';
+  decidedBy: string | null;
+  decidedAt: string | null;
+  decisionReason: string | null;
+  submittedAt: string;
+}
+
+export interface DbAuditEventRecord {
+  id: string;
+  tenantId: string;
+  ticketId: string | null;
+  ticketKey: string | null;
+  agentId: string | null;
+  level: EventLevel;
+  summary: string;
+  technicalLog: string | null;
+  createdAt: string;
+}
+
+export interface TenantBudgetSummary {
+  tenantId: string;
+  monthlyBudgetUsd: number;
+  perTicketLimitUsd: number;
+  perStageLimitUsd: number;
+  currentMonthSpendUsd: number;
+  remainingUsd: number;
+  utilizationPct: number;
+  budgetHardStop: boolean;
+  hardStopped: boolean;
+  globalKillSwitch: boolean;
+}
+
+export interface CreateProjectInput {
+  projectKey: string;
+  name: string;
+  description?: string;
+  techStack?: string[];
+  ticketSystem?: 'Jira' | 'Azure DevOps' | 'Linear';
+  repoFullName?: string;
+}
+
+export interface CreateTicketInput {
+  projectId?: string;
+  ticketKey?: string;
+  title: string;
+  description: string;
+  category?: TicketCategory;
+  priority?: PriorityLevel;
+  risk?: RiskLevel;
+  repositoryName?: string;
+  targetBranch?: string;
+  expectedBehaviour?: string;
+  rawAcceptanceCriteria?: string[];
+  relevantModules?: string[];
+}
+
+// =============================================================================
+// In-Memory Fallback Store (Active only when DATABASE_URL is not configured)
+// Keeps unit tests & zero-setup mode fast and functional without Postgres.
+// =============================================================================
+interface MemoryStore {
+  projects: DbProjectRecord[];
+  tickets: DbTicketRecord[];
+  transitions: DbTransitionRecord[];
+  contracts: DbContractRecord[];
+  approvals: DbApprovalRecord[];
+  events: DbAuditEventRecord[];
+  deliveries: Set<string>;
+  monthlySpendUsd: number;
+  killSwitch: boolean;
+}
+
+function createMemoryStore(): MemoryStore {
+  const now = new Date().toISOString();
+  return {
+    projects: [
+      {
+        id: 'proj-msp-core',
+        tenantId: 'tenant-msp-default',
+        projectKey: 'MSP',
+        name: 'MSP Core Delivery Platform',
+        description: 'Default workspace project (in-memory fallback mode).',
+        techStack: ['TypeScript', 'Next.js', 'PostgreSQL', 'Docker', 'Kubernetes'],
+        ticketSystem: 'Jira',
+        ticketSystemState: 'Not connected',
+        environment: 'prod',
+        createdAt: now,
+      },
+    ],
+    tickets: [
+      {
+        id: 'tkt-msp-1001',
+        tenantId: 'tenant-msp-default',
+        projectId: 'proj-msp-core',
+        repositoryName: 'your-org/msp-core-api',
+        ticketKey: 'MSP-1001',
+        title: 'Add rate limiting header to public health check endpoint',
+        description: 'Return X-RateLimit-Remaining header on /api/health responses.',
+        category: 'Small feature',
+        priority: 'Medium',
+        risk: 'low',
+        reporter: 'Workspace Admin',
+        assignee: 'MSP AI Pipeline',
+        aiEligible: true,
+        outOfAutonomousScope: false,
+        targetBranch: 'develop',
+        state: 'NEW',
+        currentAgent: null,
+        branch: null,
+        headSha: null,
+        pullRequestNumber: null,
+        loopCount: 0,
+        maxLoops: 3,
+        estimatedCostUsd: 0,
+        expectedBehaviour: 'GET /api/health returns 200 with X-RateLimit-Remaining header.',
+        rawAcceptanceCriteria: ['GET /api/health returns HTTP 200 with rate limit header'],
+        relevantModules: ['src/app/api/health'],
+        escalationSummary: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    transitions: [
+      {
+        id: 'tr-msp-1001-init',
+        ticketId: 'tkt-msp-1001',
+        fromState: null,
+        toState: 'NEW',
+        reason: 'Initial ticket created.',
+        actor: 'System Bootstrap',
+        idempotencyKey: 'seed:MSP-1001:NEW',
+        createdAt: now,
+      },
+    ],
+    contracts: [],
+    approvals: [],
+    events: [
+      {
+        id: 'evt-init-1',
+        tenantId: 'tenant-msp-default',
+        ticketId: 'tkt-msp-1001',
+        ticketKey: 'MSP-1001',
+        agentId: 'Orchestrator',
+        level: 'INFO',
+        summary: 'Backend initialized in in-memory fallback mode (set DATABASE_URL for PostgreSQL).',
+        technicalLog: null,
+        createdAt: now,
+      },
+    ],
+    deliveries: new Set<string>(),
+    monthlySpendUsd: 0,
+    killSwitch: false,
+  };
+}
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __mspMemoryStore: MemoryStore | undefined;
+}
+
+function getMemoryStore(): MemoryStore {
+  if (!globalThis.__mspMemoryStore) {
+    globalThis.__mspMemoryStore = createMemoryStore();
+  }
+  return globalThis.__mspMemoryStore;
+}
+
+export function resetMemoryStoreForTest(): void {
+  globalThis.__mspMemoryStore = createMemoryStore();
+}
+
+// =============================================================================
+// Row Mappers (PostgreSQL snake_case -> Domain camelCase)
+// =============================================================================
+function mapProjectRow(r: Record<string, unknown>): DbProjectRecord {
+  return {
+    id: String(r.id),
+    tenantId: String(r.tenant_id),
+    projectKey: String(r.project_key),
+    name: String(r.name),
+    description: String(r.description ?? ''),
+    techStack: Array.isArray(r.tech_stack) ? (r.tech_stack as string[]) : [],
+    ticketSystem: (r.ticket_system as DbProjectRecord['ticketSystem']) || 'Jira',
+    ticketSystemState: String(r.ticket_system_state ?? 'Not connected'),
+    environment: (r.environment as 'demo' | 'prod') || 'prod',
+    createdAt: new Date(String(r.created_at)).toISOString(),
+  };
+}
+
+function mapTicketRow(r: Record<string, unknown>): DbTicketRecord {
+  return {
+    id: String(r.id),
+    tenantId: String(r.tenant_id),
+    projectId: String(r.project_id),
+    repositoryName: String(r.repository_name ?? ''),
+    ticketKey: String(r.ticket_key),
+    title: String(r.title),
+    description: String(r.description ?? ''),
+    category: (r.category as TicketCategory) || 'Bug fix',
+    priority: (r.priority as PriorityLevel) || 'Medium',
+    risk: (r.risk as RiskLevel) || 'low',
+    reporter: String(r.reporter ?? 'system'),
+    assignee: String(r.assignee ?? 'MSP AI Pipeline'),
+    aiEligible: Boolean(r.ai_eligible),
+    outOfAutonomousScope: Boolean(r.out_of_autonomous_scope),
+    targetBranch: 'develop',
+    state: r.state as WorkflowState,
+    currentAgent: (r.current_agent as AgentId | null) ?? null,
+    branch: (r.branch as string | null) ?? null,
+    headSha: (r.head_sha as string | null) ?? null,
+    pullRequestNumber: r.pull_request_number != null ? Number(r.pull_request_number) : null,
+    loopCount: Number(r.loop_count ?? 0),
+    maxLoops: Number(r.max_loops ?? 3),
+    estimatedCostUsd: Number(r.estimated_cost_usd ?? 0),
+    expectedBehaviour: String(r.expected_behaviour ?? ''),
+    rawAcceptanceCriteria: Array.isArray(r.raw_acceptance_criteria)
+      ? (r.raw_acceptance_criteria as string[])
+      : [],
+    relevantModules: Array.isArray(r.relevant_modules) ? (r.relevant_modules as string[]) : [],
+    escalationSummary: (r.escalation_summary as string | null) ?? null,
+    createdAt: new Date(String(r.created_at)).toISOString(),
+    updatedAt: new Date(String(r.updated_at)).toISOString(),
+  };
+}
+
+// =============================================================================
+// Repository Functions
+// =============================================================================
+
+export async function getTenantBudget(tenantId: string): Promise<TenantBudgetSummary> {
+  const defaultMonthly = Number(process.env.MONTHLY_BUDGET_USD || 10);
+  const defaultPerTicket = Number(process.env.PER_TICKET_LIMIT_USD || 0.5);
+  const defaultHardStop = (process.env.BUDGET_HARD_STOP || 'true').toLowerCase() !== 'false';
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const remaining = Math.max(0, Number((defaultMonthly - mem.monthlySpendUsd).toFixed(4)));
+    const util = defaultMonthly > 0 ? Number(((mem.monthlySpendUsd / defaultMonthly) * 100).toFixed(2)) : 0;
+    return {
+      tenantId,
+      monthlyBudgetUsd: defaultMonthly,
+      perTicketLimitUsd: defaultPerTicket,
+      perStageLimitUsd: 0.35,
+      currentMonthSpendUsd: mem.monthlySpendUsd,
+      remainingUsd: remaining,
+      utilizationPct: util,
+      budgetHardStop: defaultHardStop,
+      hardStopped: defaultHardStop && mem.monthlySpendUsd >= defaultMonthly,
+      globalKillSwitch: mem.killSwitch,
+    };
+  }
+
+  const res = await dbQuery(
+    `SELECT id, monthly_budget_usd, per_ticket_limit_usd, per_stage_limit_usd,
+            current_month_spend_usd, budget_hard_stop, global_kill_switch
+     FROM tenants WHERE id = $1`,
+    [tenantId]
+  );
+
+  if (res.rows.length === 0) {
+    return {
+      tenantId,
+      monthlyBudgetUsd: defaultMonthly,
+      perTicketLimitUsd: defaultPerTicket,
+      perStageLimitUsd: 0.35,
+      currentMonthSpendUsd: 0,
+      remainingUsd: defaultMonthly,
+      utilizationPct: 0,
+      budgetHardStop: defaultHardStop,
+      hardStopped: false,
+      globalKillSwitch: false,
+    };
+  }
+
+  const row = res.rows[0];
+  const monthly = Number(row.monthly_budget_usd);
+  const spend = Number(row.current_month_spend_usd);
+  const hardStop = Boolean(row.budget_hard_stop);
+  return {
+    tenantId,
+    monthlyBudgetUsd: monthly,
+    perTicketLimitUsd: Number(row.per_ticket_limit_usd),
+    perStageLimitUsd: Number(row.per_stage_limit_usd),
+    currentMonthSpendUsd: spend,
+    remainingUsd: Math.max(0, Number((monthly - spend).toFixed(4))),
+    utilizationPct: monthly > 0 ? Number(((spend / monthly) * 100).toFixed(2)) : 0,
+    budgetHardStop: hardStop,
+    hardStopped: hardStop && spend >= monthly,
+    globalKillSwitch: Boolean(row.global_kill_switch),
+  };
+}
+
+export async function listProjects(tenantId: string): Promise<DbProjectRecord[]> {
+  if (!isDatabaseConfigured()) {
+    return getMemoryStore().projects.filter((p) => p.tenantId === tenantId);
+  }
+  const res = await dbQuery(
+    `SELECT id, tenant_id, project_key, name, description, tech_stack,
+            ticket_system, ticket_system_state, environment, created_at
+     FROM projects
+     WHERE tenant_id = $1
+     ORDER BY created_at DESC`,
+    [tenantId]
+  );
+  return res.rows.map((r) => mapProjectRow(r));
+}
+
+export async function createProject(
+  tenantId: string,
+  input: CreateProjectInput
+): Promise<DbProjectRecord> {
+  const id = `proj-${crypto.randomUUID().slice(0, 8)}`;
+  const key = input.projectKey.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'MSP';
+  const techStack = input.techStack ?? ['TypeScript', 'PostgreSQL'];
+  const ticketSystem = input.ticketSystem ?? 'Jira';
+
+  if (!isDatabaseConfigured()) {
+    const record: DbProjectRecord = {
+      id,
+      tenantId,
+      projectKey: key,
+      name: input.name.trim(),
+      description: input.description?.trim() ?? '',
+      techStack,
+      ticketSystem,
+      ticketSystemState: 'Not connected',
+      environment: 'prod',
+      createdAt: new Date().toISOString(),
+    };
+    getMemoryStore().projects.unshift(record);
+    return record;
+  }
+
+  return withTransaction(async (client) => {
+    const res = await client.query(
+      `INSERT INTO projects (id, tenant_id, project_key, name, description, tech_stack, ticket_system, environment)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'prod')
+       RETURNING id, tenant_id, project_key, name, description, tech_stack,
+                 ticket_system, ticket_system_state, environment, created_at`,
+      [id, tenantId, key, input.name.trim(), input.description?.trim() ?? '', techStack, ticketSystem]
+    );
+
+    if (input.repoFullName?.trim()) {
+      const repoId = `repo-${crypto.randomUUID().slice(0, 8)}`;
+      const fullName = input.repoFullName.trim();
+      const shortName = fullName.split('/').pop() || fullName;
+      await client.query(
+        `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, default_branch)
+         VALUES ($1, $2, $3, $4, $5, 'develop')
+         ON CONFLICT (tenant_id, full_name) DO NOTHING`,
+        [repoId, tenantId, id, shortName, fullName]
+      );
+    }
+
+    return mapProjectRow(res.rows[0]);
+  });
+}
+
+export async function listTickets(
+  tenantId: string,
+  filters?: { state?: string; risk?: string; search?: string; limit?: number }
+): Promise<DbTicketRecord[]> {
+  const limit = Math.min(Math.max(filters?.limit ?? 50, 1), 200);
+
+  if (!isDatabaseConfigured()) {
+    return getMemoryStore()
+      .tickets.filter((t) => {
+        if (t.tenantId !== tenantId) return false;
+        if (filters?.state && t.state !== filters.state) return false;
+        if (filters?.risk && t.risk !== filters.risk) return false;
+        if (filters?.search) {
+          const q = filters.search.toLowerCase();
+          if (
+            !t.title.toLowerCase().includes(q) &&
+            !t.ticketKey.toLowerCase().includes(q) &&
+            !t.description.toLowerCase().includes(q)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .slice(0, limit);
+  }
+
+  const conditions: string[] = ['tenant_id = $1'];
+  const values: unknown[] = [tenantId];
+
+  if (filters?.state) {
+    values.push(filters.state);
+    conditions.push(`state = $${values.length}`);
+  }
+  if (filters?.risk) {
+    values.push(filters.risk);
+    conditions.push(`risk = $${values.length}`);
+  }
+  if (filters?.search) {
+    values.push(`%${filters.search}%`);
+    conditions.push(`(title ILIKE $${values.length} OR ticket_key ILIKE $${values.length})`);
+  }
+
+  values.push(limit);
+
+  const res = await dbQuery(
+    `SELECT * FROM tickets
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY updated_at DESC
+     LIMIT $${values.length}`,
+    values
+  );
+
+  return res.rows.map((r) => mapTicketRow(r));
+}
+
+export async function getTicketDetail(
+  tenantId: string,
+  idOrKey: string
+): Promise<{
+  ticket: DbTicketRecord;
+  transitions: DbTransitionRecord[];
+  contracts: DbContractRecord[];
+  approvals: DbApprovalRecord[];
+} | null> {
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const ticket = mem.tickets.find(
+      (t) => t.tenantId === tenantId && (t.id === idOrKey || t.ticketKey === idOrKey)
+    );
+    if (!ticket) return null;
+    return {
+      ticket,
+      transitions: mem.transitions.filter((tr) => tr.ticketId === ticket.id),
+      contracts: mem.contracts.filter((c) => c.ticketId === ticket.id),
+      approvals: mem.approvals.filter((a) => a.ticketId === ticket.id),
+    };
+  }
+
+  const ticketRes = await dbQuery(
+    `SELECT * FROM tickets WHERE tenant_id = $1 AND (id = $2 OR ticket_key = $2) LIMIT 1`,
+    [tenantId, idOrKey]
+  );
+  if (ticketRes.rows.length === 0) return null;
+  const ticket = mapTicketRow(ticketRes.rows[0]);
+
+  const [trRes, ctRes, apRes] = await Promise.all([
+    dbQuery(
+      `SELECT id, ticket_id, from_state, to_state, reason, actor, idempotency_key, created_at
+       FROM workflow_transitions WHERE ticket_id = $1 ORDER BY created_at ASC`,
+      [ticket.id]
+    ),
+    dbQuery(
+      `SELECT id, ticket_id, agent_id, contract_kind, version, head_sha, payload, created_at
+       FROM agent_contracts WHERE ticket_id = $1 ORDER BY created_at ASC`,
+      [ticket.id]
+    ),
+    dbQuery(
+      `SELECT * FROM approvals WHERE ticket_id = $1 ORDER BY submitted_at DESC`,
+      [ticket.id]
+    ),
+  ]);
+
+  return {
+    ticket,
+    transitions: trRes.rows.map((r) => ({
+      id: String(r.id),
+      ticketId: String(r.ticket_id),
+      fromState: (r.from_state as WorkflowState | null) ?? null,
+      toState: r.to_state as WorkflowState,
+      reason: String(r.reason),
+      actor: String(r.actor),
+      idempotencyKey: (r.idempotency_key as string | null) ?? null,
+      createdAt: new Date(String(r.created_at)).toISOString(),
+    })),
+    contracts: ctRes.rows.map((r) => ({
+      id: String(r.id),
+      ticketId: String(r.ticket_id),
+      agentId: r.agent_id as AgentId,
+      contractKind: r.contract_kind as ContractKind,
+      version: Number(r.version),
+      headSha: (r.head_sha as string | null) ?? null,
+      payload: r.payload,
+      createdAt: new Date(String(r.created_at)).toISOString(),
+    })),
+    approvals: apRes.rows.map((r) => ({
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      ticketId: String(r.ticket_id),
+      ticketKey: String(r.ticket_key),
+      ticketTitle: String(r.ticket_title),
+      approvalType: r.approval_type as ApprovalType,
+      risk: r.risk as RiskLevel,
+      requestingAgent: String(r.requesting_agent),
+      reason: String(r.reason),
+      assignedApprover: String(r.assigned_approver),
+      allowedRoles: (r.allowed_roles as UserRole[]) || ['Admin', 'Tech Lead'],
+      status: r.status as DbApprovalRecord['status'],
+      decidedBy: (r.decided_by as string | null) ?? null,
+      decidedAt: r.decided_at ? new Date(String(r.decided_at)).toISOString() : null,
+      decisionReason: (r.decision_reason as string | null) ?? null,
+      submittedAt: new Date(String(r.submitted_at)).toISOString(),
+    })),
+  };
+}
+
+export async function createTicket(
+  tenantId: string,
+  actor: string,
+  input: CreateTicketInput
+): Promise<{ ok: true; ticket: DbTicketRecord } | { ok: false; code: string; message: string; status: number }> {
+  const targetBranch = input.targetBranch || 'develop';
+  const branchCheck = validateBranchTarget(targetBranch);
+  if (!branchCheck.allowed) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN_TARGET_BRANCH',
+      message: branchCheck.reason || 'Only develop branch is permitted for autonomous tickets.',
+      status: 403,
+    };
+  }
+
+  const category: TicketCategory = input.category ?? 'Bug fix';
+  const outOfScope = OUT_OF_SCOPE_CATEGORIES.includes(category);
+  const id = `tkt-${crypto.randomUUID().slice(0, 8)}`;
+  const ticketKey =
+    input.ticketKey?.trim().toUpperCase() || `MSP-${Math.floor(1100 + Math.random() * 8800)}`;
+  const projectId = input.projectId || 'proj-msp-core';
+  const now = new Date().toISOString();
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const ticket: DbTicketRecord = {
+      id,
+      tenantId,
+      projectId,
+      repositoryName: input.repositoryName?.trim() || 'your-org/msp-core-api',
+      ticketKey,
+      title: input.title.trim(),
+      description: input.description.trim(),
+      category,
+      priority: input.priority ?? 'Medium',
+      risk: input.risk ?? 'low',
+      reporter: actor,
+      assignee: outOfScope ? 'Human Engineering' : 'MSP AI Pipeline',
+      aiEligible: !outOfScope,
+      outOfAutonomousScope: outOfScope,
+      targetBranch: 'develop',
+      state: 'NEW',
+      currentAgent: null,
+      branch: null,
+      headSha: null,
+      pullRequestNumber: null,
+      loopCount: 0,
+      maxLoops: 3,
+      estimatedCostUsd: 0,
+      expectedBehaviour: input.expectedBehaviour?.trim() || '',
+      rawAcceptanceCriteria: input.rawAcceptanceCriteria ?? [],
+      relevantModules: input.relevantModules ?? [],
+      escalationSummary: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    mem.tickets.unshift(ticket);
+    mem.transitions.push({
+      id: `tr-${crypto.randomUUID().slice(0, 8)}`,
+      ticketId: id,
+      fromState: null,
+      toState: 'NEW',
+      reason: 'Ticket created via REST API.',
+      actor,
+      idempotencyKey: `create:${ticketKey}:NEW`,
+      createdAt: now,
+    });
+    mem.events.unshift({
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      ticketId: id,
+      ticketKey,
+      agentId: 'Orchestrator',
+      level: outOfScope ? 'WARNING' : 'SUCCESS',
+      summary: outOfScope
+        ? `Ticket ${ticketKey} created and flagged out of autonomous scope (${category}).`
+        : `Ticket ${ticketKey} created targeting develop branch.`,
+      technicalLog: null,
+      createdAt: now,
+    });
+    return { ok: true, ticket };
+  }
+
+  const created = await withTransaction(async (client) => {
+    const res = await client.query(
+      `INSERT INTO tickets (
+        id, tenant_id, project_id, repository_name, ticket_key, title, description,
+        category, priority, risk, reporter, assignee, ai_eligible, out_of_autonomous_scope,
+        target_branch, state, expected_behaviour, raw_acceptance_criteria, relevant_modules
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7,
+        $8, $9, $10, $11, $12, $13, $14,
+        'develop', 'NEW', $15, $16::jsonb, $17
+      )
+      RETURNING *`,
+      [
+        id,
+        tenantId,
+        projectId,
+        input.repositoryName?.trim() || 'your-org/msp-core-api',
+        ticketKey,
+        input.title.trim(),
+        input.description.trim(),
+        category,
+        input.priority ?? 'Medium',
+        input.risk ?? 'low',
+        actor,
+        outOfScope ? 'Human Engineering' : 'MSP AI Pipeline',
+        !outOfScope,
+        outOfScope,
+        input.expectedBehaviour?.trim() || '',
+        JSON.stringify(input.rawAcceptanceCriteria ?? []),
+        input.relevantModules ?? [],
+      ]
+    );
+
+    await client.query(
+      `INSERT INTO workflow_transitions (tenant_id, ticket_id, from_state, to_state, reason, actor, idempotency_key)
+       VALUES ($1, $2, NULL, 'NEW', 'Ticket created via REST API.', $3, $4)`,
+      [tenantId, id, actor, `create:${tenantId}:${ticketKey}:NEW`]
+    );
+
+    await client.query(
+      `INSERT INTO activity_events (tenant_id, ticket_id, ticket_key, agent_id, level, summary)
+       VALUES ($1, $2, $3, 'Orchestrator', $4, $5)`,
+      [
+        tenantId,
+        id,
+        ticketKey,
+        outOfScope ? 'WARNING' : 'SUCCESS',
+        outOfScope
+          ? `Ticket ${ticketKey} created and flagged out of autonomous scope (${category}).`
+          : `Ticket ${ticketKey} created targeting develop branch.`,
+      ]
+    );
+
+    return mapTicketRow(res.rows[0]);
+  });
+
+  return { ok: true, ticket: created };
+}
+
+export async function transitionTicketState(
+  tenantId: string,
+  idOrKey: string,
+  params: {
+    toState: WorkflowState;
+    reason: string;
+    actor: string;
+    agentId?: AgentId | null;
+    idempotencyKey?: string;
+  }
+): Promise<
+  | { ok: true; ticket: DbTicketRecord; escalated?: boolean }
+  | { ok: false; code: string; message: string; status: number }
+> {
+  const detail = await getTicketDetail(tenantId, idOrKey);
+  if (!detail) {
+    return { ok: false, code: 'NOT_FOUND', message: `Ticket "${idOrKey}" not found.`, status: 404 };
+  }
+
+  const { ticket } = detail;
+  if (!canTransition(ticket.state, params.toState)) {
+    return {
+      ok: false,
+      code: 'INVALID_TRANSITION',
+      message: `Transition ${ticket.state} -> ${params.toState} is forbidden by the deterministic state machine.`,
+      status: 409,
+    };
+  }
+
+  let nextState: WorkflowState = params.toState;
+  let nextLoopCount = ticket.loopCount;
+  let reason = params.reason;
+  let escalated = false;
+
+  // Enforce combined 3-loop escalation cap on return trips back to DEVELOPING
+  if (
+    (ticket.state === 'TESTS_FAILED' || ticket.state === 'CHANGES_REQUESTED') &&
+    params.toState === 'DEVELOPING'
+  ) {
+    const loopCheck = checkLoopLimit({
+      currentLoops: ticket.loopCount,
+      maxLoops: ticket.maxLoops,
+    });
+    if (loopCheck.exceeded) {
+      nextState = 'ESCALATED';
+      reason = loopCheck.reason || 'Max 3-loop limit reached; escalated to Tech Lead.';
+      escalated = true;
+    } else {
+      nextLoopCount = loopCheck.nextLoopCount;
+    }
+  }
+
+  const now = new Date().toISOString();
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    if (
+      params.idempotencyKey &&
+      mem.transitions.some((tr) => tr.idempotencyKey === params.idempotencyKey)
+    ) {
+      return { ok: true, ticket };
+    }
+    const fromState = ticket.state;
+    ticket.state = nextState;
+    ticket.loopCount = nextLoopCount;
+    ticket.currentAgent = params.agentId ?? null;
+    ticket.updatedAt = now;
+    if (escalated) {
+      ticket.escalationSummary = reason;
+    }
+    mem.transitions.push({
+      id: `tr-${crypto.randomUUID().slice(0, 8)}`,
+      ticketId: ticket.id,
+      fromState,
+      toState: nextState,
+      reason,
+      actor: params.actor,
+      idempotencyKey: params.idempotencyKey ?? null,
+      createdAt: now,
+    });
+    mem.events.unshift({
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      ticketId: ticket.id,
+      ticketKey: ticket.ticketKey,
+      agentId: params.agentId ?? 'Orchestrator',
+      level: escalated ? 'WARNING' : 'INFO',
+      summary: `${ticket.ticketKey}: ${fromState} -> ${nextState} (${reason})`,
+      technicalLog: null,
+      createdAt: now,
+    });
+    return { ok: true, ticket, escalated };
+  }
+
+  const updated = await withTransaction(async (client) => {
+    if (params.idempotencyKey) {
+      const dup = await client.query(
+        `SELECT id FROM workflow_transitions WHERE idempotency_key = $1 LIMIT 1`,
+        [params.idempotencyKey]
+      );
+      if (dup.rows.length > 0) {
+        return ticket;
+      }
+    }
+
+    const res = await client.query(
+      `UPDATE tickets
+       SET state = $1,
+           loop_count = $2,
+           current_agent = $3,
+           escalation_summary = COALESCE($4, escalation_summary),
+           completed_at = CASE WHEN $1 IN ('MERGED_TO_DEVELOP', 'STOPPED', 'REJECTED') THEN NOW() ELSE completed_at END
+       WHERE id = $5 AND tenant_id = $6
+       RETURNING *`,
+      [
+        nextState,
+        nextLoopCount,
+        params.agentId ?? null,
+        escalated ? reason : null,
+        ticket.id,
+        tenantId,
+      ]
+    );
+
+    await client.query(
+      `INSERT INTO workflow_transitions (tenant_id, ticket_id, from_state, to_state, reason, actor, idempotency_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        tenantId,
+        ticket.id,
+        ticket.state,
+        nextState,
+        reason,
+        params.actor,
+        params.idempotencyKey ?? null,
+      ]
+    );
+
+    await client.query(
+      `INSERT INTO activity_events (tenant_id, ticket_id, ticket_key, agent_id, level, summary)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        tenantId,
+        ticket.id,
+        ticket.ticketKey,
+        params.agentId ?? 'Orchestrator',
+        escalated ? 'WARNING' : 'INFO',
+        `${ticket.ticketKey}: ${ticket.state} -> ${nextState} (${reason})`,
+      ]
+    );
+
+    return mapTicketRow(res.rows[0]);
+  });
+
+  return { ok: true, ticket: updated, escalated };
+}
+
+export async function storeValidatedContract(
+  tenantId: string,
+  idOrKey: string,
+  params: {
+    agentId: AgentId;
+    contractKind: ContractKind;
+    payload: unknown;
+    headSha?: string | null;
+  }
+): Promise<
+  | { ok: true; contract: DbContractRecord }
+  | { ok: false; code: string; message: string; status: number; details?: string[] }
+> {
+  const validation = validateContract(params.contractKind, params.payload);
+  if (!validation.valid) {
+    return {
+      ok: false,
+      code: 'SCHEMA_VALIDATION_FAILED',
+      message: `Invalid ${params.contractKind} payload.`,
+      status: 422,
+      details: validation.errors,
+    };
+  }
+
+  const detail = await getTicketDetail(tenantId, idOrKey);
+  if (!detail) {
+    return { ok: false, code: 'NOT_FOUND', message: `Ticket "${idOrKey}" not found.`, status: 404 };
+  }
+
+  const existingOfKind = detail.contracts.filter((c) => c.contractKind === params.contractKind);
+  const nextVersion = existingOfKind.length + 1;
+  const now = new Date().toISOString();
+
+  if (!isDatabaseConfigured()) {
+    const record: DbContractRecord = {
+      id: `ct-${crypto.randomUUID().slice(0, 8)}`,
+      ticketId: detail.ticket.id,
+      agentId: params.agentId,
+      contractKind: params.contractKind,
+      version: nextVersion,
+      headSha: params.headSha ?? detail.ticket.headSha,
+      payload: validation.data,
+      createdAt: now,
+    };
+    getMemoryStore().contracts.push(record);
+    return { ok: true, contract: record };
+  }
+
+  const res = await dbQuery(
+    `INSERT INTO agent_contracts (tenant_id, ticket_id, agent_id, contract_kind, version, head_sha, payload)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+     RETURNING id, ticket_id, agent_id, contract_kind, version, head_sha, payload, created_at`,
+    [
+      tenantId,
+      detail.ticket.id,
+      params.agentId,
+      params.contractKind,
+      nextVersion,
+      params.headSha ?? detail.ticket.headSha,
+      JSON.stringify(validation.data),
+    ]
+  );
+
+  const r = res.rows[0];
+  return {
+    ok: true,
+    contract: {
+      id: String(r.id),
+      ticketId: String(r.ticket_id),
+      agentId: r.agent_id as AgentId,
+      contractKind: r.contract_kind as ContractKind,
+      version: Number(r.version),
+      headSha: (r.head_sha as string | null) ?? null,
+      payload: r.payload,
+      createdAt: new Date(String(r.created_at)).toISOString(),
+    },
+  };
+}
+
+export async function listApprovals(
+  tenantId: string,
+  status?: string
+): Promise<DbApprovalRecord[]> {
+  if (!isDatabaseConfigured()) {
+    return getMemoryStore().approvals.filter(
+      (a) => a.tenantId === tenantId && (!status || a.status === status)
+    );
+  }
+  const values: unknown[] = [tenantId];
+  let where = 'tenant_id = $1';
+  if (status) {
+    values.push(status);
+    where += ` AND status = $2`;
+  }
+  const res = await dbQuery(
+    `SELECT * FROM approvals WHERE ${where} ORDER BY submitted_at DESC LIMIT 100`,
+    values
+  );
+  return res.rows.map((r) => ({
+    id: String(r.id),
+    tenantId: String(r.tenant_id),
+    ticketId: String(r.ticket_id),
+    ticketKey: String(r.ticket_key),
+    ticketTitle: String(r.ticket_title),
+    approvalType: r.approval_type as ApprovalType,
+    risk: r.risk as RiskLevel,
+    requestingAgent: String(r.requesting_agent),
+    reason: String(r.reason),
+    assignedApprover: String(r.assigned_approver),
+    allowedRoles: (r.allowed_roles as UserRole[]) || ['Admin', 'Tech Lead'],
+    status: r.status as DbApprovalRecord['status'],
+    decidedBy: (r.decided_by as string | null) ?? null,
+    decidedAt: r.decided_at ? new Date(String(r.decided_at)).toISOString() : null,
+    decisionReason: (r.decision_reason as string | null) ?? null,
+    submittedAt: new Date(String(r.submitted_at)).toISOString(),
+  }));
+}
+
+export async function decideApprovalRecord(
+  tenantId: string,
+  approvalId: string,
+  params: {
+    decision: 'Approved' | 'Rejected' | 'Info Requested';
+    reason: string;
+    actor: string;
+    role: UserRole;
+  }
+): Promise<
+  | { ok: true; approval: DbApprovalRecord }
+  | { ok: false; code: string; message: string; status: number }
+> {
+  const existing = (await listApprovals(tenantId)).find((a) => a.id === approvalId);
+  if (!existing) {
+    return { ok: false, code: 'NOT_FOUND', message: `Approval "${approvalId}" not found.`, status: 404 };
+  }
+  if (!existing.allowedRoles.includes(params.role)) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN_ROLE',
+      message: `Role "${params.role}" is not authorized for "${existing.approvalType}". Allowed: ${existing.allowedRoles.join(', ')}.`,
+      status: 403,
+    };
+  }
+
+  const now = new Date().toISOString();
+  if (!isDatabaseConfigured()) {
+    existing.status = params.decision;
+    existing.decidedBy = params.actor;
+    existing.decidedAt = now;
+    existing.decisionReason = params.reason;
+    return { ok: true, approval: existing };
+  }
+
+  const res = await dbQuery(
+    `UPDATE approvals
+     SET status = $1, decided_by = $2, decided_at = NOW(), decision_reason = $3
+     WHERE id = $4 AND tenant_id = $5
+     RETURNING *`,
+    [params.decision, params.actor, params.reason, approvalId, tenantId]
+  );
+
+  const r = res.rows[0];
+  return {
+    ok: true,
+    approval: {
+      ...existing,
+      status: r.status as DbApprovalRecord['status'],
+      decidedBy: String(r.decided_by),
+      decidedAt: new Date(String(r.decided_at)).toISOString(),
+      decisionReason: String(r.decision_reason),
+    },
+  };
+}
+
+export async function listAuditEvents(
+  tenantId: string,
+  limit = 50
+): Promise<DbAuditEventRecord[]> {
+  const safeLimit = Math.min(Math.max(limit, 1), 200);
+  if (!isDatabaseConfigured()) {
+    return getMemoryStore()
+      .events.filter((e) => e.tenantId === tenantId)
+      .slice(0, safeLimit);
+  }
+  const res = await dbQuery(
+    `SELECT id, tenant_id, ticket_id, ticket_key, agent_id, level, summary, technical_log, created_at
+     FROM activity_events
+     WHERE tenant_id = $1
+     ORDER BY created_at DESC
+     LIMIT $2`,
+    [tenantId, safeLimit]
+  );
+  return res.rows.map((r) => ({
+    id: String(r.id),
+    tenantId: String(r.tenant_id),
+    ticketId: (r.ticket_id as string | null) ?? null,
+    ticketKey: (r.ticket_key as string | null) ?? null,
+    agentId: (r.agent_id as string | null) ?? null,
+    level: r.level as EventLevel,
+    summary: String(r.summary),
+    technicalLog: (r.technical_log as string | null) ?? null,
+    createdAt: new Date(String(r.created_at)).toISOString(),
+  }));
+}
+
+/**
+ * Durable PostgreSQL webhook deduplication (falls back cleanly when DATABASE_URL is unset).
+ */
+export async function recordWebhookDeliveryDurable(params: {
+  deliveryKey: string;
+  source: 'jira' | 'github' | 'linear' | 'ado' | 'slack';
+  eventType: string;
+  decision: string;
+  rawBody: string;
+}): Promise<{ duplicate: boolean; persistedToDb: boolean }> {
+  if (!isDatabaseConfigured()) {
+    return { duplicate: false, persistedToDb: false };
+  }
+  const payloadHash = crypto.createHash('sha256').update(params.rawBody, 'utf8').digest('hex');
+  try {
+    const res = await dbQuery(
+      `INSERT INTO webhook_deliveries (delivery_key, source, event_type, decision, payload_hash)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (delivery_key) DO NOTHING
+       RETURNING delivery_key`,
+      [params.deliveryKey, params.source, params.eventType, params.decision, payloadHash]
+    );
+    return { duplicate: res.rows.length === 0, persistedToDb: true };
+  } catch (err) {
+    console.warn('[msp-db] Durable webhook dedup skipped:', err instanceof Error ? err.message : err);
+    return { duplicate: false, persistedToDb: false };
+  }
+}

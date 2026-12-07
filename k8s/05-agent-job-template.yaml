@@ -1,0 +1,58 @@
+# =============================================================================
+# Ephemeral Agent Sandbox Job Template (A1-A5 Isolated Execution)
+# Spawned on-demand per ticket stage; auto-deleted 5 minutes after completion
+# so idle agent containers cost $0.00!
+# =============================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: msp-agent-sandbox-template
+  namespace: msp-ai-workspace
+  labels:
+    app: msp-agent-sandbox
+    agent-id: "A2"
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 600        # Hard 10-minute timeout prevents runaway compute
+  ttlSecondsAfterFinished: 300      # Auto-garbage-collect pod after 5 minutes
+  template:
+    metadata:
+      labels:
+        app: msp-agent-sandbox
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      containers:
+        - name: agent-runner
+          image: node:20-alpine
+          command: ["sh", "-c", "echo 'MSP Ephemeral Sandbox Ready for Ticket:' $TICKET_KEY"]
+          env:
+            - name: TICKET_KEY
+              value: "MSP-1001"
+            - name: AGENT_ID
+              value: "A2"
+            - name: TARGET_BRANCH
+              value: "develop"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: workspace-tmp
+              mountPath: /tmp
+      volumes:
+        - name: workspace-tmp
+          emptyDir:
+            sizeLimit: 512Mi

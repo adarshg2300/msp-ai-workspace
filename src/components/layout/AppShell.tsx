@@ -1,0 +1,403 @@
+'use client';
+
+import React, { useState } from 'react';
+import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
+import {
+  Activity,
+  BookOpen,
+  Bot,
+  Building2,
+  CheckSquare,
+  FolderGit2,
+  GitBranch,
+  HelpCircle,
+  LayoutDashboard,
+  ListTodo,
+  Menu,
+  Plus,
+  RotateCcw,
+  ShieldCheck,
+  Webhook,
+  Workflow,
+  X,
+} from 'lucide-react';
+import { useWorkspace } from '@/hooks/useWorkspace';
+import { cn } from '@/lib/utils/format';
+import { ErrorBoundary } from '@/components/shared/ErrorBoundary';
+import { HowItWorksModal } from '@/components/shared/HowItWorksModal';
+import { EventLevelBadge } from '@/components/shared/StatusBadges';
+
+export function AppShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const {
+    state,
+    tenantTickets,
+    tenantApprovals,
+    toasts,
+    dismissToast,
+    setAppMode,
+    setActiveTenant,
+    resetDemoWorkspace,
+  } = useWorkspace();
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [howItWorksOpen, setHowItWorksOpen] = useState(false);
+
+  const pendingApprovalsCount = tenantApprovals.filter((a) => a.status === 'Pending').length;
+  const activeWorkflowsCount = tenantTickets.filter(
+    (t) =>
+      t.aiEligible &&
+      !['MERGED_TO_DEVELOP', 'STOPPED', 'REJECTED', 'NEW'].includes(t.state)
+  ).length;
+
+  const isProd = state.appMode === 'prod';
+  const prodStepsDone = [
+    state.prodConfig.claudeKeyConfigured,
+    Boolean(state.prodConfig.githubOrg && state.prodConfig.githubRepo),
+    Boolean(state.prodConfig.jiraSiteUrl && state.prodConfig.jiraProjectKey),
+    state.prodConfig.masterProtectionVerified,
+  ].filter(Boolean).length;
+
+  const navItems = [
+    { href: '/dashboard', label: 'Overview', icon: LayoutDashboard },
+    {
+      href: '/workflow',
+      label: 'Live Pipeline',
+      icon: Workflow,
+      badge: activeWorkflowsCount > 0 ? activeWorkflowsCount : undefined,
+    },
+    { href: '/projects', label: 'Projects', icon: FolderGit2 },
+    { href: '/tasks', label: 'Tasks', icon: ListTodo, badge: tenantTickets.length > 0 ? tenantTickets.length : undefined },
+    { href: '/agents', label: '5 Agents', icon: Bot },
+    {
+      href: '/approvals',
+      label: 'Approvals',
+      icon: CheckSquare,
+      badge: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
+      highlightBadge: pendingApprovalsCount > 0,
+    },
+    { href: '/integrations', label: 'Webhooks', icon: Webhook },
+    { href: '/guide', label: 'Setup Guide', icon: BookOpen },
+    { href: '/audit', label: 'Audit Log', icon: Activity },
+  ];
+
+  const handleModeSwitch = (mode: 'demo' | 'prod') => {
+    setAppMode(mode);
+    if (mode === 'prod' && prodStepsDone < 4 && pathname !== '/guide') {
+      router.push('/guide');
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#FAFAFA] text-neutral-900">
+      {/* Subtle, Honest Mode Context Bar */}
+      <div
+        data-testid="demo-mode-banner"
+        className={cn(
+          'border-b px-4 py-1.5 text-xs transition-colors',
+          isProd
+            ? 'border-blue-200 bg-blue-50/80 text-blue-950'
+            : 'border-neutral-200 bg-white text-neutral-600'
+        )}
+      >
+        <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide',
+                isProd
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-neutral-100 text-neutral-800 border border-neutral-200'
+              )}
+            >
+              <span className={cn('h-1.5 w-1.5 rounded-full', isProd ? 'bg-white' : 'bg-emerald-500')} />
+              {isProd ? 'PROD SETUP MODE' : 'DEMO MODE'}
+            </span>
+            {isProd ? (
+              <span className="text-blue-900">
+                Production configuration workspace ({prodStepsDone}/4 connections ready).{' '}
+                <Link href="/guide" className="font-semibold underline hover:text-blue-700">
+                  Open Setup Guide
+                </Link>
+              </span>
+            ) : (
+              <span>
+                Local interactive simulation — step through A1–A5 without external keys.
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setHowItWorksOpen(true)}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
+            >
+              <HelpCircle className="h-3.5 w-3.5" />
+              Quick Tour
+            </button>
+            <button
+              type="button"
+              onClick={resetDemoWorkspace}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Reset
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Application Container */}
+      <div className="mx-auto flex max-w-[1480px]">
+        {/* Crisp Left Sidebar */}
+        <aside className="hidden w-60 shrink-0 flex-col border-r border-neutral-200/80 bg-white lg:flex">
+          <div className="flex h-16 items-center gap-2.5 border-b border-neutral-100 px-5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-neutral-900 text-white">
+              <GitBranch className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-[13px] font-bold tracking-tight text-neutral-900">
+                MSP Delivery
+              </div>
+              <div className="truncate text-[11px] text-neutral-500">
+                Multi-Agent Pipeline
+              </div>
+            </div>
+          </div>
+
+          <nav aria-label="Primary Navigation" className="flex-1 space-y-0.5 p-3">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive =
+                pathname === item.href || (item.href !== '/dashboard' && pathname?.startsWith(item.href));
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className={cn(
+                    'flex items-center justify-between rounded-lg px-3 py-2 text-[13px] font-medium transition-colors',
+                    isActive
+                      ? 'bg-neutral-900 text-white'
+                      : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
+                  )}
+                >
+                  <span className="flex items-center gap-2.5 truncate">
+                    <Icon className={cn('h-4 w-4 shrink-0', isActive ? 'text-white' : 'text-neutral-400')} />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge !== undefined && (
+                    <span
+                      className={cn(
+                        'rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+                        isActive
+                          ? 'bg-white/15 text-white'
+                          : item.highlightBadge
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-neutral-100 text-neutral-600'
+                      )}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                </Link>
+              );
+            })}
+          </nav>
+
+          {/* Subtle Branch Guardrail Footnote */}
+          <div className="m-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-[11px] text-neutral-600">
+            <div className="flex items-center gap-1.5 font-semibold text-neutral-900">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+              Branch Rule Active
+            </div>
+            <p className="mt-1 leading-relaxed">
+              Agents merge to <code className="font-mono font-semibold text-neutral-900">develop</code> only.{' '}
+              <code className="font-mono font-semibold text-rose-700">master</code> is always human-approved.
+            </p>
+          </div>
+        </aside>
+
+        {/* Mobile Drawer */}
+        {mobileMenuOpen && (
+          <div className="fixed inset-0 z-50 flex lg:hidden">
+            <div className="fixed inset-0 bg-neutral-900/40" onClick={() => setMobileMenuOpen(false)} />
+            <aside className="relative z-10 flex w-64 max-w-[85vw] flex-col bg-white shadow-xl">
+              <div className="flex h-14 items-center justify-between border-b border-neutral-200 px-4">
+                <span className="text-sm font-bold text-neutral-900">MSP Delivery</span>
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(false)}
+                  aria-label="Close navigation menu"
+                  className="rounded-lg p-1 text-neutral-500 hover:bg-neutral-100"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+              <nav className="flex-1 space-y-0.5 overflow-y-auto p-3">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const isActive =
+                    pathname === item.href || (item.href !== '/dashboard' && pathname?.startsWith(item.href));
+                  return (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      onClick={() => setMobileMenuOpen(false)}
+                      className={cn(
+                        'flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium',
+                        isActive ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:bg-neutral-100'
+                      )}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Icon className="h-4 w-4" />
+                        {item.label}
+                      </span>
+                    </Link>
+                  );
+                })}
+              </nav>
+            </aside>
+          </div>
+        )}
+
+        {/* Right Main Content Column */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Clean Top Bar with Demo | Prod Toggle */}
+          <header className="sticky top-0 z-30 flex min-h-16 flex-wrap items-center justify-between gap-3 border-b border-neutral-200/80 bg-white/95 px-4 py-2.5 backdrop-blur-sm lg:px-8">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="Open navigation menu"
+                className="rounded-lg border border-neutral-200 p-2 text-neutral-700 hover:bg-neutral-100 lg:hidden"
+              >
+                <Menu className="h-4 w-4" />
+              </button>
+
+              {/* Client Selector (Demo) vs Clean Organization Label (Prod) */}
+              {isProd ? (
+                <div className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs font-semibold text-blue-950">
+                  <Building2 className="h-3.5 w-3.5 text-blue-600" />
+                  <span>{state.prodConfig.githubOrg || 'Production Workspace'}</span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <Building2 className="h-4 w-4 text-neutral-400" />
+                  <label htmlFor="tenant-switcher" className="sr-only">
+                    Select Client Workspace
+                  </label>
+                  <select
+                    id="tenant-switcher"
+                    data-testid="tenant-switcher"
+                    value={state.activeTenantId}
+                    onChange={(e) => setActiveTenant(e.target.value)}
+                    className="rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-1.5 text-xs font-semibold text-neutral-900 hover:border-neutral-300"
+                  >
+                    {state.tenants.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              {/* Prominent Demo | Prod Mode Toggle */}
+              <div
+                role="group"
+                aria-label="Workspace Environment Mode"
+                className="inline-flex items-center rounded-lg border border-neutral-200 bg-neutral-100 p-0.5 text-xs"
+              >
+                <button
+                  type="button"
+                  data-testid="mode-toggle-demo"
+                  onClick={() => handleModeSwitch('demo')}
+                  className={cn(
+                    'rounded-md px-3 py-1 font-semibold transition-all',
+                    !isProd
+                      ? 'bg-white text-neutral-900 shadow-sm'
+                      : 'text-neutral-500 hover:text-neutral-800'
+                  )}
+                >
+                  Demo
+                </button>
+                <button
+                  type="button"
+                  data-testid="mode-toggle-prod"
+                  onClick={() => handleModeSwitch('prod')}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition-all',
+                    isProd
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-neutral-500 hover:text-neutral-800'
+                  )}
+                >
+                  <span>Prod</span>
+                  <span
+                    className={cn(
+                      'rounded px-1 font-mono text-[9px]',
+                      isProd ? 'bg-white/20 text-white' : 'bg-neutral-200 text-neutral-600'
+                    )}
+                  >
+                    {prodStepsDone}/4
+                  </span>
+                </button>
+              </div>
+
+              <Link
+                href="/tasks/new"
+                data-testid="header-create-task-btn"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-neutral-800"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>New Task</span>
+              </Link>
+            </div>
+          </header>
+
+          {/* Main Workspace Area */}
+          <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8">
+            <ErrorBoundary>{children}</ErrorBoundary>
+          </main>
+        </div>
+      </div>
+
+      {/* Quick Tour Modal */}
+      <HowItWorksModal open={howItWorksOpen} onClose={() => setHowItWorksOpen(false)} />
+
+      {/* Clean Toast Notifications */}
+      <div
+        aria-live="polite"
+        className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-full max-w-sm flex-col gap-2 px-4 sm:px-0"
+      >
+        {toasts.map((toast) => (
+          <div
+            key={toast.id}
+            data-testid="toast-notification"
+            className="pointer-events-auto rounded-xl border border-neutral-200 bg-white p-3.5 shadow-lg"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <EventLevelBadge level={toast.level} />
+                <span className="text-xs font-semibold text-neutral-900">{toast.title}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => dismissToast(toast.id)}
+                aria-label="Dismiss notification"
+                className="rounded p-0.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <p className="mt-1 text-xs leading-relaxed text-neutral-600">{toast.message}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

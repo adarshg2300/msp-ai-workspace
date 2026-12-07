@@ -1,0 +1,29 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run MSP Next.js Dev Server (localhost:3000)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "${workspaceFolder}/.tools/node/bin/npm",
+      "runtimeArgs": ["run", "dev"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "env": {
+        "PATH": "${workspaceFolder}/.tools/node/bin:${env:PATH}"
+      }
+    },
+    {
+      "name": "Run MSP Production Server (localhost:3000)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "${workspaceFolder}/.tools/node/bin/npm",
+      "runtimeArgs": ["run", "start"],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "env": {
+        "PATH": "${workspaceFolder}/.tools/node/bin:${env:PATH}"
+      }
+    }
+  ]
+}

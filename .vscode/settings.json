@@ -1,0 +1,9 @@
+{
+  "terminal.integrated.env.linux": {
+    "PATH": "/home/user/Pictures/MSP/.tools/node/bin:${env:PATH}",
+    "PLAYWRIGHT_BROWSERS_PATH": "/home/user/Pictures/MSP/.playwright-browsers"
+  },
+  "typescript.tsdk": "node_modules/typescript/lib",
+  "editor.formatOnSave": false,
+  "python.terminal.useEnvFile": true
+}

@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: msp-ai-workspace
+  labels:
+    name: msp-ai-workspace
+    pod-security.kubernetes.io/enforce: baseline
+---
+# Prevents runaway compute billing / OOM storms in shared or free clusters
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: msp-namespace-quota
+  namespace: msp-ai-workspace
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 2Gi
+    limits.cpu: "4"
+    limits.memory: 4Gi
+    pods: "12"
+    persistentvolumeclaims: "3"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: msp-default-limits
+  namespace: msp-ai-workspace
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      default:
+        cpu: 500m
+        memory: 512Mi

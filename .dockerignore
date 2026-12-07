@@ -1,0 +1,24 @@
+# Dependencies & build caches
+node_modules
+.next
+out
+tsconfig.tsbuildinfo
+
+# Local dev tooling & heavy browser binaries (never ship in container!)
+.tools
+.playwright-browsers
+test-results
+playwright-report
+
+# Secrets & local env
+.env
+.env.local
+.env.*.local
+
+# VCS & IDE
+.git
+.gitignore
+.vscode
+README.md
+docs
+k8s

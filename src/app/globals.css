@@ -1,0 +1,30 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #fafafa;
+    color: #111827;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+
+  * {
+    @apply border-neutral-200;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-neutral-900/20 ring-offset-1;
+  }
+}
+
+.code-diff-add {
+  @apply bg-emerald-50 text-emerald-900;
+}
+
+.code-diff-remove {
+  @apply bg-rose-50 text-rose-900;
+}

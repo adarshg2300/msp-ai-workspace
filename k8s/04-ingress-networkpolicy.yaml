@@ -1,0 +1,43 @@
+# Works out-of-the-box with k3s Traefik or NGINX Ingress Controller (free)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: msp-backend-ingress
+  namespace: msp-ai-workspace
+  annotations:
+    # Free HTTPS via cert-manager + Let's Encrypt when domain is attached:
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-body-size: "4m"
+spec:
+  rules:
+    - host: msp.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: msp-backend
+                port:
+                  number: 80
+---
+# Zero-Trust Database Isolation: ONLY msp-backend pods can reach PostgreSQL :5432
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-only-from-backend
+  namespace: msp-ai-workspace
+spec:
+  podSelector:
+    matchLabels:
+      app: msp-postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: msp-backend
+      ports:
+        - protocol: TCP
+          port: 5432

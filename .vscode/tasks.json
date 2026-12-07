@@ -1,0 +1,29 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Start Next.js Dev Server (localhost:3000)",
+      "type": "shell",
+      "command": "npm run dev",
+      "isBackground": true,
+      "problemMatcher": [],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "Build & Start Production Server",
+      "type": "shell",
+      "command": "npm run build && npm start",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "Run All Tests (Typecheck + Vitest + Playwright)",
+      "type": "shell",
+      "command": "npm run typecheck && npm test && npm run test:e2e",
+      "problemMatcher": []
+    }
+  ]
+}
