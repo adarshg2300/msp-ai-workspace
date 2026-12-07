@@ -24,12 +24,21 @@ export function InfoTooltip({
   className = '',
 }: InfoTooltipProps) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<{ top: number; left: number; placement: 'right' | 'left' | 'top' | 'bottom' }>({
     top: 0,
     left: 0,
     placement: side,
   });
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
 
   const updatePosition = useCallback(() => {
     const el = triggerRef.current;
@@ -86,28 +95,53 @@ export function InfoTooltip({
   }, [side, example]);
 
   const handleOpen = () => {
+    clearCloseTimer();
     updatePosition();
     setOpen(true);
   };
 
-  const handleClose = () => {
+  const handleDelayedClose = () => {
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      setOpen(false);
+    }, 120);
+  };
+
+  const handleImmediateClose = () => {
+    clearCloseTimer();
     setOpen(false);
   };
+
+  useEffect(() => {
+    return () => clearCloseTimer();
+  }, [clearCloseTimer]);
 
   useEffect(() => {
     if (!open) return;
     updatePosition();
     const onScrollOrResize = () => updatePosition();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') handleImmediateClose();
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        triggerRef.current?.contains(target) ||
+        tooltipRef.current?.contains(target)
+      ) {
+        return;
+      }
+      handleImmediateClose();
     };
     window.addEventListener('scroll', onScrollOrResize, true);
     window.addEventListener('resize', onScrollOrResize);
     window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onPointerDown);
     return () => {
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.removeEventListener('resize', onScrollOrResize);
       window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onPointerDown);
     };
   }, [open, updatePosition]);
 
@@ -118,19 +152,19 @@ export function InfoTooltip({
         type="button"
         aria-label={`Info: ${title}`}
         onMouseEnter={handleOpen}
-        onMouseLeave={handleClose}
+        onMouseLeave={handleDelayedClose}
         onFocus={handleOpen}
-        onBlur={handleClose}
+        onBlur={handleDelayedClose}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
           if (open) {
-            handleClose();
+            handleImmediateClose();
           } else {
             handleOpen();
           }
         }}
-        className="ml-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-slate-400 transition-colors hover:bg-slate-100 hover:text-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-400"
+        className="ml-1.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-slate-100 text-slate-500 transition-colors hover:bg-blue-100 hover:text-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-400"
       >
         <Info className="h-3.5 w-3.5" />
       </button>
@@ -139,6 +173,7 @@ export function InfoTooltip({
         typeof document !== 'undefined' &&
         createPortal(
           <div
+            ref={tooltipRef}
             role="tooltip"
             style={{
               position: 'fixed',
@@ -148,8 +183,8 @@ export function InfoTooltip({
               zIndex: 9999,
             }}
             onMouseEnter={handleOpen}
-            onMouseLeave={handleClose}
-            className="pointer-events-auto rounded-xl border border-slate-200 bg-slate-900 p-3 text-left text-white shadow-xl"
+            onMouseLeave={handleDelayedClose}
+            className="pointer-events-auto rounded-xl border border-slate-700 bg-slate-900 p-3 text-left text-white shadow-2xl"
           >
             <div className="text-[11px] font-bold tracking-tight text-amber-300">{title}</div>
             <p className="mt-1 text-[11px] leading-relaxed text-slate-200">{description}</p>
