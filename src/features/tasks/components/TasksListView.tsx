@@ -23,6 +23,7 @@ import {
   RiskBadge,
   WorkflowStateBadge,
 } from '@/components/shared/StatusBadges';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 const PAGE_SIZE = 6;
 
@@ -336,8 +337,26 @@ export function TasksListView() {
               <tr>
                 <th className="px-4 py-3">Ticket &amp; Category</th>
                 <th className="px-4 py-3">Repository</th>
-                <th className="px-4 py-3">State</th>
-                <th className="px-4 py-3">Risk</th>
+                <th className="px-4 py-3">
+                  <span className="inline-flex items-center">
+                    State
+                    <InfoTooltip
+                      title="Workflow State"
+                      description="Current stage in the deterministic state machine: NEW → ANALYZING (A1) → DEVELOPING (A2) → CI → TESTING (A3) → IN_REVIEW (A4) → MERGED_TO_DEVELOP (A5)."
+                      side="bottom"
+                    />
+                  </span>
+                </th>
+                <th className="px-4 py-3">
+                  <span className="inline-flex items-center">
+                    Risk
+                    <InfoTooltip
+                      title="Risk Classification"
+                      description="Low and Medium risk tickets can merge autonomously to develop after passing all checks. High risk (auth, billing, tenant isolation) requires explicit human Spec, QA, and Code Review approvals."
+                      side="bottom"
+                    />
+                  </span>
+                </th>
                 <th className="px-4 py-3">
                   <button
                     type="button"
@@ -347,15 +366,31 @@ export function TasksListView() {
                     Priority <ArrowUpDown className="h-3 w-3" />
                   </button>
                 </th>
-                <th className="px-4 py-3">Loops</th>
                 <th className="px-4 py-3">
-                  <button
-                    type="button"
-                    onClick={() => toggleSort('cost')}
-                    className="inline-flex items-center gap-1 hover:text-ink-900"
-                  >
-                    Est. Cost <ArrowUpDown className="h-3 w-3" />
-                  </button>
+                  <span className="inline-flex items-center">
+                    Loops
+                    <InfoTooltip
+                      title="Shared Retry Loop Counter"
+                      description="Counts how many times A3 (Testing) or A4 (Code Review) sent the PR back to A2 for fixes. Capped at 3 loops total — exceeding 3 automatically escalates to a human engineer."
+                      side="bottom"
+                    />
+                  </span>
+                </th>
+                <th className="px-4 py-3">
+                  <span className="inline-flex items-center">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('cost')}
+                      className="inline-flex items-center gap-1 hover:text-ink-900"
+                    >
+                      Est. Cost <ArrowUpDown className="h-3 w-3" />
+                    </button>
+                    <InfoTooltip
+                      title="AI Token Cost"
+                      description="Cumulative LLM token spend recorded across all agent executions (A1–A5) for this ticket, tracked against your monthly hard-stop budget."
+                      side="bottom"
+                    />
+                  </span>
                 </th>
                 <th className="px-4 py-3">
                   <button

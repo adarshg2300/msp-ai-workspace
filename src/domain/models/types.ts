@@ -87,6 +87,7 @@ export type DemoScenarioId =
   | 'prompt_injection';
 
 export type IntegrationConnectionState =
+  | 'Connected'
   | 'Connected (demo)'
   | 'Not connected'
   | 'Authentication required'
@@ -398,9 +399,47 @@ export interface ProdConnectionConfig {
   slackConnected: boolean;
 }
 
+export interface ProdLiveSnapshot {
+  loaded: boolean;
+  database: {
+    mode: string;
+    connected: boolean;
+    latencyMs: number | null;
+  };
+  ai: {
+    provider: string;
+    model: string;
+    configured: boolean;
+    agentModels: Record<AgentId, string>;
+  };
+  github: {
+    org: string;
+    repo: string;
+    connected: boolean;
+    webhookConfigured: boolean;
+  };
+  jira: {
+    siteUrl: string;
+    connected: boolean;
+    webhookConfigured: boolean;
+  };
+  budget: {
+    monthlyBudgetUsd: number;
+    perTicketLimitUsd: number;
+    perStageLimitUsd: number;
+    currentMonthSpendUsd: number;
+    remainingUsd: number;
+    utilizationPct: number;
+    budgetHardStop: boolean;
+    hardStopped: boolean;
+    globalKillSwitch: boolean;
+  } | null;
+}
+
 export interface WorkspaceState {
   version: number;
   appMode: AppMode;
+  appModeExplicit?: boolean;
   prodConfig: ProdConnectionConfig;
   tenants: Tenant[];
   activeTenantId: string;

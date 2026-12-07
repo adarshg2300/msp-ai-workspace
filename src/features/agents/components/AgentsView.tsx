@@ -19,10 +19,20 @@ import { useWorkspace } from '@/hooks/useWorkspace';
 import { AGENT_DEFINITIONS, AGENT_ORDER, CONTEXT_LAYERS } from '@/lib/constants/agents';
 import { cn, formatCurrency, formatDurationMs, formatTimeShort } from '@/lib/utils/format';
 import { GlossaryTooltip } from '@/components/shared/GlossaryTooltip';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 export function AgentsView() {
-  const { state, tenantTickets } = useWorkspace();
+  const { state, prodLive, tenantTickets } = useWorkspace();
+  const isProd = state.appMode === 'prod';
   const [selectedAgent, setSelectedAgent] = useState<AgentId>('A1');
+
+  const getDisplayModel = (id: AgentId) => {
+    if (!isProd) return AGENT_DEFINITIONS[id].model;
+    if (id === 'A5') return 'Deterministic + ' + (prodLive.ai.agentModels.A5 || prodLive.ai.model);
+    return prodLive.ai.configured
+      ? `${prodLive.ai.provider.toUpperCase()} · ${prodLive.ai.agentModels[id] || prodLive.ai.model}`
+      : 'AI Not Configured';
+  };
 
   const agentStats = useMemo(() => {
     const allRuns = tenantTickets.flatMap((t) => t.agentRuns);
@@ -49,7 +59,7 @@ export function AgentsView() {
         activeTicket: activeTicketForAgent,
         lastRun,
         totalRuns: runs.length,
-        totalCost: Number(runs.reduce((s, r) => s + r.estimatedCostUsd, 0).toFixed(2)),
+        totalCost: Number(runs.reduce((s, r) => s + r.estimatedCostUsd, 0).toFixed(4)),
         runs: [...runs].reverse(),
       };
       return acc;
@@ -76,14 +86,20 @@ export function AgentsView() {
             <GlossaryTooltip topicKey="agent" label="Why 5 independent agents?" />
           </div>
           <p className="mt-0.5 text-xs text-ink-500">
-            Each agent runs in its own isolated Claude Agent SDK sandbox with a fresh context window, strict tool allowlist, and typed JSON output contract.
+            {isProd
+              ? `Live agent telemetry from PostgreSQL · Active AI Engine: ${
+                  prodLive.ai.configured
+                    ? `${prodLive.ai.provider.toUpperCase()} (${prodLive.ai.model})`
+                    : 'Not configured'
+                }.`
+              : 'Each agent runs in its own isolated sandbox with a fresh context window, strict tool allowlist, and typed JSON output contract.'}
           </p>
         </div>
         <Link
           href="/workflow"
           className="rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-ink-900 hover:bg-amber-500"
         >
-          Watch Agents in Workflow Visualizer
+          Open Live Pipeline
         </Link>
       </div>
 
@@ -93,6 +109,7 @@ export function AgentsView() {
           const def = AGENT_DEFINITIONS[id];
           const st = agentStats[id];
           const selected = selectedAgent === id;
+          const displayModel = getDisplayModel(id);
           return (
             <button
               key={id}
@@ -115,14 +132,20 @@ export function AgentsView() {
               <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-ink-600">{def.subtitle}</p>
 
               <div className="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-[11px] text-ink-500">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span>Model</span>
-                  <span className="truncate font-mono font-semibold text-ink-800 max-w-[130px]">
-                    {def.model.split(' ')[0]} {def.model.split(' ')[1]}
+                  <span className="truncate font-mono font-semibold text-ink-800 max-w-[130px]" title={displayModel}>
+                    {isProd ? prodLive.ai.agentModels[id] || displayModel : `${def.model.split(' ')[0]} ${def.model.split(' ')[1]}`}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>Code Access</span>
+                  <span className="inline-flex items-center">
+                    Code Access
+                    <InfoTooltip
+                      title="Sandbox Code Access"
+                      description="Only A2 (Development) has Sandbox Write access to edit files on an ai/* branch. A1, A3, A4, and A5 are strictly Read-Only so reviewers and testers cannot silently alter code."
+                    />
+                  </span>
                   <span className="font-semibold text-ink-800">{def.canEditCode ? 'Sandbox Write' : 'Read-Only'}</span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -150,7 +173,9 @@ export function AgentsView() {
               <p className="mt-1 text-xs leading-relaxed text-ink-600">{meta.description}</p>
             </div>
             <div className="rounded-lg border border-slate-200 bg-surface-50 px-3 py-2 text-right">
-              <div className="text-[10px] font-semibold uppercase text-ink-500">Est. Cumulative Cost</div>
+              <div className="text-[10px] font-semibold uppercase text-ink-500">
+                {isProd ? 'Live Cumulative Cost' : 'Est. Cumulative Cost'}
+              </div>
               <div className="font-mono text-sm font-extrabold text-ink-900">
                 {formatCurrency(stats.totalCost)}
               </div>
@@ -167,12 +192,18 @@ export function AgentsView() {
               <p className="mt-1 font-mono text-[11px] font-medium text-ink-900">{meta.trigger}</p>
             </div>
             <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
-              <div className="text-[11px] font-bold text-ink-500">Model &amp; Rationale</div>
-              <p className="mt-1 text-xs font-bold text-ink-900">{meta.model}</p>
+              <div className="text-[11px] font-bold text-ink-500">Active Model &amp; Rationale</div>
+              <p className="mt-1 font-mono text-xs font-bold text-ink-900">{getDisplayModel(selectedAgent)}</p>
               <p className="mt-0.5 text-[11px] text-ink-600">{meta.modelRationale}</p>
             </div>
             <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
-              <div className="text-[11px] font-bold text-ink-500">Output Contract &amp; Current Ticket</div>
+              <div className="flex items-center text-[11px] font-bold text-ink-500">
+                Output Contract &amp; Current Ticket
+                <InfoTooltip
+                  title="Typed JSON Output Contract"
+                  description="Schema-validated JSON artifact emitted by this agent and saved to PostgreSQL. The next agent reads only this structured contract — never previous chat logs."
+                />
+              </div>
               <p className="mt-1 font-mono text-xs font-bold text-blue-700">{meta.outputContract}</p>
               <p className="mt-0.5 text-[11px] text-ink-600">
                 Active Ticket:{' '}
@@ -192,6 +223,10 @@ export function AgentsView() {
             <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3.5">
               <h3 className="flex items-center gap-1.5 text-xs font-bold text-emerald-900">
                 <Wrench className="h-3.5 w-3.5 text-emerald-600" /> Allowed Tools ({meta.permissionMode})
+                <InfoTooltip
+                  title="Least-Privilege Tool Allowlist"
+                  description="Strict set of MCP tools and permissions granted inside this agent's sandbox. Anything outside this list cannot be called."
+                />
               </h3>
               <ul className="mt-2 space-y-1 text-xs text-emerald-950">
                 {meta.allowedTools.map((tool) => (
@@ -206,6 +241,10 @@ export function AgentsView() {
             <div className="rounded-lg border border-red-200 bg-red-50/40 p-3.5">
               <h3 className="flex items-center gap-1.5 text-xs font-bold text-red-900">
                 <Lock className="h-3.5 w-3.5 text-red-600" /> Explicitly Denied Capabilities
+                <InfoTooltip
+                  title="Hard-Blocked Capabilities"
+                  description="Actions enforced as impossible for this agent at the sandbox and GitHub policy level — such as pushing to master or modifying production code during review."
+                />
               </h3>
               <ul className="mt-2 space-y-1 text-xs text-red-950">
                 {meta.deniedTools.map((tool) => (

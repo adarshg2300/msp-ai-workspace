@@ -116,6 +116,31 @@ export interface DbContractRecord {
   createdAt: string;
 }
 
+export interface DbAgentRunRecord {
+  id: string;
+  tenantId: string;
+  ticketId: string;
+  ticketKey: string;
+  agentId: AgentId;
+  stage: WorkflowState;
+  status: 'Idle' | 'Queued' | 'Running' | 'Waiting' | 'Completed' | 'Failed' | 'Escalated' | 'Cancelled';
+  model: string;
+  turnsUsed: number;
+  maxTurns: number;
+  inputTokens: number;
+  outputTokens: number;
+  tokensUsed: number;
+  estimatedCostUsd: number;
+  inputSummary: string;
+  outputSummary: string | null;
+  errorMessage: string | null;
+  retryCount: number;
+  logs: string[];
+  startedAt: string;
+  endedAt: string | null;
+  durationMs: number | null;
+}
+
 export interface DbApprovalRecord {
   id: string;
   tenantId: string;
@@ -126,6 +151,7 @@ export interface DbApprovalRecord {
   risk: RiskLevel;
   requestingAgent: string;
   reason: string;
+  artifacts: string[];
   assignedApprover: string;
   allowedRoles: UserRole[];
   status: 'Pending' | 'Approved' | 'Rejected' | 'Info Requested';
@@ -197,6 +223,7 @@ interface MemoryStore {
   tickets: DbTicketRecord[];
   transitions: DbTransitionRecord[];
   contracts: DbContractRecord[];
+  agentRuns: DbAgentRunRecord[];
   approvals: DbApprovalRecord[];
   events: DbAuditEventRecord[];
   deliveries: Set<string>;
@@ -295,6 +322,7 @@ function createMemoryStore(): MemoryStore {
       },
     ],
     contracts: [],
+    agentRuns: [],
     approvals: [],
     events: [
       {
@@ -857,6 +885,35 @@ export async function listTickets(
   return res.rows.map((r) => mapTicketRow(r));
 }
 
+function mapAgentRunRow(r: Record<string, unknown>): DbAgentRunRecord {
+  const inputTokens = Number(r.input_tokens ?? 0);
+  const outputTokens = Number(r.output_tokens ?? 0);
+  return {
+    id: String(r.id),
+    tenantId: String(r.tenant_id),
+    ticketId: String(r.ticket_id),
+    ticketKey: String(r.ticket_key),
+    agentId: r.agent_id as AgentId,
+    stage: r.stage as WorkflowState,
+    status: r.status as DbAgentRunRecord['status'],
+    model: String(r.model),
+    turnsUsed: Number(r.turns_used ?? 0),
+    maxTurns: Number(r.max_turns ?? 12),
+    inputTokens,
+    outputTokens,
+    tokensUsed: inputTokens + outputTokens,
+    estimatedCostUsd: Number(r.estimated_cost_usd ?? 0),
+    inputSummary: String(r.input_summary ?? ''),
+    outputSummary: (r.output_summary as string | null) ?? null,
+    errorMessage: (r.error_message as string | null) ?? null,
+    retryCount: Number(r.retry_count ?? 0),
+    logs: Array.isArray(r.logs) ? (r.logs as string[]) : [],
+    startedAt: new Date(String(r.started_at)).toISOString(),
+    endedAt: r.ended_at ? new Date(String(r.ended_at)).toISOString() : null,
+    durationMs: r.duration_ms != null ? Number(r.duration_ms) : null,
+  };
+}
+
 export async function getTicketDetail(
   tenantId: string,
   idOrKey: string
@@ -864,6 +921,7 @@ export async function getTicketDetail(
   ticket: DbTicketRecord;
   transitions: DbTransitionRecord[];
   contracts: DbContractRecord[];
+  agentRuns: DbAgentRunRecord[];
   approvals: DbApprovalRecord[];
 } | null> {
   if (!isDatabaseConfigured()) {
@@ -876,6 +934,7 @@ export async function getTicketDetail(
       ticket,
       transitions: mem.transitions.filter((tr) => tr.ticketId === ticket.id),
       contracts: mem.contracts.filter((c) => c.ticketId === ticket.id),
+      agentRuns: mem.agentRuns.filter((r) => r.ticketId === ticket.id),
       approvals: mem.approvals.filter((a) => a.ticketId === ticket.id),
     };
   }
@@ -887,7 +946,7 @@ export async function getTicketDetail(
   if (ticketRes.rows.length === 0) return null;
   const ticket = mapTicketRow(ticketRes.rows[0]);
 
-  const [trRes, ctRes, apRes] = await Promise.all([
+  const [trRes, ctRes, runRes, apRes] = await Promise.all([
     dbQuery(
       `SELECT id, ticket_id, from_state, to_state, reason, actor, idempotency_key, created_at
        FROM workflow_transitions WHERE ticket_id = $1 ORDER BY created_at ASC`,
@@ -896,6 +955,10 @@ export async function getTicketDetail(
     dbQuery(
       `SELECT id, ticket_id, agent_id, contract_kind, version, head_sha, payload, created_at
        FROM agent_contracts WHERE ticket_id = $1 ORDER BY created_at ASC`,
+      [ticket.id]
+    ),
+    dbQuery(
+      `SELECT * FROM agent_runs WHERE ticket_id = $1 ORDER BY started_at ASC`,
       [ticket.id]
     ),
     dbQuery(
@@ -926,6 +989,7 @@ export async function getTicketDetail(
       payload: r.payload,
       createdAt: new Date(String(r.created_at)).toISOString(),
     })),
+    agentRuns: runRes.rows.map((r) => mapAgentRunRow(r)),
     approvals: apRes.rows.map((r) => ({
       id: String(r.id),
       tenantId: String(r.tenant_id),
@@ -936,6 +1000,7 @@ export async function getTicketDetail(
       risk: r.risk as RiskLevel,
       requestingAgent: String(r.requesting_agent),
       reason: String(r.reason),
+      artifacts: Array.isArray(r.artifacts) ? (r.artifacts as string[]) : [],
       assignedApprover: String(r.assigned_approver),
       allowedRoles: (r.allowed_roles as UserRole[]) || ['Admin', 'Tech Lead'],
       status: r.status as DbApprovalRecord['status'],
@@ -1047,7 +1112,7 @@ export async function createTicket(
         id,
         tenantId,
         projectId,
-        input.repositoryName?.trim() || 'your-org/msp-core-api',
+        input.repositoryName?.trim() || '',
         ticketKey,
         input.title.trim(),
         input.description.trim(),
@@ -1382,6 +1447,7 @@ export async function listApprovals(
     risk: r.risk as RiskLevel,
     requestingAgent: String(r.requesting_agent),
     reason: String(r.reason),
+    artifacts: Array.isArray(r.artifacts) ? (r.artifacts as string[]) : [],
     assignedApprover: String(r.assigned_approver),
     allowedRoles: (r.allowed_roles as UserRole[]) || ['Admin', 'Tech Lead'],
     status: r.status as DbApprovalRecord['status'],
@@ -1390,6 +1456,95 @@ export async function listApprovals(
     decisionReason: (r.decision_reason as string | null) ?? null,
     submittedAt: new Date(String(r.submitted_at)).toISOString(),
   }));
+}
+
+export async function createApprovalRecord(
+  tenantId: string,
+  params: {
+    ticketId: string;
+    ticketKey: string;
+    ticketTitle: string;
+    approvalType: ApprovalType;
+    risk: RiskLevel;
+    requestingAgent: string;
+    reason: string;
+    artifacts?: string[];
+    assignedApprover?: string;
+    allowedRoles?: UserRole[];
+  }
+): Promise<DbApprovalRecord> {
+  const id = `apr-${crypto.randomUUID().slice(0, 8)}`;
+  const artifacts = params.artifacts ?? [];
+  const assignedApprover = params.assignedApprover ?? 'Tech Lead / Admin';
+  const allowedRoles: UserRole[] = params.allowedRoles ?? ['Admin', 'Tech Lead'];
+  const now = new Date().toISOString();
+
+  if (!isDatabaseConfigured()) {
+    const record: DbApprovalRecord = {
+      id,
+      tenantId,
+      ticketId: params.ticketId,
+      ticketKey: params.ticketKey,
+      ticketTitle: params.ticketTitle,
+      approvalType: params.approvalType,
+      risk: params.risk,
+      requestingAgent: params.requestingAgent,
+      reason: params.reason,
+      artifacts,
+      assignedApprover,
+      allowedRoles,
+      status: 'Pending',
+      decidedBy: null,
+      decidedAt: null,
+      decisionReason: null,
+      submittedAt: now,
+    };
+    getMemoryStore().approvals.unshift(record);
+    return record;
+  }
+
+  const res = await dbQuery(
+    `INSERT INTO approvals (
+      id, tenant_id, ticket_id, ticket_key, ticket_title, approval_type,
+      risk, requesting_agent, reason, artifacts, assigned_approver, allowed_roles, status
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'Pending')
+    RETURNING *`,
+    [
+      id,
+      tenantId,
+      params.ticketId,
+      params.ticketKey,
+      params.ticketTitle,
+      params.approvalType,
+      params.risk,
+      params.requestingAgent,
+      params.reason,
+      artifacts,
+      assignedApprover,
+      allowedRoles,
+    ]
+  );
+
+  const r = res.rows[0];
+  return {
+    id: String(r.id),
+    tenantId: String(r.tenant_id),
+    ticketId: String(r.ticket_id),
+    ticketKey: String(r.ticket_key),
+    ticketTitle: String(r.ticket_title),
+    approvalType: r.approval_type as ApprovalType,
+    risk: r.risk as RiskLevel,
+    requestingAgent: String(r.requesting_agent),
+    reason: String(r.reason),
+    artifacts: Array.isArray(r.artifacts) ? (r.artifacts as string[]) : [],
+    assignedApprover: String(r.assigned_approver),
+    allowedRoles: (r.allowed_roles as UserRole[]) || allowedRoles,
+    status: r.status as DbApprovalRecord['status'],
+    decidedBy: null,
+    decidedAt: null,
+    decisionReason: null,
+    submittedAt: new Date(String(r.submitted_at)).toISOString(),
+  };
 }
 
 export async function decideApprovalRecord(
@@ -1419,33 +1574,340 @@ export async function decideApprovalRecord(
   }
 
   const now = new Date().toISOString();
+  let updatedApproval: DbApprovalRecord;
+
   if (!isDatabaseConfigured()) {
     existing.status = params.decision;
     existing.decidedBy = params.actor;
     existing.decidedAt = now;
     existing.decisionReason = params.reason;
-    return { ok: true, approval: existing };
-  }
-
-  const res = await dbQuery(
-    `UPDATE approvals
-     SET status = $1, decided_by = $2, decided_at = NOW(), decision_reason = $3
-     WHERE id = $4 AND tenant_id = $5
-     RETURNING *`,
-    [params.decision, params.actor, params.reason, approvalId, tenantId]
-  );
-
-  const r = res.rows[0];
-  return {
-    ok: true,
-    approval: {
+    updatedApproval = existing;
+  } else {
+    const res = await dbQuery(
+      `UPDATE approvals
+       SET status = $1, decided_by = $2, decided_at = NOW(), decision_reason = $3
+       WHERE id = $4 AND tenant_id = $5
+       RETURNING *`,
+      [params.decision, params.actor, params.reason, approvalId, tenantId]
+    );
+    const r = res.rows[0];
+    updatedApproval = {
       ...existing,
       status: r.status as DbApprovalRecord['status'],
       decidedBy: String(r.decided_by),
       decidedAt: new Date(String(r.decided_at)).toISOString(),
       decisionReason: String(r.decision_reason),
-    },
-  };
+    };
+  }
+
+  await logActivityEvent(tenantId, {
+    ticketId: existing.ticketId,
+    ticketKey: existing.ticketKey,
+    agentId: 'Human',
+    level: params.decision === 'Approved' ? 'SUCCESS' : params.decision === 'Rejected' ? 'WARNING' : 'INFO',
+    summary: `${existing.ticketKey}: ${existing.approvalType} ${params.decision} by ${params.actor} (${params.reason})`,
+  });
+
+  // Automatically advance or reject the linked ticket when applicable
+  const detail = await getTicketDetail(tenantId, existing.ticketId);
+  if (detail) {
+    const { ticket } = detail;
+    if (
+      params.decision === 'Approved' &&
+      existing.approvalType === 'High-risk specification approval' &&
+      ticket.state === 'SPEC_APPROVAL'
+    ) {
+      await transitionTicketState(tenantId, ticket.id, {
+        toState: 'READY_FOR_DEV',
+        reason: `Spec approved by ${params.actor}: ${params.reason}`,
+        actor: params.actor,
+        agentId: null,
+      });
+    } else if (
+      params.decision === 'Approved' &&
+      existing.approvalType === 'Escalation decision' &&
+      ticket.state === 'ESCALATED'
+    ) {
+      await transitionTicketState(tenantId, ticket.id, {
+        toState: 'DEVELOPING',
+        reason: `Escalation resolved by ${params.actor}: ${params.reason}`,
+        actor: params.actor,
+        agentId: 'A2',
+      });
+    } else if (
+      params.decision === 'Rejected' &&
+      ['SPEC_APPROVAL', 'ANALYZING', 'NEEDS_INFO'].includes(ticket.state)
+    ) {
+      await transitionTicketState(tenantId, ticket.id, {
+        toState: 'REJECTED',
+        reason: `Rejected by ${params.actor}: ${params.reason}`,
+        actor: params.actor,
+        agentId: null,
+      });
+    }
+  }
+
+  return { ok: true, approval: updatedApproval };
+}
+
+export async function listAgentRuns(
+  tenantId: string,
+  limit = 100
+): Promise<DbAgentRunRecord[]> {
+  const safeLimit = Math.min(Math.max(limit, 1), 200);
+  if (!isDatabaseConfigured()) {
+    return getMemoryStore()
+      .agentRuns.filter((r) => r.tenantId === tenantId)
+      .slice(0, safeLimit);
+  }
+  const res = await dbQuery(
+    `SELECT * FROM agent_runs WHERE tenant_id = $1 ORDER BY started_at DESC LIMIT $2`,
+    [tenantId, safeLimit]
+  );
+  return res.rows.map((r) => mapAgentRunRow(r));
+}
+
+export async function listTransitionsForTenant(
+  tenantId: string,
+  limit = 500
+): Promise<DbTransitionRecord[]> {
+  if (!isDatabaseConfigured()) {
+    return getMemoryStore().transitions.slice(0, limit);
+  }
+  const res = await dbQuery(
+    `SELECT id, ticket_id, from_state, to_state, reason, actor, idempotency_key, created_at
+     FROM workflow_transitions
+     WHERE tenant_id = $1
+     ORDER BY created_at ASC
+     LIMIT $2`,
+    [tenantId, limit]
+  );
+  return res.rows.map((r) => ({
+    id: String(r.id),
+    ticketId: String(r.ticket_id),
+    fromState: (r.from_state as WorkflowState | null) ?? null,
+    toState: r.to_state as WorkflowState,
+    reason: String(r.reason),
+    actor: String(r.actor),
+    idempotencyKey: (r.idempotency_key as string | null) ?? null,
+    createdAt: new Date(String(r.created_at)).toISOString(),
+  }));
+}
+
+export async function listContractsForTenant(
+  tenantId: string,
+  limit = 500
+): Promise<DbContractRecord[]> {
+  if (!isDatabaseConfigured()) {
+    return getMemoryStore().contracts.slice(0, limit);
+  }
+  const res = await dbQuery(
+    `SELECT id, ticket_id, agent_id, contract_kind, version, head_sha, payload, created_at
+     FROM agent_contracts
+     WHERE tenant_id = $1
+     ORDER BY created_at ASC
+     LIMIT $2`,
+    [tenantId, limit]
+  );
+  return res.rows.map((r) => ({
+    id: String(r.id),
+    ticketId: String(r.ticket_id),
+    agentId: r.agent_id as AgentId,
+    contractKind: r.contract_kind as ContractKind,
+    version: Number(r.version),
+    headSha: (r.head_sha as string | null) ?? null,
+    payload: r.payload,
+    createdAt: new Date(String(r.created_at)).toISOString(),
+  }));
+}
+
+export async function recordAgentRun(
+  tenantId: string,
+  params: {
+    ticketId: string;
+    ticketKey: string;
+    agentId: AgentId;
+    stage: WorkflowState;
+    status: DbAgentRunRecord['status'];
+    model: string;
+    turnsUsed?: number;
+    maxTurns?: number;
+    inputTokens: number;
+    outputTokens: number;
+    estimatedCostUsd: number;
+    inputSummary: string;
+    outputSummary?: string | null;
+    errorMessage?: string | null;
+    logs?: string[];
+    durationMs?: number;
+  }
+): Promise<DbAgentRunRecord> {
+  const id = `run-${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  const durationMs = params.durationMs ?? 0;
+  const startedAt = new Date(Date.now() - durationMs).toISOString();
+  const logs = params.logs ?? [];
+  const cost = Number(params.estimatedCostUsd.toFixed(4));
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const record: DbAgentRunRecord = {
+      id,
+      tenantId,
+      ticketId: params.ticketId,
+      ticketKey: params.ticketKey,
+      agentId: params.agentId,
+      stage: params.stage,
+      status: params.status,
+      model: params.model,
+      turnsUsed: params.turnsUsed ?? 1,
+      maxTurns: params.maxTurns ?? 12,
+      inputTokens: params.inputTokens,
+      outputTokens: params.outputTokens,
+      tokensUsed: params.inputTokens + params.outputTokens,
+      estimatedCostUsd: cost,
+      inputSummary: params.inputSummary,
+      outputSummary: params.outputSummary ?? null,
+      errorMessage: params.errorMessage ?? null,
+      retryCount: 0,
+      logs,
+      startedAt,
+      endedAt: now,
+      durationMs,
+    };
+    mem.agentRuns.unshift(record);
+    mem.monthlySpendUsd = Number((mem.monthlySpendUsd + cost).toFixed(4));
+    const t = mem.tickets.find((x) => x.id === params.ticketId);
+    if (t) t.estimatedCostUsd = Number((t.estimatedCostUsd + cost).toFixed(4));
+    return record;
+  }
+
+  return withTransaction(async (client) => {
+    const res = await client.query(
+      `INSERT INTO agent_runs (
+        id, tenant_id, ticket_id, ticket_key, agent_id, stage, status, model,
+        turns_used, max_turns, input_tokens, output_tokens, estimated_cost_usd,
+        input_summary, output_summary, error_message, logs, started_at, ended_at, duration_ms
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $10, $11, $12, $13,
+        $14, $15, $16, $17::jsonb, $18::timestamptz, NOW(), $19
+      )
+      RETURNING *`,
+      [
+        id,
+        tenantId,
+        params.ticketId,
+        params.ticketKey,
+        params.agentId,
+        params.stage,
+        params.status,
+        params.model,
+        params.turnsUsed ?? 1,
+        params.maxTurns ?? 12,
+        params.inputTokens,
+        params.outputTokens,
+        cost,
+        params.inputSummary,
+        params.outputSummary ?? null,
+        params.errorMessage ?? null,
+        JSON.stringify(logs),
+        startedAt,
+        durationMs,
+      ]
+    );
+
+    if (cost > 0) {
+      await client.query(
+        `UPDATE tickets SET estimated_cost_usd = estimated_cost_usd + $1 WHERE id = $2 AND tenant_id = $3`,
+        [cost, params.ticketId, tenantId]
+      );
+      await client.query(
+        `UPDATE tenants SET current_month_spend_usd = current_month_spend_usd + $1 WHERE id = $2`,
+        [cost, tenantId]
+      );
+    }
+
+    return mapAgentRunRow(res.rows[0]);
+  });
+}
+
+export async function updateTicketExecutionFields(
+  tenantId: string,
+  ticketId: string,
+  updates: {
+    branch?: string | null;
+    headSha?: string | null;
+    pullRequestNumber?: number | null;
+    escalationSummary?: string | null;
+  }
+): Promise<void> {
+  if (!isDatabaseConfigured()) {
+    const t = getMemoryStore().tickets.find((x) => x.tenantId === tenantId && x.id === ticketId);
+    if (!t) return;
+    if (updates.branch !== undefined) t.branch = updates.branch;
+    if (updates.headSha !== undefined) t.headSha = updates.headSha;
+    if (updates.pullRequestNumber !== undefined) t.pullRequestNumber = updates.pullRequestNumber;
+    if (updates.escalationSummary !== undefined) t.escalationSummary = updates.escalationSummary;
+    return;
+  }
+
+  await dbQuery(
+    `UPDATE tickets
+     SET branch = COALESCE($1, branch),
+         head_sha = COALESCE($2, head_sha),
+         pull_request_number = COALESCE($3, pull_request_number),
+         escalation_summary = COALESCE($4, escalation_summary)
+     WHERE id = $5 AND tenant_id = $6`,
+    [
+      updates.branch ?? null,
+      updates.headSha ?? null,
+      updates.pullRequestNumber ?? null,
+      updates.escalationSummary ?? null,
+      ticketId,
+      tenantId,
+    ]
+  );
+}
+
+export async function logActivityEvent(
+  tenantId: string,
+  params: {
+    ticketId?: string | null;
+    ticketKey?: string | null;
+    agentId?: string | null;
+    level: EventLevel;
+    summary: string;
+    technicalLog?: string | null;
+  }
+): Promise<void> {
+  if (!isDatabaseConfigured()) {
+    getMemoryStore().events.unshift({
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      ticketId: params.ticketId ?? null,
+      ticketKey: params.ticketKey ?? null,
+      agentId: params.agentId ?? 'Orchestrator',
+      level: params.level,
+      summary: params.summary,
+      technicalLog: params.technicalLog ?? null,
+      createdAt: new Date().toISOString(),
+    });
+    return;
+  }
+  await dbQuery(
+    `INSERT INTO activity_events (tenant_id, ticket_id, ticket_key, agent_id, level, summary, technical_log)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      tenantId,
+      params.ticketId ?? null,
+      params.ticketKey ?? null,
+      params.agentId ?? 'Orchestrator',
+      params.level,
+      params.summary,
+      params.technicalLog ?? null,
+    ]
+  );
 }
 
 export async function listAuditEvents(

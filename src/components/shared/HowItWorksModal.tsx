@@ -9,10 +9,14 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
+import { useWorkspace } from '@/hooks/useWorkspace';
 import { AGENT_DEFINITIONS, AGENT_ORDER, GLOSSARY_TOOLTIPS } from '@/lib/constants/agents';
 
 export function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { state, prodLive } = useWorkspace();
   if (!open) return null;
+
+  const isProd = state.appMode === 'prod';
 
   return (
     <div
@@ -47,14 +51,31 @@ export function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () 
         </div>
 
         <div className="space-y-6 p-6">
-          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-4 text-sm text-ink-800">
-            <p className="font-semibold text-amber-900">Honest Demo Mode Disclosure</p>
-            <p className="mt-1 text-xs leading-relaxed text-amber-900/90">
-              This interactive web application simulates the full five-agent Temporal workflow, JSON contracts,
-              GitHub/Jira adapters, and security guardrails locally in your browser. No live LLM APIs, external
-              Jira/GitHub accounts, or production clusters are connected.
-            </p>
-          </div>
+          {isProd ? (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-4 text-sm text-emerald-950">
+              <p className="font-semibold text-emerald-900">Live Production Runtime Active</p>
+              <p className="mt-1 text-xs leading-relaxed text-emerald-900/90">
+                Connected directly to{' '}
+                <strong>{prodLive.database.connected ? 'PostgreSQL 16' : 'Backend API'}</strong>
+                {prodLive.ai.configured
+                  ? ` · AI Engine: ${prodLive.ai.provider.toUpperCase()} (${prodLive.ai.model})`
+                  : ''}
+                {prodLive.github.connected
+                  ? ` · GitHub: ${prodLive.github.org}/${prodLive.github.repo}`
+                  : ''}
+                {prodLive.jira.connected ? ` · Jira: ${prodLive.jira.siteUrl}` : ''}. All projects,
+                tickets, agent runs, approvals, and audit trails are persisted live.
+              </p>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-4 text-sm text-ink-800">
+              <p className="font-semibold text-amber-900">Local Sandbox Mode</p>
+              <p className="mt-1 text-xs leading-relaxed text-amber-900/90">
+                You are currently viewing the local interactive sandbox. Switch to <strong>Prod</strong> in
+                the top bar to work with live PostgreSQL data, real webhooks, and connected AI models.
+              </p>
+            </div>
+          )}
 
           <div>
             <h3 className="flex items-center gap-2 text-sm font-bold text-ink-900">
@@ -155,9 +176,9 @@ export function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () 
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-ink-900 hover:bg-amber-500"
+            className="rounded-lg bg-neutral-900 px-4 py-2 text-xs font-bold text-white hover:bg-neutral-800"
           >
-            Got it — Explore Interactive Demo
+            {isProd ? 'Close' : 'Got it — Explore Sandbox'}
           </button>
         </div>
       </div>

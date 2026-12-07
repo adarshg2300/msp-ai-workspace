@@ -29,6 +29,7 @@ import type { IntegrationConnectionState, ProjectIntegrationConfig } from '@/dom
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
 import { WebhookSimulator } from '@/components/integrations/WebhookSimulator';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 interface LiveProjectSummary {
   id: string;
@@ -205,7 +206,13 @@ export function IntegrationsView() {
                 <Database className="h-4 w-4" />
               </div>
               <div>
-                <div className="text-sm font-extrabold text-ink-900">PostgreSQL 16 (Neon Cloud)</div>
+                <div className="flex items-center text-sm font-extrabold text-ink-900">
+                  PostgreSQL 16 Database
+                  <InfoTooltip
+                    title="PostgreSQL 16 Persistence"
+                    description="Stores all live projects, tickets, JSON agent contracts, execution runs, human approvals, and immutable audit logs. Zero dummy data is used in Production Mode."
+                  />
+                </div>
                 <div className="text-[11px] text-ink-500">
                   {liveStatus?.counts.projects ?? 0} project(s) · {liveStatus?.counts.tickets ?? 0} live ticket(s)
                 </div>
@@ -215,11 +222,11 @@ export function IntegrationsView() {
               className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold ${
                 db?.connected
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                  : 'border-slate-200 bg-slate-100 text-slate-600'
+                  : 'border-amber-200 bg-amber-50 text-amber-800'
               }`}
             >
               <CheckCircle2 className="h-3 w-3" />
-              {db?.connected ? `Connected (${db.latencyMs ?? 0}ms)` : 'Checking...'}
+              {db?.connected ? `Connected (${db.latencyMs ?? 0}ms)` : loadingLive ? 'Checking...' : 'Not Connected'}
             </span>
           </div>
 
@@ -229,11 +236,18 @@ export function IntegrationsView() {
                 <Bot className="h-4 w-4" />
               </div>
               <div>
-                <div className="text-sm font-extrabold text-ink-900">
-                  AI Engine · {(live?.aiProvider || 'gemini').toUpperCase()}
+                <div className="flex items-center text-sm font-extrabold text-ink-900">
+                  AI Engine · {live?.aiConfigured ? live.aiProvider.toUpperCase() : 'NOT CONFIGURED'}
+                  <InfoTooltip
+                    title="Active LLM Engine & Budget Hard-Stop"
+                    description="The live AI provider (Gemini, Groq, or Anthropic) powering Agents A1–A4. When Budget Hard-Stop is ON, agent execution automatically halts if monthly spend reaches your configured cap."
+                    example="AI_PROVIDER=gemini | MONTHLY_BUDGET_USD=100"
+                  />
                 </div>
                 <div className="font-mono text-[11px] text-ink-500">
-                  {live?.aiModel || 'gemini-3.5-flash-lite'} · Budget Hard-Stop ON
+                  {live?.aiConfigured
+                    ? `${live.aiModel} · Budget Hard-Stop ON`
+                    : 'Set AI_PROVIDER & API key in environment'}
                 </div>
               </div>
             </div>
@@ -364,8 +378,13 @@ export function IntegrationsView() {
                             </div>
                             <div className="grid gap-3 md:grid-cols-2">
                               <div>
-                                <label className="block font-semibold text-ink-700">
+                                <label className="flex items-center font-semibold text-ink-700">
                                   GitHub Repository (owner/repo)
+                                  <InfoTooltip
+                                    title="GitHub Repository Slug"
+                                    description="Owner and repo name on GitHub where A2 creates branches and Draft PRs."
+                                    example="your-org/your-repo"
+                                  />
                                 </label>
                                 <input
                                   type="text"
@@ -377,8 +396,12 @@ export function IntegrationsView() {
                                 />
                               </div>
                               <div>
-                                <label className="block font-semibold text-ink-700">
+                                <label className="flex items-center font-semibold text-ink-700">
                                   GitHub Webhook Secret
+                                  <InfoTooltip
+                                    title="GitHub HMAC-SHA256 Secret"
+                                    description="Paste this exact secret in GitHub Repo → Settings → Webhooks → Secret so incoming push/PR events are cryptographically verified."
+                                  />
                                 </label>
                                 <input
                                   type="text"
@@ -390,8 +413,13 @@ export function IntegrationsView() {
                                 />
                               </div>
                               <div>
-                                <label className="block font-semibold text-ink-700">
+                                <label className="flex items-center font-semibold text-ink-700">
                                   Jira Site URL
+                                  <InfoTooltip
+                                    title="Atlassian Jira Site URL"
+                                    description="Your Jira Cloud base URL used for 2-way issue sync and ticket deep links."
+                                    example="https://your-team.atlassian.net"
+                                  />
                                 </label>
                                 <input
                                   type="url"
@@ -404,8 +432,12 @@ export function IntegrationsView() {
                                 />
                               </div>
                               <div>
-                                <label className="block font-semibold text-ink-700">
+                                <label className="flex items-center font-semibold text-ink-700">
                                   Jira Webhook Secret
+                                  <InfoTooltip
+                                    title="Jira Webhook Auth Secret"
+                                    description="Shared secret verified on incoming Jira Cloud webhooks (header X-MSP-Webhook-Secret or ?secret=...) to prevent spoofed ticket triggers."
+                                  />
                                 </label>
                                 <input
                                   type="text"
@@ -444,9 +476,18 @@ export function IntegrationsView() {
                                 <span className="inline-flex items-center gap-1.5 font-bold text-ink-900">
                                   <GitBranch className="h-3.5 w-3.5 text-emerald-600" />
                                   GitHub Webhook ({proj.projectKey})
+                                  <InfoTooltip
+                                    title="Per-Project GitHub Webhook"
+                                    description="Add this Payload URL & Secret in GitHub Repo → Settings → Webhooks (Content type: application/json). Enable Pull Requests, Pushes, and Check Suites so MSP tracks CI and PR events live."
+                                  />
                                 </span>
-                                <span className="font-mono text-[10px] font-semibold text-emerald-700">
+                                <span className="inline-flex items-center font-mono text-[10px] font-semibold text-emerald-700">
                                   HMAC-SHA256
+                                  <InfoTooltip
+                                    title="HMAC-SHA256 Verification"
+                                    description="Every GitHub webhook request is verified against X-Hub-Signature-256 using this project's secret before being accepted."
+                                    side="left"
+                                  />
                                 </span>
                               </div>
                               <div className="mt-2 text-[11px] text-ink-600">
@@ -455,7 +496,13 @@ export function IntegrationsView() {
 
                               <div className="mt-2.5 rounded border border-slate-200 bg-surface-50 p-2">
                                 <div className="flex items-center justify-between">
-                                  <span className="text-[10px] font-bold uppercase text-ink-500">Payload URL</span>
+                                  <span className="inline-flex items-center text-[10px] font-bold uppercase text-ink-500">
+                                    Payload URL
+                                    <InfoTooltip
+                                      title="GitHub Payload URL"
+                                      description="Copy and paste this URL into your GitHub repository webhook settings. The ?project= query isolates events strictly to this project."
+                                    />
+                                  </span>
                                   <button
                                     type="button"
                                     onClick={() => copyText(`${proj.id}-gh-url`, ghUrl)}
@@ -473,7 +520,13 @@ export function IntegrationsView() {
 
                               <div className="mt-2 rounded border border-slate-200 bg-surface-50 p-2">
                                 <div className="flex items-center justify-between">
-                                  <span className="text-[10px] font-bold uppercase text-ink-500">Webhook Secret</span>
+                                  <span className="inline-flex items-center text-[10px] font-bold uppercase text-ink-500">
+                                    Webhook Secret
+                                    <InfoTooltip
+                                      title="GitHub Webhook Secret"
+                                      description="Paste this value into GitHub's Webhook Secret field. Click the eye icon to reveal or Copy to copy safely."
+                                    />
+                                  </span>
                                   <div className="flex items-center gap-2">
                                     <button
                                       type="button"
@@ -516,9 +569,19 @@ export function IntegrationsView() {
                                 <span className="inline-flex items-center gap-1.5 font-bold text-ink-900">
                                   <Ticket className="h-3.5 w-3.5 text-blue-600" />
                                   {proj.ticketSystem} Webhook ({proj.projectKey})
+                                  <InfoTooltip
+                                    title="Per-Project Jira Webhook"
+                                    description="Configure in Jira Settings → System → WebHooks. Whenever an issue in this Jira project is created or updated, Jira sends it here and MSP automatically imports it into PostgreSQL."
+                                  />
                                 </span>
-                                <span className="font-mono text-[10px] font-semibold text-blue-700">
+                                <span className="inline-flex items-center font-mono text-[10px] font-semibold text-blue-700">
                                   JQL: project = {cfg.jiraProjectKey || proj.projectKey}
+                                  <InfoTooltip
+                                    title="Jira JQL Filter"
+                                    description="Paste this JQL filter into your Jira Webhook configuration so only issues belonging to this exact Jira project trigger this endpoint."
+                                    example={`project = ${cfg.jiraProjectKey || proj.projectKey}`}
+                                    side="left"
+                                  />
                                 </span>
                               </div>
                               <div className="mt-2 text-[11px] text-ink-600">
@@ -527,7 +590,13 @@ export function IntegrationsView() {
 
                               <div className="mt-2.5 rounded border border-slate-200 bg-surface-50 p-2">
                                 <div className="flex items-center justify-between">
-                                  <span className="text-[10px] font-bold uppercase text-ink-500">Webhook URL</span>
+                                  <span className="inline-flex items-center text-[10px] font-bold uppercase text-ink-500">
+                                    Webhook URL
+                                    <InfoTooltip
+                                      title="Jira Webhook Endpoint"
+                                      description="Paste this URL into Jira Cloud WebHooks (select Issue Created & Issue Updated events). The ?project= parameter routes tickets directly to this project."
+                                    />
+                                  </span>
                                   <button
                                     type="button"
                                     onClick={() => copyText(`${proj.id}-jira-url`, jiraUrl)}
@@ -545,7 +614,13 @@ export function IntegrationsView() {
 
                               <div className="mt-2 rounded border border-slate-200 bg-surface-50 p-2">
                                 <div className="flex items-center justify-between">
-                                  <span className="text-[10px] font-bold uppercase text-ink-500">Webhook Secret</span>
+                                  <span className="inline-flex items-center text-[10px] font-bold uppercase text-ink-500">
+                                    Webhook Secret
+                                    <InfoTooltip
+                                      title="Jira Webhook Secret"
+                                      description="Include this secret in your Jira webhook configuration (secret field or X-MSP-Webhook-Secret header) so unauthorized requests are rejected."
+                                    />
+                                  </span>
                                   <div className="flex items-center gap-2">
                                     <button
                                       type="button"
@@ -803,6 +878,7 @@ export function IntegrationsView() {
 
 function StatusPill({ state }: { state: IntegrationConnectionState }) {
   const styles: Record<IntegrationConnectionState, string> = {
+    Connected: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     'Connected (demo)': 'bg-emerald-50 text-emerald-700 border-emerald-200',
     'Not connected': 'bg-slate-100 text-slate-600 border-slate-200',
     'Authentication required': 'bg-amber-50 text-amber-800 border-amber-200',

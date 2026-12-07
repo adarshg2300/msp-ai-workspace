@@ -48,6 +48,8 @@ export function TaskDetailView() {
   const params = useParams();
   const ticketId = typeof params?.id === 'string' ? params.id : '';
   const {
+    state,
+    prodActionLoading,
     tenantTickets,
     tenantEvents,
     runNextStep,
@@ -55,6 +57,7 @@ export function TaskDetailView() {
     answerClarification,
     selectActiveTicket,
   } = useWorkspace();
+  const isProd = state.appMode === 'prod';
 
   const ticket = useMemo(
     () => tenantTickets.find((t) => t.id === ticketId),
@@ -70,9 +73,13 @@ export function TaskDetailView() {
     return (
       <div className="rounded-xl border border-slate-200 bg-white p-8 text-center shadow-card">
         <ShieldAlert className="mx-auto h-8 w-8 text-amber-500" />
-        <h1 className="mt-3 text-base font-bold text-ink-900">Ticket Not Found in Active Tenant</h1>
+        <h1 className="mt-3 text-base font-bold text-ink-900">
+          {isProd ? 'Ticket Not Found in PostgreSQL' : 'Ticket Not Found in Active Tenant'}
+        </h1>
         <p className="mt-1 text-xs text-ink-600">
-          This ticket either does not exist or belongs to a different isolated MSP tenant namespace.
+          {isProd
+            ? 'This ticket does not exist in your live production workspace or was deleted.'
+            : 'This ticket either does not exist or belongs to a different isolated MSP tenant namespace.'}
         </p>
         <Link
           href="/tasks"
@@ -118,15 +125,18 @@ export function TaskDetailView() {
               <>
                 <button
                   type="button"
+                  disabled={isProd && prodActionLoading}
                   onClick={() => runNextStep(ticket.id)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-ink-900 hover:bg-amber-500"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-ink-900 hover:bg-amber-500 disabled:opacity-50"
                 >
-                  <StepForward className="h-3.5 w-3.5" /> Run Next Step
+                  <StepForward className="h-3.5 w-3.5" />
+                  {isProd && prodActionLoading ? 'Running...' : 'Run Next Step'}
                 </button>
                 <button
                   type="button"
+                  disabled={isProd && prodActionLoading}
                   onClick={() => stopWorkflow(ticket.id)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-100"
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
                 >
                   <Square className="h-3 w-3 fill-current" /> Stop
                 </button>
@@ -135,7 +145,7 @@ export function TaskDetailView() {
                   onClick={() => selectActiveTicket(ticket.id)}
                   className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-ink-700 hover:bg-surface-50"
                 >
-                  Open in Visualizer
+                  Open in Live Pipeline
                 </Link>
               </>
             )}
@@ -175,7 +185,7 @@ export function TaskDetailView() {
             <h2 className="text-sm font-bold text-ink-900">Ticket Metadata &amp; Lifecycle Summary</h2>
             <dl className="mt-4 grid gap-4 text-xs sm:grid-cols-2">
               <MetaField label="Ticket ID" value={ticket.key} mono />
-              <MetaField label="Repository" value={ticket.repositoryName} mono />
+              <MetaField label="Repository" value={ticket.repositoryName || 'Not assigned'} mono />
               <MetaField label="Current Branch" value={ticket.branch ?? 'Not branched yet'} mono />
               <MetaField label="Current Commit SHA" value={ticket.headSha ?? '—'} mono />
               <MetaField label="Target Branch" value="develop (master protected)" mono />
@@ -186,7 +196,11 @@ export function TaskDetailView() {
               <MetaField label="Started At" value={formatDateTime(ticket.startedAt)} />
               <MetaField label="Updated At" value={formatDateTime(ticket.updatedAt)} />
               <MetaField label="Return Loops" value={`${ticket.loopCount} / ${ticket.maxLoops} combined trips`} mono />
-              <MetaField label="Estimated Usage Cost (Simulated)" value={formatCurrency(ticket.estimatedCostUsd)} mono />
+              <MetaField
+                label={isProd ? 'Actual Usage Cost' : 'Estimated Usage Cost (Simulated)'}
+                value={formatCurrency(ticket.estimatedCostUsd)}
+                mono
+              />
               <MetaField label="Reporter" value={ticket.reporter} />
               <MetaField label="Category" value={ticket.category} />
             </dl>

@@ -18,6 +18,8 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
 ENV NEXT_TELEMETRY_DISABLED=1
+ARG NEXT_PUBLIC_DEFAULT_APP_MODE=prod
+ENV NEXT_PUBLIC_DEFAULT_APP_MODE=$NEXT_PUBLIC_DEFAULT_APP_MODE
 RUN npm run build
 
 # --- Stage 3: Minimal Non-Root Production Runner ---

@@ -28,6 +28,7 @@ import {
   validateCreateTaskInput,
   type CreateTaskInput,
 } from '@/lib/validation/taskValidation';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 const STEPS = [
   { id: 1, label: 'Task Details' },
@@ -42,8 +43,11 @@ export function NewTaskWizardView() {
   const isProd = state.appMode === 'prod';
 
   const defaultProject =
-    tenantProjects.find((p) => p.repositories.some((r) => r.connectionState === 'Connected (demo)')) ??
-    tenantProjects[0];
+    tenantProjects.find((p) =>
+      p.repositories.some(
+        (r) => r.connectionState === 'Connected' || r.connectionState === 'Connected (demo)'
+      )
+    ) ?? tenantProjects[0];
 
   const [step, setStep] = useState(1);
   const [form, setForm] = useState<CreateTaskInput>({
@@ -307,8 +311,12 @@ export function NewTaskWizardView() {
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label htmlFor="task-category" className="block text-xs font-bold text-ink-800">
+                <label htmlFor="task-category" className="flex items-center text-xs font-bold text-ink-800">
                   Task Type
+                  <InfoTooltip
+                    title="Task Type & Autonomous Scope"
+                    description="Small features, bug fixes, tests, and refactors are AI-eligible and run through A1–A5. Database migrations, infra changes, production deploys, and incidents are blocked from AI execution and require human engineers."
+                  />
                 </label>
                 <select
                   id="task-category"
@@ -376,8 +384,12 @@ export function NewTaskWizardView() {
               </div>
 
               <div>
-                <label htmlFor="task-repo" className="block text-xs font-bold text-ink-800">
+                <label htmlFor="task-repo" className="flex items-center text-xs font-bold text-ink-800">
                   Repository
+                  <InfoTooltip
+                    title="Target Repository"
+                    description="The exact GitHub repository where A2 will create an isolated ai/* branch, push changes, and open a Draft PR targeting the develop branch."
+                  />
                 </label>
                 <select
                   id="task-repo"
@@ -417,8 +429,13 @@ export function NewTaskWizardView() {
             <h2 className="text-base font-bold text-ink-900">Step 2: Requirements &amp; Acceptance Criteria</h2>
 
             <div>
-              <label htmlFor="task-expected" className="block text-xs font-bold text-ink-800">
+              <label htmlFor="task-expected" className="flex items-center text-xs font-bold text-ink-800">
                 Expected Behaviour
+                <InfoTooltip
+                  title="Expected Behaviour"
+                  description="Clear summary of what the user or API consumer should see after this task is complete. A1 uses this to write the RequirementSpec and A3 uses it to verify outcomes."
+                  example="Checkout displays a live red countdown timer when coupon expiry is under 24 hours."
+                />
               </label>
               <textarea
                 id="task-expected"
@@ -432,8 +449,13 @@ export function NewTaskWizardView() {
 
             <div>
               <div className="flex items-center justify-between">
-                <label className="text-xs font-bold text-ink-800">
+                <label className="flex items-center text-xs font-bold text-ink-800">
                   Acceptance Criteria (Leave blank if A1 should ask clarifying questions)
+                  <InfoTooltip
+                    title="Acceptance Criteria (Given / When / Then)"
+                    description="Concrete pass/fail rules that A3 (Testing) verifies automatically. If you leave this blank or vague, A1 pauses in NEEDS_INFO and asks you targeted clarifying questions first."
+                    example="Given an active coupon expiring in 2h, when checkout opens, then show '01:59:59 left'."
+                  />
                 </label>
                 <button
                   type="button"
@@ -481,7 +503,14 @@ export function NewTaskWizardView() {
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label className="block text-xs font-bold text-ink-800">Relevant Modules (for Module Locks)</label>
+                <label className="flex items-center text-xs font-bold text-ink-800">
+                  Relevant Modules (for Module Locks)
+                  <InfoTooltip
+                    title="Module Locks (Anti-Conflict Guard)"
+                    description="Areas of the codebase this ticket touches. The orchestrator locks these module tags while A2 is editing so two parallel AI tasks never edit the same module and create merge conflicts."
+                    example="auth-ui, checkout, billing-api"
+                  />
+                </label>
                 <div className="mt-1 flex gap-2">
                   <input
                     type="text"
@@ -590,8 +619,13 @@ export function NewTaskWizardView() {
             </div>
 
             <div>
-              <label htmlFor="task-tech-notes" className="block text-xs font-bold text-ink-800">
+              <label htmlFor="task-tech-notes" className="flex items-center text-xs font-bold text-ink-800">
                 Additional Technical Information
+                <InfoTooltip
+                  title="Technical Constraints & ADRs"
+                  description="Optional implementation hints, API schemas, feature flags, or files A2 should follow or avoid modifying."
+                  example="Reuse existing formatCurrency() helper; do not alter legacy v1 endpoints."
+                />
               </label>
               <textarea
                 id="task-tech-notes"
@@ -611,7 +645,13 @@ export function NewTaskWizardView() {
 
             <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-surface-50 p-3.5">
               <div>
-                <div className="text-xs font-bold text-ink-900">Label as ai-eligible</div>
+                <div className="flex items-center text-xs font-bold text-ink-900">
+                  Label as ai-eligible
+                  <InfoTooltip
+                    title="ai-eligible Routing Label"
+                    description="When enabled, the task enters the automated A1–A5 delivery pipeline. When disabled, it is saved as a normal human-tracked ticket and agents will not touch it."
+                  />
+                </div>
                 <p className="text-[11px] text-ink-600">
                   Enables the deterministic Temporal orchestrator to route this ticket through A1–A5.
                 </p>
@@ -626,8 +666,12 @@ export function NewTaskWizardView() {
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label htmlFor="task-risk" className="block text-xs font-bold text-ink-800">
+                <label htmlFor="task-risk" className="flex items-center text-xs font-bold text-ink-800">
                   Initial Risk Classification
+                  <InfoTooltip
+                    title="Risk Classification & Approval Gates"
+                    description="Low and Medium risk tasks can merge autonomously to develop once CI, A3 testing, A4 review, and all 9 A5 gates pass. High Risk (auth, billing, security) pauses for explicit human Spec, QA, and Code Review approvals."
+                  />
                 </label>
                 <select
                   id="task-risk"
@@ -642,8 +686,12 @@ export function NewTaskWizardView() {
               </div>
 
               <div>
-                <label htmlFor="task-target-branch" className="block text-xs font-bold text-ink-800">
+                <label htmlFor="task-target-branch" className="flex items-center text-xs font-bold text-ink-800">
                   Autonomous Target Branch (Hard-Locked)
+                  <InfoTooltip
+                    title="4-Layer master Branch Protection"
+                    description="All autonomous AI pull requests target develop only. Agents are hard-blocked at prompt, tool, orchestrator, and GitHub branch-protection layers from ever touching master/main."
+                  />
                 </label>
                 <div className="mt-1 flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-mono font-bold text-emerald-900">
                   <GitBranch className="h-3.5 w-3.5 text-emerald-700" />
@@ -658,8 +706,12 @@ export function NewTaskWizardView() {
                 <div className="space-y-3 rounded-lg border border-slate-200 bg-surface-50 p-3.5 sm:col-span-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <div className="text-xs font-bold text-ink-900">
+                      <div className="flex items-center text-xs font-bold text-ink-900">
                         Platform Sync ({selectedProject?.ticketSystem || 'Jira'})
+                        <InfoTooltip
+                          title="2-Way Jira Cloud Sync"
+                          description="Saves the ticket to PostgreSQL immediately. If 'Also create in Jira' is checked, MSP also creates a matching live issue in your Jira project and links the Jira key."
+                        />
                       </div>
                       <div className="text-[11px] text-ink-500">
                         Manual tasks save directly to PostgreSQL. Enable below to also create a linked issue in Jira Cloud.
@@ -678,15 +730,20 @@ export function NewTaskWizardView() {
                     )}
                   </div>
                   <div>
-                    <label htmlFor="custom-ticket-key" className="block text-[11px] font-semibold text-ink-700">
+                    <label htmlFor="custom-ticket-key" className="flex items-center text-[11px] font-semibold text-ink-700">
                       Custom Ticket Key (optional — auto-assigned from Jira or sequence if empty)
+                      <InfoTooltip
+                        title="Custom Ticket Key"
+                        description="Leave blank to let Jira assign the next issue key automatically (or auto-number in PostgreSQL). Only fill this if you are referencing an existing external ticket ID."
+                        example={`${selectedProject?.key || 'PROJ'}-101`}
+                      />
                     </label>
                     <input
                       id="custom-ticket-key"
                       type="text"
                       value={customTicketKey}
                       onChange={(e) => setCustomTicketKey(e.target.value)}
-                      placeholder={`e.g., ${selectedProject?.key || 'KAN'}-101`}
+                      placeholder={`e.g., ${selectedProject?.key || 'PROJ'}-101`}
                       className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs uppercase"
                     />
                   </div>
@@ -720,7 +777,11 @@ export function NewTaskWizardView() {
                   onChange={(e) => setForm((f) => ({ ...f, runIntegrationTests: e.target.checked }))}
                   className="accent-amber-500"
                 />
-                Run Integration &amp; API test suites (Testcontainers)
+                <span>Run Integration &amp; API test suites (Testcontainers)</span>
+                <InfoTooltip
+                  title="Integration & API Tests"
+                  description="Instructs Agent A3 to run backend API and database integration suites inside ephemeral Testcontainers before approving the PR for review."
+                />
               </label>
               <label className="flex items-center gap-2 rounded-lg border border-slate-200 p-3 text-xs font-medium text-ink-800">
                 <input
@@ -729,7 +790,11 @@ export function NewTaskWizardView() {
                   onChange={(e) => setForm((f) => ({ ...f, runE2eTests: e.target.checked }))}
                   className="accent-amber-500"
                 />
-                Run End-to-End Playwright flows in A3 Testing
+                <span>Run End-to-End Playwright flows in A3 Testing</span>
+                <InfoTooltip
+                  title="End-to-End Playwright Flows"
+                  description="Instructs Agent A3 to execute browser-level Playwright user journeys to catch UI regressions and broken flows before A4 code review."
+                />
               </label>
             </div>
           </div>

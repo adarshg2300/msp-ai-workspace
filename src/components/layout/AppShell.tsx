@@ -16,6 +16,7 @@ import {
   ListTodo,
   Menu,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Webhook,
@@ -33,17 +34,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const {
     state,
+    prodLive,
     tenantTickets,
+    tenantProjects,
     tenantApprovals,
     toasts,
     dismissToast,
     setAppMode,
     setActiveTenant,
     resetDemoWorkspace,
+    refreshProdStatus,
   } = useWorkspace();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [howItWorksOpen, setHowItWorksOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const pendingApprovalsCount = tenantApprovals.filter((a) => a.status === 'Pending').length;
   const activeWorkflowsCount = tenantTickets.filter(
@@ -54,10 +59,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isProd = state.appMode === 'prod';
   const prodStepsDone = [
-    state.prodConfig.claudeKeyConfigured,
-    Boolean(state.prodConfig.githubOrg && state.prodConfig.githubRepo),
-    Boolean(state.prodConfig.jiraSiteUrl && state.prodConfig.jiraProjectKey),
-    state.prodConfig.masterProtectionVerified,
+    state.prodConfig.claudeKeyConfigured || prodLive.ai.configured,
+    Boolean((state.prodConfig.githubOrg && state.prodConfig.githubRepo) || prodLive.github.connected),
+    Boolean((state.prodConfig.jiraSiteUrl && state.prodConfig.jiraProjectKey) || prodLive.jira.connected),
+    state.prodConfig.masterProtectionVerified || prodLive.database.connected,
   ].filter(Boolean).length;
 
   const navItems = [
@@ -68,7 +73,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       icon: Workflow,
       badge: activeWorkflowsCount > 0 ? activeWorkflowsCount : undefined,
     },
-    { href: '/projects', label: 'Projects', icon: FolderGit2 },
+    { href: '/projects', label: 'Projects', icon: FolderGit2, badge: tenantProjects.length > 0 ? tenantProjects.length : undefined },
     { href: '/tasks', label: 'Tasks', icon: ListTodo, badge: tenantTickets.length > 0 ? tenantTickets.length : undefined },
     { href: '/agents', label: '5 Agents', icon: Bot },
     {
@@ -85,8 +90,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const handleModeSwitch = (mode: 'demo' | 'prod') => {
     setAppMode(mode);
-    if (mode === 'prod' && prodStepsDone < 4 && pathname !== '/guide') {
+    if (
+      mode === 'prod' &&
+      !prodLive.database.connected &&
+      prodStepsDone < 4 &&
+      pathname !== '/guide'
+    ) {
       router.push('/guide');
+    }
+  };
+
+  const handleRefreshLive = async () => {
+    setRefreshing(true);
+    try {
+      await refreshProdStatus();
+    } finally {
+      setRefreshing(false);
     }
   };
 
@@ -98,7 +117,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         className={cn(
           'border-b px-4 py-1.5 text-xs transition-colors',
           isProd
-            ? prodStepsDone >= 4
+            ? prodLive.database.connected || prodStepsDone >= 4
               ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
               : 'border-blue-200 bg-blue-50/80 text-blue-950'
             : 'border-neutral-200 bg-white text-neutral-600'
@@ -110,19 +129,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide',
                 isProd
-                  ? prodStepsDone >= 4
+                  ? prodLive.database.connected || prodStepsDone >= 4
                     ? 'bg-emerald-600 text-white'
                     : 'bg-blue-600 text-white'
                   : 'bg-neutral-100 text-neutral-800 border border-neutral-200'
               )}
             >
               <span className={cn('h-1.5 w-1.5 rounded-full', isProd ? 'bg-white' : 'bg-emerald-500')} />
-              {isProd ? (prodStepsDone >= 4 ? 'PRODUCTION LIVE' : 'PROD SETUP') : 'DEMO MODE'}
+              {isProd
+                ? prodLive.database.connected || prodStepsDone >= 4
+                  ? 'PRODUCTION LIVE'
+                  : 'PROD SETUP'
+                : 'DEMO MODE'}
             </span>
             {isProd ? (
-              prodStepsDone >= 4 ? (
+              prodLive.database.connected ? (
                 <span className="text-emerald-900">
-                  Live PostgreSQL, AI, GitHub &amp; Jira Webhooks connected.{' '}
+                  PostgreSQL Live ({prodLive.database.latencyMs ?? 0}ms)
+                  {prodLive.ai.configured ? ` · ${prodLive.ai.provider.toUpperCase()} (${prodLive.ai.model})` : ''}
+                  {prodLive.github.connected ? ` · GitHub (${prodLive.github.org}/${prodLive.github.repo})` : ''}
+                  {prodLive.jira.connected ? ' · Jira Connected' : ''}.{' '}
                   <Link href="/integrations" className="font-semibold underline hover:text-emerald-700">
                     View Webhooks
                   </Link>
@@ -130,8 +156,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               ) : (
                 <span className="text-blue-900">
                   Production workspace ({prodStepsDone}/4 connected).{' '}
-                  <Link href="/integrations" className="font-semibold underline hover:text-blue-700">
-                    View Connections
+                  <Link href="/guide" className="font-semibold underline hover:text-blue-700">
+                    Configure Live Connections
                   </Link>
                 </span>
               )
@@ -148,16 +174,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
             >
               <HelpCircle className="h-3.5 w-3.5" />
-              Quick Tour
+              {isProd ? 'Architecture' : 'Quick Tour'}
             </button>
-            <button
-              type="button"
-              onClick={resetDemoWorkspace}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
-            >
-              <RotateCcw className="h-3 w-3" />
-              Reset
-            </button>
+            {isProd ? (
+              <button
+                type="button"
+                onClick={handleRefreshLive}
+                disabled={refreshing}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+              >
+                <RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} />
+                Refresh Live
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={resetDemoWorkspace}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            )}
           </div>
         </div>
       </div>

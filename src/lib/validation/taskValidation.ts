@@ -75,9 +75,15 @@ export function validateCreateTaskInput(
   }
 
   const repository = project?.repositories.find((r) => r.id === input.repositoryId);
-  if (!input.repositoryId || !repository) {
-    errors.repositoryId = 'A valid repository must be selected.';
-  } else if (repository.connectionState !== 'Connected (demo)') {
+  const hasIntegrationRepo = Boolean(project?.integrationConfig?.githubRepo?.trim());
+  if (!repository) {
+    if (!hasIntegrationRepo) {
+      errors.repositoryId = 'A valid repository must be selected.';
+    }
+  } else if (
+    repository.connectionState !== 'Connected' &&
+    repository.connectionState !== 'Connected (demo)'
+  ) {
     errors.repositoryId = `Repository "${repository.name}" is unavailable (${repository.connectionState}). Connect or repair the repository before submitting.`;
   }
 

@@ -20,6 +20,7 @@ import {
 import type { IntegrationConnectionState, Project } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 const READINESS_LABELS: Array<{ key: keyof Project['readiness']; label: string }> = [
   { key: 'rootClaudeMd', label: 'Root CLAUDE.md' },
@@ -35,8 +36,8 @@ const READINESS_LABELS: Array<{ key: keyof Project['readiness']; label: string }
 export function ProjectsView() {
   const { state, tenantProjects, createDemoProject, refreshProdStatus } = useWorkspace();
   const isProd = state.appMode === 'prod';
-  const defaultOwner = state.prodConfig.githubOrg || 'adarshg2300';
-  const defaultJiraUrl = state.prodConfig.jiraSiteUrl || 'https://guptaag0018.atlassian.net';
+  const defaultOwner = state.prodConfig.githubOrg || '';
+  const defaultJiraUrl = state.prodConfig.jiraSiteUrl || '';
 
   const [selectedId, setSelectedId] = useState<string>(tenantProjects[0]?.id ?? '');
   const [contextTab, setContextTab] = useState<
@@ -317,7 +318,9 @@ export function ProjectsView() {
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         {tenantProjects.map((project) => {
           const score = getReadinessScore(project);
-          const isConnected = project.ticketSystemState === 'Connected (demo)';
+          const isConnected =
+            project.ticketSystemState === 'Connected' ||
+            project.ticketSystemState === 'Connected (demo)';
           const fullyReady = score.done >= 6 && isConnected;
           const active = selectedProject?.id === project.id;
 
@@ -421,7 +424,14 @@ export function ProjectsView() {
 
             <div className="mt-4 grid gap-3 sm:grid-cols-4">
               <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
-                <div className="text-ink-500">Repository</div>
+                <div className="flex items-center text-ink-500">
+                  Repository
+                  <InfoTooltip
+                    title="Connected Repository"
+                    description="The GitHub repo where AI agents create ai/* feature branches and open Pull Requests targeting develop."
+                    example="owner/repo-name"
+                  />
+                </div>
                 <div className="mt-0.5 truncate font-mono font-bold text-ink-900">
                   {selectedProject.integrationConfig?.githubRepo ||
                     selectedProject.repositories[0]?.fullName ||
@@ -429,20 +439,38 @@ export function ProjectsView() {
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
-                <div className="text-ink-500">Diff Budget</div>
+                <div className="flex items-center text-ink-500">
+                  Diff Budget
+                  <InfoTooltip
+                    title="PR Diff Budget"
+                    description="Maximum files and lines Agent A2 can change in a single Pull Request. Larger changes escalate for human review."
+                  />
+                </div>
                 <div className="mt-0.5 font-mono font-bold text-ink-900">
                   {selectedProject.workflowSettings.diffBudgetFiles} files /{' '}
                   {selectedProject.workflowSettings.diffBudgetLines} lines
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
-                <div className="text-ink-500">Coverage Floor</div>
+                <div className="flex items-center text-ink-500">
+                  Coverage Floor
+                  <InfoTooltip
+                    title="Minimum Test Coverage"
+                    description="Minimum percentage of changed lines that must be covered by automated tests before Agent A3 passes the PR."
+                  />
+                </div>
                 <div className="mt-0.5 font-mono font-bold text-ink-900">
                   {Math.round(selectedProject.workflowSettings.coverageThreshold * 100)}%
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
-                <div className="text-ink-500">Merge Policy</div>
+                <div className="flex items-center text-ink-500">
+                  Merge Policy
+                  <InfoTooltip
+                    title="Autonomous Merge Policy"
+                    description="Auto merges verified PRs into develop once all 9 gates pass. Releasing develop → master ALWAYS requires human approval."
+                  />
+                </div>
                 <div className="mt-0.5 font-bold text-ink-900">
                   {selectedProject.workflowSettings.autoMergeToDevelop
                     ? 'Auto → develop'
@@ -755,18 +783,31 @@ export function ProjectsView() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-ink-800">Project / Jira Key *</label>
+                  <label className="flex items-center font-bold text-ink-800">
+                    Project / Jira Key *
+                    <InfoTooltip
+                      title="Project / Jira Key"
+                      description="Unique short uppercase prefix matching your Jira board key. Incoming Jira webhooks (e.g., PAY-12) route automatically to this project."
+                      example="KAN, PAY, SHOP, MSP"
+                    />
+                  </label>
                   <input
                     required
                     type="text"
                     value={newKey}
                     onChange={(e) => setNewKey(e.target.value)}
-                    placeholder="e.g., KAN"
+                    placeholder="e.g., PAY"
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono uppercase"
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-ink-800">Ticket System</label>
+                  <label className="flex items-center font-bold text-ink-800">
+                    Ticket System
+                    <InfoTooltip
+                      title="Ticket System"
+                      description="Where your team tracks engineering issues. Used to generate the right webhook endpoint and enable 2-way ticket sync."
+                    />
+                  </label>
                   <select
                     value={newTicketSys}
                     onChange={(e) =>
@@ -782,34 +823,53 @@ export function ProjectsView() {
               </div>
 
               <div>
-                <label className="block font-bold text-ink-800">GitHub Repository (owner/repo) *</label>
+                <label className="flex items-center font-bold text-ink-800">
+                  GitHub Repository (owner/repo) *
+                  <InfoTooltip
+                    title="GitHub Repository"
+                    description="Your GitHub username/organization and repo name separated by a slash. AI agents branch ai/* from develop and open PRs here."
+                    example="my-org/payments-api"
+                  />
+                </label>
                 <input
                   required
                   type="text"
                   value={newRepo}
                   onChange={(e) => setNewRepo(e.target.value)}
-                  placeholder={`${defaultOwner}/my-repo`}
+                  placeholder={defaultOwner ? `${defaultOwner}/my-repo` : 'owner/my-repo'}
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
                 />
               </div>
 
               {isProd && (
                 <div>
-                  <label className="block font-bold text-ink-800">
-                    Project Jira Site URL (optional — defaults to global site)
+                  <label className="flex items-center font-bold text-ink-800">
+                    Project Jira Site URL (optional)
+                    <InfoTooltip
+                      title="Project Jira Site URL"
+                      description="Your Atlassian Cloud domain for this project. Leave blank to automatically inherit the global JIRA_BASE_URL from environment settings."
+                      example="https://your-company.atlassian.net"
+                    />
                   </label>
                   <input
                     type="url"
                     value={newJiraUrl}
                     onChange={(e) => setNewJiraUrl(e.target.value)}
-                    placeholder={defaultJiraUrl}
+                    placeholder={defaultJiraUrl || 'https://your-site.atlassian.net'}
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
                   />
                 </div>
               )}
 
               <div>
-                <label className="block font-bold text-ink-800">Tech Stack (comma separated)</label>
+                <label className="flex items-center font-bold text-ink-800">
+                  Tech Stack (comma separated)
+                  <InfoTooltip
+                    title="Tech Stack"
+                    description="Languages, frameworks, and databases used in this repo. Saved into CLAUDE.md so A1–A4 write idiomatic code and tests."
+                    example="Kotlin, Android, Jetpack Compose, Room"
+                  />
+                </label>
                 <input
                   type="text"
                   value={newStack}
@@ -842,8 +902,12 @@ export function ProjectsView() {
                     {isProd && (
                       <div className="grid grid-cols-2 gap-2">
                         <div>
-                          <label className="block font-semibold text-ink-700">
+                          <label className="flex items-center font-semibold text-ink-700">
                             GitHub Webhook Secret
+                            <InfoTooltip
+                              title="GitHub Webhook Secret"
+                              description="Shared HMAC-SHA256 secret used to verify incoming GitHub webhooks. Leave blank to auto-generate a secure secret."
+                            />
                           </label>
                           <input
                             type="text"
@@ -854,8 +918,12 @@ export function ProjectsView() {
                           />
                         </div>
                         <div>
-                          <label className="block font-semibold text-ink-700">
+                          <label className="flex items-center font-semibold text-ink-700">
                             Jira Webhook Secret
+                            <InfoTooltip
+                              title="Jira Webhook Secret"
+                              description="Shared HMAC secret used to verify Jira Cloud webhook deliveries. Leave blank to auto-generate automatically."
+                            />
                           </label>
                           <input
                             type="text"
@@ -870,7 +938,14 @@ export function ProjectsView() {
 
                     <div className="grid grid-cols-3 gap-2">
                       <div>
-                        <label className="block font-semibold text-ink-700">Max Files</label>
+                        <label className="flex items-center font-semibold text-ink-700">
+                          Max Files
+                          <InfoTooltip
+                            title="Max Files (Diff Budget)"
+                            description="Maximum files Agent A2 is allowed to edit in one PR. Exceeding this cap pauses the PR for human review."
+                            example="Default: 25 files"
+                          />
+                        </label>
                         <input
                           type="number"
                           min={1}
@@ -881,7 +956,14 @@ export function ProjectsView() {
                         />
                       </div>
                       <div>
-                        <label className="block font-semibold text-ink-700">Max Lines</label>
+                        <label className="flex items-center font-semibold text-ink-700">
+                          Max Lines
+                          <InfoTooltip
+                            title="Max Lines (Diff Budget)"
+                            description="Maximum total added + removed lines allowed per PR so changes stay small, safe, and easy to review."
+                            example="Default: 800 lines"
+                          />
+                        </label>
                         <input
                           type="number"
                           min={50}
@@ -892,7 +974,14 @@ export function ProjectsView() {
                         />
                       </div>
                       <div>
-                        <label className="block font-semibold text-ink-700">Coverage %</label>
+                        <label className="flex items-center font-semibold text-ink-700">
+                          Coverage %
+                          <InfoTooltip
+                            title="Minimum Test Coverage %"
+                            description="Minimum changed-line test coverage Agent A3 must verify before passing a PR to A4 Code Review."
+                            example="Default: 80%"
+                          />
+                        </label>
                         <input
                           type="number"
                           min={10}
@@ -910,11 +999,23 @@ export function ProjectsView() {
                         checked={newAutoMerge}
                         onChange={(e) => setNewAutoMerge(e.target.checked)}
                       />
-                      Allow autonomous merge into <code className="font-mono font-bold">develop</code>
+                      <span>
+                        Allow autonomous merge into <code className="font-mono font-bold">develop</code>
+                      </span>
+                      <InfoTooltip
+                        title="Autonomous Merge to develop"
+                        description="When enabled, Agent A5 automatically squash-merges verified PRs into develop after all 9 checks pass. Uncheck for manual PR merge (Shadow Mode). master is ALWAYS human-only."
+                      />
                     </label>
 
                     <div>
-                      <label className="block font-semibold text-ink-700">Overview &amp; Architecture</label>
+                      <label className="flex items-center font-semibold text-ink-700">
+                        Overview &amp; Architecture
+                        <InfoTooltip
+                          title="Overview & Architecture"
+                          description="Short description of your app layers, folders, and services. Loaded into CLAUDE.md so all 5 agents understand how the project is structured."
+                        />
+                      </label>
                       <textarea
                         rows={2}
                         value={newOverview}
@@ -925,7 +1026,13 @@ export function ProjectsView() {
                     </div>
 
                     <div>
-                      <label className="block font-semibold text-ink-700">Business Rules</label>
+                      <label className="flex items-center font-semibold text-ink-700">
+                        Business Rules
+                        <InfoTooltip
+                          title="Business & Security Rules"
+                          description="Strict rules agents must never break (e.g., auth checks, tenant isolation, validation rules, pricing formulas). Checked by A1 and A4."
+                        />
+                      </label>
                       <textarea
                         rows={2}
                         value={newBusinessRules}
@@ -936,7 +1043,14 @@ export function ProjectsView() {
                     </div>
 
                     <div>
-                      <label className="block font-semibold text-ink-700">Build &amp; Test Command</label>
+                      <label className="flex items-center font-semibold text-ink-700">
+                        Build &amp; Test Command
+                        <InfoTooltip
+                          title="Build & Test Command"
+                          description="The exact terminal command to compile/check and run unit tests in this repo. Agent A2 & A3 use this to verify code passes before review."
+                          example="Node: npm run typecheck && npm test | Android: ./gradlew testDebugUnitTest | Python: pytest"
+                        />
+                      </label>
                       <input
                         type="text"
                         value={newTestCmd}
@@ -982,6 +1096,7 @@ function ConnectionPill({
   isProd?: boolean;
 }) {
   const map: Record<IntegrationConnectionState, string> = {
+    Connected: 'border-emerald-200 bg-emerald-50 text-emerald-700',
     'Connected (demo)': 'border-emerald-200 bg-emerald-50 text-emerald-700',
     'Not connected': 'border-slate-200 bg-slate-100 text-slate-600',
     'Authentication required': 'border-amber-200 bg-amber-50 text-amber-800',

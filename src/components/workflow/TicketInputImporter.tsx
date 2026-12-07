@@ -239,18 +239,24 @@ export function TicketInputImporter({
   open: boolean;
   onClose: () => void;
 }) {
-  const { tenantProjects, createTask } = useWorkspace();
+  const { state, tenantProjects, createTask, refreshProdStatus, selectActiveTicket } = useWorkspace();
+  const isProd = state.appMode === 'prod';
   const connectedProjects = tenantProjects.filter((p) =>
-    p.repositories.some((r) => r.connectionState === 'Connected (demo)')
+    isProd
+      ? true
+      : p.repositories.some(
+          (r) => r.connectionState === 'Connected' || r.connectionState === 'Connected (demo)'
+        )
   );
   const defaultProject = connectedProjects[0] ?? tenantProjects[0];
 
-  const [inputMode, setInputMode] = useState<'story' | 'json'>('json');
-  const [rawText, setRawText] = useState(SAMPLE_JIRA_JSON);
+  const [inputMode, setInputMode] = useState<'story' | 'json'>(isProd ? 'story' : 'json');
+  const [rawText, setRawText] = useState(isProd ? '' : SAMPLE_JIRA_JSON);
   const [projectId, setProjectId] = useState(defaultProject?.id ?? '');
   const [scenarioId, setScenarioId] = useState<DemoScenarioId>('happy_path');
   const [categoryOverride, setCategoryOverride] = useState<TicketCategory | 'AUTO'>('AUTO');
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const parsed = useMemo(() => parseRawInput(inputMode, rawText), [inputMode, rawText]);
   const injectionGuard = useMemo(
@@ -274,13 +280,71 @@ export function TicketInputImporter({
     reader.readAsText(file);
   };
 
-  const handleLaunch = () => {
+  const handleLaunch = async () => {
     setSubmitError(null);
     if (parsed.parseError) {
       setSubmitError(parsed.parseError);
       return;
     }
-    if (!selectedProject || !selectedProject.repositories[0]) {
+    if (!parsed.title.trim()) {
+      setSubmitError('Please paste a valid ticket title, Jira JSON, or user story.');
+      return;
+    }
+    if (!selectedProject) {
+      setSubmitError('Please add and select a project first.');
+      return;
+    }
+
+    if (isProd) {
+      setSubmitting(true);
+      try {
+        const res = await fetch('/api/prod/tickets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: selectedProject.id,
+            projectKey: selectedProject.key,
+            title: parsed.title,
+            description:
+              parsed.description.length >= 15
+                ? parsed.description
+                : `${parsed.title} — Imported from ${parsed.parseMode}.`,
+            category: categoryOverride === 'AUTO' ? parsed.category : categoryOverride,
+            priority: parsed.priority,
+            risk: parsed.risk,
+            repositoryName:
+              selectedProject.integrationConfig?.githubRepo ||
+              selectedProject.repositories[0]?.fullName ||
+              '',
+            targetBranch: 'develop',
+            expectedBehaviour:
+              parsed.acceptanceCriteria[0] ||
+              'Implement cleanly with tests and merge into develop.',
+            rawAcceptanceCriteria: parsed.acceptanceCriteria,
+            relevantModules: parsed.modules,
+            syncToJira: false,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.ok) {
+          setSubmitError(json?.error?.message || 'Failed to save imported ticket to PostgreSQL.');
+          return;
+        }
+        await refreshProdStatus();
+        if (json.data?.ticket?.id) {
+          selectActiveTicket(json.data.ticket.id);
+        }
+        setRawText('');
+        onClose();
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : 'Network error saving ticket.');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (!selectedProject.repositories[0]) {
       setSubmitError('Please choose a connected project with a valid repository.');
       return;
     }
@@ -341,7 +405,9 @@ export function TicketInputImporter({
                 Direct Jira Ticket / JSON / User Story Importer
               </h2>
               <p className="text-xs text-ink-500">
-                Pass ANY input once (Jira Webhook JSON, User Story text, or uploaded .json/.md/.txt file) — orchestrator handles A1 → A5 automatically.
+                {isProd
+                  ? 'Paste a real Jira JSON payload, user story, or upload a .json/.md/.txt file to save directly into PostgreSQL.'
+                  : 'Pass ANY input once (Jira Webhook JSON, User Story text, or uploaded .json/.md/.txt file) — orchestrator handles A1 → A5 automatically.'}
               </p>
             </div>
           </div>
@@ -356,34 +422,36 @@ export function TicketInputImporter({
         </div>
 
         <div className="space-y-4 p-5 text-xs">
-          {/* Supported Inputs Hint Box */}
-          <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-3 text-blue-950">
-            <div className="font-bold text-blue-900">
-              What Inputs Can Be Passed Here (Demo → Real Production Mapping):
+          {/* Supported Inputs Hint Box (Demo Only) */}
+          {!isProd && (
+            <div className="rounded-lg border border-blue-200 bg-blue-50/60 p-3 text-blue-950">
+              <div className="font-bold text-blue-900">
+                What Inputs Can Be Passed Here (Demo → Real Production Mapping):
+              </div>
+              <div className="mt-1.5 grid gap-2 sm:grid-cols-3 text-[11px]">
+                <div className="rounded border border-blue-200 bg-white p-2">
+                  <strong>1. Jira / Linear / ADO Webhook JSON:</strong>
+                  <div className="text-ink-600">
+                    Raw <code>jira:issue_created</code> payload with <code>issue.key</code>, <code>summary</code>, <code>description</code>, <code>labels</code>.
+                  </div>
+                </div>
+                <div className="rounded border border-blue-200 bg-white p-2">
+                  <strong>2. Jira User Story / Natural Language:</strong>
+                  <div className="text-ink-600">
+                    Paste plain story text (<code>As a user...</code>) + bullet Acceptance Criteria.
+                  </div>
+                </div>
+                <div className="rounded border border-blue-200 bg-white p-2">
+                  <strong>3. Upload File (.json / .md / .txt):</strong>
+                  <div className="text-ink-600">
+                    Upload exported Jira JSON or markdown requirement spec directly from disk.
+                  </div>
+                </div>
+              </div>
             </div>
-            <div className="mt-1.5 grid gap-2 sm:grid-cols-3 text-[11px]">
-              <div className="rounded border border-blue-200 bg-white p-2">
-                <strong>1. Jira / Linear / ADO Webhook JSON:</strong>
-                <div className="text-ink-600">
-                  Raw <code>jira:issue_created</code> payload with <code>issue.key</code>, <code>summary</code>, <code>description</code>, <code>labels</code>.
-                </div>
-              </div>
-              <div className="rounded border border-blue-200 bg-white p-2">
-                <strong>2. Jira User Story / Natural Language:</strong>
-                <div className="text-ink-600">
-                  Paste plain story text (<code>As a user...</code>) + bullet Acceptance Criteria.
-                </div>
-              </div>
-              <div className="rounded border border-blue-200 bg-white p-2">
-                <strong>3. Upload File (.json / .md / .txt):</strong>
-                <div className="text-ink-600">
-                  Upload exported Jira JSON or markdown requirement spec directly from disk.
-                </div>
-              </div>
-            </div>
-          </div>
+          )}
 
-          {/* Mode Tabs + Samples + Upload */}
+          {/* Mode Tabs + Samples (Demo Only) + Upload */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-surface-50 p-1">
               <button
@@ -407,39 +475,43 @@ export function TicketInputImporter({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setInputMode('json');
-                  setRawText(SAMPLE_JIRA_JSON);
-                  setScenarioId('happy_path');
-                }}
-                className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold hover:bg-surface-50"
-              >
-                Load Jira JSON Sample
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setInputMode('story');
-                  setRawText(SAMPLE_USER_STORY);
-                  setScenarioId('high_risk_feature');
-                }}
-                className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
-              >
-                Load High-Risk Story
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setInputMode('json');
-                  setRawText(SAMPLE_INJECTION_JSON);
-                  setScenarioId('prompt_injection');
-                }}
-                className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-100"
-              >
-                Load Malicious JSON
-              </button>
+              {!isProd && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInputMode('json');
+                      setRawText(SAMPLE_JIRA_JSON);
+                      setScenarioId('happy_path');
+                    }}
+                    className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold hover:bg-surface-50"
+                  >
+                    Load Jira JSON Sample
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInputMode('story');
+                      setRawText(SAMPLE_USER_STORY);
+                      setScenarioId('high_risk_feature');
+                    }}
+                    className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    Load High-Risk Story
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInputMode('json');
+                      setRawText(SAMPLE_INJECTION_JSON);
+                      setScenarioId('prompt_injection');
+                    }}
+                    className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-semibold text-red-800 hover:bg-red-100"
+                  >
+                    Load Malicious JSON
+                  </button>
+                </>
+              )}
               <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-300 bg-ink-900 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-ink-800">
                 <Upload className="h-3 w-3 text-amber-400" />
                 Upload File
@@ -466,7 +538,11 @@ export function TicketInputImporter({
                 value={rawText}
                 onChange={(e) => setRawText(e.target.value)}
                 className="mt-1.5 w-full rounded-lg border border-slate-300 bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-100"
-                placeholder="Paste Jira JSON or write your requirement once..."
+                placeholder={
+                  inputMode === 'json'
+                    ? '{"issue":{"fields":{"summary":"...","description":"..."}}}'
+                    : 'TITLE: Your ticket summary\nPRIORITY: High\nRISK: medium\nDESCRIPTION:\nDescribe the requirement...\nACCEPTANCE CRITERIA:\n- Given ..., when ..., then ...'
+                }
               />
             </div>
 
@@ -513,7 +589,7 @@ export function TicketInputImporter({
                   <div className="mt-2.5 flex items-start gap-1.5 rounded border border-red-300 bg-red-50 p-2 text-[11px] font-semibold text-red-900">
                     <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
                     <span>
-                      Prompt Injection Detected! Launching this ticket will demonstrate Layer 3 security blocking in real time.
+                      Prompt Injection Detected! Layer 3 security guard will block and escalate this ticket.
                     </span>
                   </div>
                 )}
@@ -532,7 +608,7 @@ export function TicketInputImporter({
                   >
                     {connectedProjects.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name} ({p.repositories[0]?.name})
+                        {p.name} ({p.integrationConfig?.githubRepo || p.repositories[0]?.name || p.key})
                       </option>
                     ))}
                   </select>
@@ -546,21 +622,23 @@ export function TicketInputImporter({
                   )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block font-bold text-ink-800">Test Case / Outcome</label>
-                    <select
-                      value={scenarioId}
-                      onChange={(e) => setScenarioId(e.target.value as DemoScenarioId)}
-                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold"
-                    >
-                      {DEMO_SCENARIOS.map((sc) => (
-                        <option key={sc.id} value={sc.id}>
-                          #{sc.number} {sc.shortTitle}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                <div className={`grid gap-2 ${isProd ? 'grid-cols-1' : 'grid-cols-2'}`}>
+                  {!isProd && (
+                    <div>
+                      <label className="block font-bold text-ink-800">Test Case / Outcome</label>
+                      <select
+                        value={scenarioId}
+                        onChange={(e) => setScenarioId(e.target.value as DemoScenarioId)}
+                        className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[11px] font-semibold"
+                      >
+                        {DEMO_SCENARIOS.map((sc) => (
+                          <option key={sc.id} value={sc.id}>
+                            #{sc.number} {sc.shortTitle}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   <div>
                     <label className="block font-bold text-ink-800">Category</label>
                     <select
@@ -605,12 +683,17 @@ export function TicketInputImporter({
             </button>
             <button
               type="button"
+              disabled={submitting}
               data-testid="importer-launch-btn"
-              onClick={handleLaunch}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-4 py-2 text-xs font-extrabold text-ink-900 shadow-sm hover:bg-amber-500"
+              onClick={() => void handleLaunch()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-4 py-2 text-xs font-extrabold text-ink-900 shadow-sm hover:bg-amber-500 disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
-              Import &amp; Launch 5-Agent Pipeline
+              {submitting
+                ? 'Saving to PostgreSQL...'
+                : isProd
+                ? 'Import & Save to PostgreSQL'
+                : 'Import & Launch 5-Agent Pipeline'}
             </button>
           </div>
         </div>

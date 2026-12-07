@@ -157,7 +157,7 @@ export async function POST(request: Request) {
             matchedProject?.integrationConfig.githubRepo ||
             (process.env.GITHUB_ORG && process.env.GITHUB_REPO
               ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
-              : 'your-org/msp-core-api'),
+              : ''),
         });
         syncedToDb = created.ok;
       } else {

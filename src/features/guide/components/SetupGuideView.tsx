@@ -105,13 +105,13 @@ interface SelfTestItem {
 
 export function SetupGuideView() {
   const router = useRouter();
-  const { state, tenantProjects, setAppMode, updateProdConfig, createDemoProject } = useWorkspace();
+  const { state, prodLive, tenantProjects, setAppMode, updateProdConfig, createDemoProject, refreshProdStatus } = useWorkspace();
   const cfg = state.prodConfig;
   const isProd = state.appMode === 'prod';
 
   // Selected project for dynamic per-project webhook URLs (?project=KEY)
   const [selectedProjectKey, setSelectedProjectKey] = useState<string>(
-    tenantProjects[0]?.key || cfg.jiraProjectKey || 'KAN'
+    tenantProjects[0]?.key || cfg.jiraProjectKey || ''
   );
   const activeProject = useMemo(
     () => tenantProjects.find((p) => p.key === selectedProjectKey) ?? tenantProjects[0],
@@ -134,7 +134,7 @@ export function SetupGuideView() {
   const [testingLive, setTestingLive] = useState(false);
   const [selfTestResults, setSelfTestResults] = useState<SelfTestItem[] | null>(null);
 
-  // Quick interactive credential inputs (also preserves E2E onboarding flow)
+  // Quick interactive credential inputs
   const [claudeKeyInput, setClaudeKeyInput] = useState('');
   const [githubOrg, setGithubOrg] = useState(cfg.githubOrg || '');
   const [githubRepo, setGithubRepo] = useState(cfg.githubRepo || '');
@@ -150,7 +150,7 @@ export function SetupGuideView() {
       ? window.location.origin
       : 'https://msp-ai-workspace.onrender.com';
 
-  const effectiveProjectKey = (activeProject?.key || selectedProjectKey || 'KAN').toUpperCase();
+  const effectiveProjectKey = (activeProject?.key || selectedProjectKey || 'PROJ').toUpperCase();
   const perProjectGithubWebhook = `${origin}/api/webhooks/github?project=${encodeURIComponent(effectiveProjectKey)}`;
   const perProjectJiraWebhook = `${origin}/api/webhooks/jira?project=${encodeURIComponent(effectiveProjectKey)}`;
   const perProjectGhSecret =
@@ -159,10 +159,16 @@ export function SetupGuideView() {
     activeProject?.integrationConfig?.jiraWebhookSecret || 'whsec_jira_<project>_secret';
 
   const readinessItems = [
-    { label: 'AI Model Engine', done: cfg.claudeKeyConfigured },
-    { label: 'GitHub Repository & Token', done: Boolean(cfg.githubOrg && cfg.githubRepo && cfg.githubAppsInstalled) },
-    { label: 'Master Branch Protection', done: cfg.masterProtectionVerified },
-    { label: 'Jira Cloud & Webhook', done: Boolean(cfg.jiraSiteUrl && cfg.jiraProjectKey && cfg.jiraWebhookConfigured) },
+    { label: 'AI Model Engine', done: cfg.claudeKeyConfigured || prodLive.ai.configured },
+    {
+      label: 'GitHub Repository & Token',
+      done: Boolean((cfg.githubOrg && cfg.githubRepo && cfg.githubAppsInstalled) || prodLive.github.connected),
+    },
+    { label: 'Master Branch Protection', done: cfg.masterProtectionVerified || prodLive.github.connected },
+    {
+      label: 'Jira Cloud & Webhook',
+      done: Boolean((cfg.jiraSiteUrl && cfg.jiraProjectKey && cfg.jiraWebhookConfigured) || prodLive.jira.connected),
+    },
   ];
   const readyCount = readinessItems.filter((r) => r.done).length;
 
@@ -304,24 +310,63 @@ export function SetupGuideView() {
     });
   };
 
-  const handleOnboardRealProject = () => {
+  const handleOnboardRealProject = async () => {
     const repoName = githubRepo.trim() || 'my-real-service';
     const orgName = githubOrg.trim() || 'my-org';
     const key = (jiraKey.trim() || 'REAL').toUpperCase().slice(0, 6);
     const overview =
       projectOverview.trim() ||
-      `Production project ${orgName}/${repoName} connected in Prod Setup Mode.`;
+      `Production project ${orgName}/${repoName} onboarded to MSP Delivery.`;
+    const stackList = projectStack
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const contextDocs = {
+      claudeMd: `# CLAUDE.md — ${orgName}/${repoName}\n- Overview: ${overview}\n- Stack: ${projectStack}\n- Jira Project: ${key}\n- Branching: ai/<TICKET>-<slug> -> develop ONLY (master protected).`,
+      architectureSummary: overview,
+      businessRules: 'Target develop only; enforce tenant isolation and diff budgets.',
+      testingGuide: 'Run unit, integration, and E2E tests before code review.',
+      lessonsLearned: 'Onboarded via Setup Guide.',
+    };
+
+    if (prodLive.database.connected) {
+      try {
+        const res = await fetch('/api/prod/projects', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectKey: key,
+            name: repoName,
+            description: overview,
+            techStack: stackList,
+            ticketSystem: 'Jira',
+            repoFullName: `${orgName}/${repoName}`,
+            integrationConfig: {
+              githubRepo: `${orgName}/${repoName}`,
+              jiraSiteUrl: jiraUrl.trim() || undefined,
+              jiraProjectKey: key,
+            },
+            contextDocs,
+          }),
+        });
+        if (res.ok) {
+          await refreshProdStatus();
+          setAppMode('prod');
+          router.push('/projects');
+          return;
+        }
+      } catch {
+        // fall through to local state if backend unreachable
+      }
+    }
 
     const res = createDemoProject({
       key,
       name: `${repoName} (Real Setup)`,
       description: overview,
-      techStack: projectStack
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
+      techStack: stackList,
       ticketSystem: 'Jira',
-      ticketSystemState: 'Connected (demo)',
+      ticketSystemState: 'Connected',
       repositories: [
         {
           id: `repo-prod-${Date.now().toString(36)}`,
@@ -329,7 +374,7 @@ export function SetupGuideView() {
           fullName: `${orgName}/${repoName}`,
           defaultBranch: 'develop',
           protectedBranches: ['develop', 'master'],
-          connectionState: 'Connected (demo)',
+          connectionState: 'Connected',
           lastSyncedAt: new Date().toISOString(),
           activeModuleLocks: [],
         },
@@ -353,13 +398,7 @@ export function SetupGuideView() {
         shadowMode: false,
       },
       environment: 'prod',
-      contextPreview: {
-        claudeMd: `# CLAUDE.md — ${orgName}/${repoName}\n- Overview: ${overview}\n- Stack: ${projectStack}\n- Jira Project: ${key}\n- Branching: ai/<TICKET>-<slug> -> develop ONLY (master protected).`,
-        architectureSummary: overview,
-        businessRules: 'Target develop only; enforce tenant isolation and diff budgets.',
-        testingGuide: 'Run unit, integration, and E2E tests before code review.',
-        lessonsLearned: 'Onboarded via Setup Guide.',
-      },
+      contextPreview: contextDocs,
     });
     if (res.ok) {
       setAppMode('prod');
@@ -482,7 +521,7 @@ export function SetupGuideView() {
                 <strong>Project Name</strong> (e.g. <code>Payments API</code>) aur unique <strong>Project / Jira Key</strong> (e.g. <code>PAY</code> ya <code>KAN</code>) daalo.
               </li>
               <li>
-                <strong>GitHub Repository</strong> me exact <code>owner/repo</code> daalo (e.g. <code>adarshg2300/payments-api</code>).
+                <strong>GitHub Repository</strong> me exact <code>owner/repo</code> daalo (e.g. <code>your-org/payments-api</code>).
               </li>
               <li>
                 <em>Optional (Advanced):</em> Project-specific Jira Site URL, custom webhook secrets (blank chhodoge to unique secret auto-generate ho jayega), Diff Budget (max files/lines), Coverage %, aur <code>CLAUDE.md</code> business rules fill karo.

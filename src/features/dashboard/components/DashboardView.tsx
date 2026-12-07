@@ -7,23 +7,30 @@ import {
   BookOpen,
   Bot,
   CheckCircle2,
+  Database,
   FolderGit2,
   GitMerge,
   ListTodo,
   Lock,
   Plus,
+  RefreshCw,
   Workflow,
 } from 'lucide-react';
 import { useWorkspace } from '@/hooks/useWorkspace';
+import { formatCurrency } from '@/lib/utils/format';
 import { PriorityBadge, RiskBadge, WorkflowStateBadge } from '@/components/shared/StatusBadges';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 export function DashboardView() {
   const {
     state,
+    prodLive,
+    prodActionLoading,
     tenantTickets,
     tenantProjects,
     tenantApprovals,
     selectScenario,
+    syncJiraTickets,
   } = useWorkspace();
 
   const metrics = useMemo(() => {
@@ -50,8 +57,20 @@ export function DashboardView() {
       <div className="flex flex-col justify-between gap-5 border-b border-neutral-200 pb-7 lg:flex-row lg:items-end">
         <div className="max-w-2xl">
           <div className="inline-flex items-center gap-2 rounded-full border border-neutral-200 bg-white px-3 py-1 text-[11px] font-medium text-neutral-600">
-            <span className={`h-1.5 w-1.5 rounded-full ${isProd ? 'bg-emerald-600' : 'bg-emerald-500'}`} />
-            {isProd ? 'Live Production Workspace' : 'Interactive Sandbox Workspace'}
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                isProd
+                  ? prodLive.database.connected
+                    ? 'bg-emerald-600'
+                    : 'bg-blue-600'
+                  : 'bg-emerald-500'
+              }`}
+            />
+            {isProd
+              ? prodLive.database.connected
+                ? `Live Production · PostgreSQL (${prodLive.database.latencyMs ?? 0}ms)`
+                : 'Live Production Workspace'
+              : 'Interactive Sandbox Workspace'}
           </div>
           <h1 className="mt-3 text-2xl font-bold tracking-tight text-neutral-900 sm:text-3xl">
             From Ticket to Verified Code in <code className="font-mono text-emerald-700">develop</code>.
@@ -71,22 +90,66 @@ export function DashboardView() {
             Open Live Pipeline
             <ArrowRight className="h-3.5 w-3.5" />
           </Link>
+          {isProd && prodLive.jira.connected && (
+            <button
+              type="button"
+              disabled={prodActionLoading}
+              onClick={() => void syncJiraTickets()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${prodActionLoading ? 'animate-spin' : ''}`} />
+              Sync Jira Issues
+            </button>
+          )}
           <Link
             href="/guide"
             className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-4 py-2.5 text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
           >
             <BookOpen className="h-4 w-4 text-blue-600" />
-            Setup Guide (Jira / GitHub / Claude)
+            Setup Guide
           </Link>
         </div>
       </div>
 
       {/* Clean 4-Metric Strip */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <MetricTile label="Projects Onboarded" value={metrics.projects} href="/projects" />
-        <MetricTile label="Active Tickets" value={metrics.active} href="/workflow" />
-        <MetricTile label="Pending Approvals" value={metrics.pendingApprovals} href="/approvals" />
-        <MetricTile label="Merged to develop" value={metrics.merged} href="/tasks" testId="kpi-merged-count" />
+        <MetricTile
+          label="Projects Onboarded"
+          value={metrics.projects}
+          href="/projects"
+          tooltip={{
+            title: 'Projects Onboarded',
+            description: 'Total repositories configured with CLAUDE.md architecture context, diff limits, test commands, and dedicated GitHub/Jira webhooks.',
+          }}
+        />
+        <MetricTile
+          label="Active Tickets"
+          value={metrics.active}
+          href="/workflow"
+          tooltip={{
+            title: 'Active AI Pipeline Tickets',
+            description: 'AI-eligible tasks currently progressing through A1 (Spec), A2 (Code), CI, A3 (Tests), A4 (Review), or A5 (Merge Gate).',
+          }}
+        />
+        <MetricTile
+          label="Pending Approvals"
+          value={metrics.pendingApprovals}
+          href="/approvals"
+          tooltip={{
+            title: 'Pending Human Approvals',
+            description: 'High-risk spec sign-offs, QA/review gates, or 3-loop escalations waiting for a human engineer decision before resuming.',
+          }}
+        />
+        <MetricTile
+          label="Merged to develop"
+          value={metrics.merged}
+          href="/tasks"
+          testId="kpi-merged-count"
+          tooltip={{
+            title: 'Verified Merges to develop',
+            description: 'Tickets that passed all 9 deterministic A5 merge gates and merged into develop. Production releases to master are always human-controlled.',
+          }}
+        />
       </div>
 
       {/* Clear 3-Step "How You Use This Platform" */}
@@ -124,9 +187,9 @@ export function DashboardView() {
               <span>02</span>
               <ListTodo className="h-4 w-4 text-neutral-700" />
             </div>
-            <h3 className="mt-3 text-sm font-bold text-neutral-900">Create or Import a Task</h3>
+            <h3 className="mt-3 text-sm font-bold text-neutral-900">Create or Sync a Task</h3>
             <p className="mt-1.5 text-xs leading-relaxed text-neutral-600">
-              Create a development ticket in the 4-step wizard, paste a Jira user story or JSON webhook payload, or test live webhooks.
+              Create a development ticket in the 4-step wizard, sync live issues from Jira Cloud, or trigger tasks via authenticated webhooks.
             </p>
             <div className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-neutral-900 group-hover:text-blue-600">
               Create New Task <Plus className="h-3.5 w-3.5" />
@@ -141,9 +204,9 @@ export function DashboardView() {
               <span>03</span>
               <Bot className="h-4 w-4 text-neutral-700" />
             </div>
-            <h3 className="mt-3 text-sm font-bold text-neutral-900">Step Through 5 Independent Agents</h3>
+            <h3 className="mt-3 text-sm font-bold text-neutral-900">Run 5 Independent Agents</h3>
             <p className="mt-1.5 text-xs leading-relaxed text-neutral-600">
-              Watch A1 (Spec) → A2 (Code) → A3 (Tests First) → A4 (Review) → A5 (Merge Gate) execute one step at a time with full failure &amp; approval handling.
+              Track A1 (Spec) → A2 (Code) → A3 (Tests First) → A4 (Review) → A5 (Merge Gate) with real PostgreSQL persistence and approval gates.
             </p>
             <div className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-neutral-900 group-hover:text-blue-600">
               Run Live Pipeline <ArrowRight className="h-3.5 w-3.5" />
@@ -152,29 +215,90 @@ export function DashboardView() {
         </div>
       </section>
 
-      {/* Demo Quick-Launch Scenarios (Demo Mode Only) OR Prod Readiness Card (Prod Mode) */}
+      {/* Live Infrastructure & Budget Telemetry (Prod Mode) OR Demo Scenarios (Demo Mode) */}
       {isProd ? (
-        <section className="rounded-xl border border-blue-200 bg-blue-50/40 p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-bold text-neutral-900">Production Workspace (Clean — Zero Dummy Data)</h2>
-              <p className="mt-0.5 text-xs text-neutral-600">
-                Only projects and tasks you add in Production Mode appear here. Connect Claude, GitHub, and Jira in the Setup Guide to onboard your first real repository.
-              </p>
+        <section className="rounded-xl border border-neutral-200 bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-100 pb-4">
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4 text-emerald-600" />
+              <div>
+                <h2 className="text-sm font-bold text-neutral-900">Live Production Telemetry</h2>
+                <p className="text-xs text-neutral-500">
+                  Real-time status from PostgreSQL, AI engine, GitHub, Jira, and cost guardrails.
+                </p>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Link
-                href="/guide"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                href="/integrations"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
               >
-                <BookOpen className="h-3.5 w-3.5" /> Configure Connections
+                Manage Webhooks
               </Link>
               <Link
                 href="/projects"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3.5 py-2 text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-neutral-800"
               >
-                <FolderGit2 className="h-3.5 w-3.5" /> Add Real Project
+                <FolderGit2 className="h-3.5 w-3.5" /> Manage Projects
               </Link>
+            </div>
+          </div>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50/70 p-3">
+              <div className="flex items-center text-[11px] font-medium text-neutral-500">
+                Database
+                <InfoTooltip
+                  title="Live PostgreSQL Health"
+                  description="Shows live database connectivity and query round-trip latency for all Production projects, tickets, and audit events."
+                />
+              </div>
+              <div className="mt-1 font-bold text-neutral-900">
+                {prodLive.database.connected
+                  ? `PostgreSQL Live (${prodLive.database.latencyMs ?? 0}ms)`
+                  : 'Not Connected'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50/70 p-3">
+              <div className="flex items-center text-[11px] font-medium text-neutral-500">
+                AI Model Engine
+                <InfoTooltip
+                  title="Configured AI Model"
+                  description="Active LLM provider and default model running Agents A1–A4 in Production Mode."
+                />
+              </div>
+              <div className="mt-1 truncate font-mono font-bold text-neutral-900">
+                {prodLive.ai.configured
+                  ? `${prodLive.ai.provider.toUpperCase()} · ${prodLive.ai.model}`
+                  : 'Not Configured'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50/70 p-3">
+              <div className="flex items-center text-[11px] font-medium text-neutral-500">
+                GitHub &amp; Jira
+                <InfoTooltip
+                  title="External Integrations"
+                  description="Live connection status for GitHub (repos, branches, PRs) and Jira Cloud (issue sync and webhooks)."
+                />
+              </div>
+              <div className="mt-1 font-bold text-neutral-900">
+                {prodLive.github.connected ? 'GitHub Live' : 'GitHub Pending'} ·{' '}
+                {prodLive.jira.connected ? 'Jira Live' : 'Jira Pending'}
+              </div>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-neutral-50/70 p-3">
+              <div className="flex items-center text-[11px] font-medium text-neutral-500">
+                Monthly Spend / Cap
+                <InfoTooltip
+                  title="Monthly AI Budget Hard-Stop"
+                  description="Total LLM spend this month vs your hard-stop ceiling. If spend reaches the cap, agents pause automatically to prevent runaway API bills."
+                />
+              </div>
+              <div className="mt-1 font-mono font-bold text-neutral-900">
+                {prodLive.budget
+                  ? `${formatCurrency(prodLive.budget.currentMonthSpendUsd)} / ${formatCurrency(prodLive.budget.monthlyBudgetUsd)}`
+                  : '—'}
+              </div>
             </div>
           </div>
         </section>
@@ -305,18 +429,29 @@ function MetricTile({
   value,
   href,
   testId,
+  tooltip,
 }: {
   label: string;
   value: number;
   href: string;
   testId?: string;
+  tooltip?: { title: string; description: string };
 }) {
   return (
     <Link
       href={href}
       className="rounded-xl border border-neutral-200 bg-white p-4 transition hover:border-neutral-300"
     >
-      <div className="text-xs font-medium text-neutral-500">{label}</div>
+      <div className="flex items-center text-xs font-medium text-neutral-500">
+        <span>{label}</span>
+        {tooltip && (
+          <InfoTooltip
+            title={tooltip.title}
+            description={tooltip.description}
+            side="bottom"
+          />
+        )}
+      </div>
       <div
         data-testid={testId}
         className="mt-1.5 flex items-baseline justify-between font-mono text-2xl font-bold text-neutral-900"

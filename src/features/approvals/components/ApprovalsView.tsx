@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ExternalLink,
   HelpCircle,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   XCircle,
@@ -13,9 +14,11 @@ import {
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
 import { RiskBadge } from '@/components/shared/StatusBadges';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 export function ApprovalsView() {
-  const { tenantApprovals, actOnApproval } = useWorkspace();
+  const { state, prodActionLoading, tenantApprovals, actOnApproval, refreshProdStatus } = useWorkspace();
+  const isProd = state.appMode === 'prod';
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'Pending' | 'Resolved'>('ALL');
   const [reasons, setReasons] = useState<Record<string, string>>({});
 
@@ -38,19 +41,32 @@ export function ApprovalsView() {
             Review high-risk specifications, QA sign-offs, escalations, and human-only production releases (<code>develop → master</code>).
           </p>
         </div>
-        <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1">
-          {(['ALL', 'Pending', 'Resolved'] as const).map((tab) => (
+        <div className="flex flex-wrap items-center gap-2">
+          {isProd && (
             <button
-              key={tab}
               type="button"
-              onClick={() => setStatusFilter(tab)}
-              className={`rounded-lg px-3.5 py-1.5 text-xs font-bold ${
-                statusFilter === tab ? 'bg-ink-900 text-white' : 'text-ink-600 hover:bg-surface-50'
-              }`}
+              disabled={prodActionLoading}
+              onClick={() => void refreshProdStatus()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-ink-700 hover:bg-surface-50 disabled:opacity-50"
             >
-              {tab}
+              <RefreshCw className={`h-3.5 w-3.5 ${prodActionLoading ? 'animate-spin' : ''}`} />
+              Refresh
             </button>
-          ))}
+          )}
+          <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1">
+            {(['ALL', 'Pending', 'Resolved'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setStatusFilter(tab)}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-bold ${
+                  statusFilter === tab ? 'bg-ink-900 text-white' : 'text-ink-600 hover:bg-surface-50'
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -197,12 +213,28 @@ export function ApprovalsView() {
             </thead>
             <tbody className="divide-y divide-slate-100">
               <tr>
-                <td className="px-3 py-2.5 font-semibold">Spec ready for development</td>
+                <td className="px-3 py-2.5 font-semibold">
+                  <span className="inline-flex items-center">
+                    Spec ready for development
+                    <InfoTooltip
+                      title="High-Risk Spec Approval"
+                      description="For High-Risk tickets (auth, payments, tenant isolation), A1 pauses in SPEC_APPROVAL so a human lead can review the RequirementSpec before A2 writes any code."
+                    />
+                  </span>
+                </td>
                 <td className="px-3 py-2.5">A1 Autonomous</td>
                 <td className="px-3 py-2.5 font-bold text-red-700">Human Spec Approval</td>
               </tr>
               <tr>
-                <td className="px-3 py-2.5 font-semibold">Test verification</td>
+                <td className="px-3 py-2.5 font-semibold">
+                  <span className="inline-flex items-center">
+                    Test verification
+                    <InfoTooltip
+                      title="Independent QA Verification"
+                      description="Agent A3 runs unit, integration, and E2E checks in a fresh container. High-Risk changes additionally require a human QA sign-off before merge."
+                    />
+                  </span>
+                </td>
                 <td className="px-3 py-2.5">A3 Autonomous</td>
                 <td className="px-3 py-2.5 font-bold text-red-700">A3 + Human QA Sign-off</td>
               </tr>
@@ -212,12 +244,28 @@ export function ApprovalsView() {
                 <td className="px-3 py-2.5 font-bold text-red-700">A4 + Human Reviewer</td>
               </tr>
               <tr>
-                <td className="px-3 py-2.5 font-semibold">Merge to develop</td>
+                <td className="px-3 py-2.5 font-semibold">
+                  <span className="inline-flex items-center">
+                    Merge to develop
+                    <InfoTooltip
+                      title="A5 9-Gate Merge Policy"
+                      description="A deterministic rule script verifies 9 conditions (exact commit SHA match across A3/A4, green CI, zero SAST/secret findings, diff budget, and required human approvals) before merging to develop."
+                    />
+                  </span>
+                </td>
                 <td className="px-3 py-2.5">A5 Deterministic Gate</td>
                 <td className="px-3 py-2.5 font-bold text-amber-800">A5 after all human sign-offs</td>
               </tr>
               <tr className="bg-red-50/40">
-                <td className="px-3 py-2.5 font-bold text-red-900">Release develop → master</td>
+                <td className="px-3 py-2.5 font-bold text-red-900">
+                  <span className="inline-flex items-center">
+                    Release develop → master
+                    <InfoTooltip
+                      title="4-Layer master Protection"
+                      description="AI agents have zero permissions to push, PR, or merge into master/main. Production releases always require a human Release Manager and CODEOWNERS sign-off."
+                    />
+                  </span>
+                </td>
                 <td className="px-3 py-2.5 font-bold text-red-700" colSpan={2}>
                   ALWAYS HUMAN: Release Manager + CODEOWNERS (AI can never merge into master)
                 </td>

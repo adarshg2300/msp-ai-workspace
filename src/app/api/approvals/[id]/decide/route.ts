@@ -1,4 +1,4 @@
-import { requireApiAuth } from '@/server/auth/apiAuth';
+import { requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { errorJson, okJson } from '@/server/http/response';
 import { decideApprovalRecord } from '@/server/repositories/mspRepository';
 
@@ -10,7 +10,7 @@ export async function POST(
   request: Request,
   context: { params: { id: string } }
 ) {
-  const auth = requireApiAuth(request);
+  const auth = requireApiAuthOrSameOrigin(request);
   if ('error' in auth) return auth.error;
 
   let body: { decision?: 'Approved' | 'Rejected' | 'Info Requested'; reason?: string };

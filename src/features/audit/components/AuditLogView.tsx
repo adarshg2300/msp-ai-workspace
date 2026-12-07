@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  RefreshCw,
   Search,
   ShieldCheck,
   Terminal,
@@ -14,15 +15,18 @@ import type { EventLevel } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatTimeShort } from '@/lib/utils/format';
 import { EventLevelBadge } from '@/components/shared/StatusBadges';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 export function AuditLogView() {
-  const { tenantEvents } = useWorkspace();
+  const { state, tenantEvents, refreshProdStatus } = useWorkspace();
+  const isProd = state.appMode === 'prod';
 
   const [agentFilter, setAgentFilter] = useState<string>('ALL');
   const [levelFilter, setLevelFilter] = useState<EventLevel | 'ALL'>('ALL');
   const [search, setSearch] = useState('');
   const [showTechnicalLogs, setShowTechnicalLogs] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -57,12 +61,39 @@ export function AuditLogView() {
             Live Agent Activity &amp; Audit Trail
           </h1>
           <p className="text-xs text-ink-500">
-            Immutable, write-protected audit records (1-year S3 retention policy). Secrets, tokens, and PII are never logged.
+            {isProd
+              ? 'Live PostgreSQL audit ledger of every webhook, state transition, approval, and agent run. Secrets and tokens are never logged.'
+              : 'Immutable, write-protected audit records. Secrets, tokens, and PII are never logged.'}
           </p>
         </div>
-        <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">
-          <ShieldCheck className="h-4 w-4" /> Secret Redaction Active
-        </span>
+        <div className="flex items-center gap-2">
+          {isProd && (
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={async () => {
+                setRefreshing(true);
+                try {
+                  await refreshProdStatus();
+                } finally {
+                  setRefreshing(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-ink-700 hover:bg-surface-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          )}
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">
+            <ShieldCheck className="h-4 w-4" /> Secret Redaction Active
+            <InfoTooltip
+              title="Automatic Secret Redaction"
+              description="API keys, GitHub/Jira tokens, webhook secrets, bearer headers, and credentials are stripped before any event is written to the PostgreSQL audit ledger."
+              side="bottom"
+            />
+          </span>
+        </div>
       </div>
 
       {/* Filters */}
@@ -117,7 +148,11 @@ export function AuditLogView() {
             onChange={(e) => setShowTechnicalLogs(e.target.checked)}
             className="accent-amber-500"
           />
-          Show Technical Logs
+          <span>Show Technical Logs</span>
+          <InfoTooltip
+            title="Raw Technical Logs"
+            description="Shows low-level execution metadata such as webhook signatures verified, commit SHAs, model IDs, and deterministic gate checks beneath each human-readable summary."
+          />
         </label>
       </div>
 

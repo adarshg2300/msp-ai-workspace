@@ -18,6 +18,7 @@ import {
   Loader2,
   Lock,
   Plus,
+  RefreshCw,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -34,6 +35,7 @@ import { getNextStepDescriptor } from '@/components/workflow/StepExecutionStoryb
 import { TicketInputImporter } from '@/components/workflow/TicketInputImporter';
 import { WorkflowGraph } from '@/components/workflow/WorkflowGraph';
 import { RiskBadge, WorkflowStateBadge } from '@/components/shared/StatusBadges';
+import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
 interface PipelineStepDef {
   id: string;
@@ -120,6 +122,8 @@ const PIPELINE_STEPS: PipelineStepDef[] = [
 export function WorkflowView() {
   const {
     state,
+    prodLive,
+    prodActionLoading,
     tenantTickets,
     tenantProjects,
     tenantApprovals,
@@ -133,7 +137,24 @@ export function WorkflowView() {
     answerClarification,
     triggerClarificationTimer,
     actOnApproval,
+    syncJiraTickets,
+    refreshProdStatus,
   } = useWorkspace();
+  const isProd = state.appMode === 'prod';
+
+  const pipelineSteps = useMemo(() => {
+    if (!isProd) return PIPELINE_STEPS;
+    const m = prodLive.ai.agentModels;
+    const prefix = prodLive.ai.configured ? `${prodLive.ai.provider}:` : '';
+    return PIPELINE_STEPS.map((step) => {
+      if (step.id === 'a1') return { ...step, model: prodLive.ai.configured ? `${prefix}${m.A1}` : 'AI Not Configured' };
+      if (step.id === 'a2') return { ...step, model: prodLive.ai.configured ? `${prefix}${m.A2}` : 'AI Not Configured' };
+      if (step.id === 'a3') return { ...step, model: prodLive.ai.configured ? `${prefix}${m.A3}` : 'AI Not Configured' };
+      if (step.id === 'a4') return { ...step, model: prodLive.ai.configured ? `${prefix}${m.A4}` : 'AI Not Configured' };
+      if (step.id === 'a5') return { ...step, model: 'Deterministic 9-Gate Script' };
+      return step;
+    });
+  }, [isProd, prodLive.ai]);
 
   const [selectedStage, setSelectedStage] = useState<WorkflowState>(activeTicket?.state ?? 'NEW');
   const [isExecuting, setIsExecuting] = useState(false);
@@ -192,18 +213,25 @@ export function WorkflowView() {
   const nextDescriptor = activeTicket ? getNextStepDescriptor(activeTicket) : null;
   const stageHint = STAGE_HINTS[selectedStage];
   const agentMeta = stageHint.agentId ? AGENT_DEFINITIONS[stageHint.agentId] : null;
+  const displayStageModel = useMemo(() => {
+    if (!agentMeta || !stageHint.agentId) return null;
+    if (!isProd) return agentMeta.model;
+    if (stageHint.agentId === 'A5') return 'Deterministic 9-Gate Script';
+    return prodLive.ai.configured
+      ? `${prodLive.ai.provider}:${prodLive.ai.agentModels[stageHint.agentId]}`
+      : 'AI Not Configured';
+  }, [agentMeta, stageHint.agentId, isProd, prodLive.ai]);
 
   const activeStepIdx = useMemo(() => {
     if (!activeTicket) return 0;
-    const idx = PIPELINE_STEPS.findIndex((s) => s.states.includes(activeTicket.state));
+    const idx = pipelineSteps.findIndex((s) => s.states.includes(activeTicket.state));
     return idx >= 0 ? idx : 0;
-  }, [activeTicket]);
+  }, [activeTicket, pipelineSteps]);
 
   const handleNextStepClick = () => {
     if (!activeTicket) return;
     if (execTimerRef.current) window.clearTimeout(execTimerRef.current);
     setIsExecuting(true);
-    // Execute state immediately (optimistic & instant for rapid clicks) with crisp visual pulse
     runNextStep(activeTicket.id);
     execTimerRef.current = window.setTimeout(() => {
       setIsExecuting(false);
@@ -247,6 +275,8 @@ export function WorkflowView() {
     return null;
   }, [selectedStage, latestSpec, latestImpl, latestTest, latestReview, latestMerge]);
 
+  const stepBusy = isExecuting || (isProd && prodActionLoading);
+
   return (
     <div className="mx-auto max-w-7xl space-y-6">
       {/* Clean Page Header & Quick Controls */}
@@ -256,11 +286,24 @@ export function WorkflowView() {
             Live Delivery Pipeline
           </h1>
           <p className="mt-1 text-sm text-neutral-600">
-            Click <strong>Next Step</strong> to complete each stage and watch the next independent agent take over.
+            {isProd
+              ? 'Execute live PostgreSQL + AI agent steps across A1–A5 with full audit persistence.'
+              : 'Click Next Step to complete each stage and watch the next independent agent take over.'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isProd && prodLive.jira.connected && (
+            <button
+              type="button"
+              disabled={prodActionLoading}
+              onClick={() => void syncJiraTickets()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', prodActionLoading && 'animate-spin')} />
+              Sync Jira
+            </button>
+          )}
           <button
             type="button"
             data-testid="open-importer-btn"
@@ -436,8 +479,12 @@ export function WorkflowView() {
           <div className="rounded-xl border border-neutral-200 bg-white p-4 lg:col-span-4">
             <div className="flex items-center justify-between border-b border-neutral-100 pb-3">
               <div>
-                <h2 className="text-xs font-bold uppercase tracking-wider text-neutral-500">
+                <h2 className="flex items-center text-xs font-bold uppercase tracking-wider text-neutral-500">
                   Execution Progress
+                  <InfoTooltip
+                    title="Isolated 5-Agent Execution"
+                    description="Each agent (A1–A5) runs in a separate sandbox with zero shared chat memory. Agents only pass validated JSON contracts between steps so testing (A3) and code review (A4) stay completely independent."
+                  />
                 </h2>
                 <p className="mt-0.5 text-[11px] text-neutral-500">
                   Every agent runs in its own isolated sandbox
@@ -449,7 +496,7 @@ export function WorkflowView() {
             </div>
 
             <div className="mt-3 space-y-1">
-              {PIPELINE_STEPS.map((step, idx) => {
+              {pipelineSteps.map((step, idx) => {
                 const isCurrent = step.states.includes(activeTicket.state);
                 const isCompleted =
                   activeTicket.state === 'MERGED_TO_DEVELOP' || idx < activeStepIdx;
@@ -580,8 +627,12 @@ export function WorkflowView() {
                     </span>
                     <WorkflowStateBadge state={activeTicket.state} />
                     <RiskBadge risk={activeTicket.risk} />
-                    <span className="font-mono text-[11px] text-neutral-500">
+                    <span className="inline-flex items-center font-mono text-[11px] text-neutral-500">
                       Loops {activeTicket.loopCount}/{activeTicket.maxLoops}
+                      <InfoTooltip
+                        title="Shared Retry Loop Cap"
+                        description="Tracks how many times A3 (Testing) or A4 (Code Review) returned this PR to A2 for fixes. After 3 total loops, autonomous execution stops and escalates to a human engineer."
+                      />
                     </span>
                   </div>
                   <h2 className="mt-2 text-lg font-bold tracking-tight text-neutral-900">
@@ -602,14 +653,14 @@ export function WorkflowView() {
                   <button
                     type="button"
                     data-testid="run-next-step-btn"
-                    disabled={nextDescriptor.isTerminal}
+                    disabled={nextDescriptor.isTerminal || stepBusy}
                     onClick={handleNextStepClick}
                     className="inline-flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-neutral-800 disabled:cursor-not-allowed disabled:bg-emerald-600"
                   >
-                    {isExecuting ? (
+                    {stepBusy ? (
                       <>
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>Completing Step...</span>
+                        <span>{isProd ? 'Running Live Agent...' : 'Completing Step...'}</span>
                       </>
                     ) : (
                       <>
@@ -620,21 +671,33 @@ export function WorkflowView() {
                     )}
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={restartScenario}
-                    title="Restart scenario"
-                    className="rounded-lg border border-neutral-200 bg-white p-2.5 text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                  </button>
+                  {isProd ? (
+                    <button
+                      type="button"
+                      onClick={() => void refreshProdStatus()}
+                      title="Refresh live state from PostgreSQL"
+                      className="rounded-lg border border-neutral-200 bg-white p-2.5 text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
+                    >
+                      <RefreshCw className={cn('h-3.5 w-3.5', prodActionLoading && 'animate-spin')} />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={restartScenario}
+                      title="Restart scenario"
+                      className="rounded-lg border border-neutral-200 bg-white p-2.5 text-neutral-600 hover:bg-neutral-50 hover:text-neutral-900"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  )}
 
                   <button
                     type="button"
                     data-testid="stop-workflow-btn"
+                    disabled={stepBusy}
                     onClick={() => stopWorkflow(activeTicket.id)}
                     title="Stop workflow"
-                    className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-rose-700 hover:bg-rose-100"
+                    className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-rose-700 hover:bg-rose-100 disabled:opacity-50"
                   >
                     <Square className="h-3.5 w-3.5 fill-current" />
                   </button>
@@ -659,30 +722,32 @@ export function WorkflowView() {
                       Clarity score: <strong>{latestSpec.clarity_score}</strong>. Answer these questions to generate Spec v2.
                     </p>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      data-testid="fill-answers-btn"
-                      onClick={handleFillRealisticAnswers}
-                      className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-800 hover:bg-amber-100"
-                    >
-                      Auto-Fill Answers
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => triggerClarificationTimer(activeTicket.id, '24h_reminder')}
-                      className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
-                    >
-                      <Clock className="h-3 w-3" /> 24h Reminder
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => triggerClarificationTimer(activeTicket.id, '72h_stalled')}
-                      className="inline-flex items-center gap-1 rounded-lg border border-neutral-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-neutral-700"
-                    >
-                      <FastForward className="h-3 w-3" /> 72h Stalled
-                    </button>
-                  </div>
+                  {!isProd && (
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="fill-answers-btn"
+                        onClick={handleFillRealisticAnswers}
+                        className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-neutral-800 hover:bg-amber-100"
+                      >
+                        Auto-Fill Answers
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => triggerClarificationTimer(activeTicket.id, '24h_reminder')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
+                      >
+                        <Clock className="h-3 w-3" /> 24h Reminder
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => triggerClarificationTimer(activeTicket.id, '72h_stalled')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-neutral-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-neutral-700"
+                      >
+                        <FastForward className="h-3 w-3" /> 72h Stalled
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <form onSubmit={handleSubmitClarification} className="mt-4 space-y-2.5">
@@ -785,9 +850,9 @@ export function WorkflowView() {
                     <span className="text-xs font-semibold text-neutral-900">
                       {stageHint.actorLabel}
                     </span>
-                    {agentMeta && (
+                    {displayStageModel && (
                       <span className="rounded bg-neutral-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-neutral-700">
-                        {agentMeta.model}
+                        {displayStageModel}
                       </span>
                     )}
                   </div>
@@ -996,21 +1061,28 @@ export function WorkflowView() {
                       <FolderGit2 className="h-3.5 w-3.5 text-emerald-600" />
                       Context: <strong className="text-neutral-800">{activeProject?.name ?? activeTicket.repositoryName}</strong>
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowExtraDetails((v) => !v)}
-                      className="inline-flex shrink-0 items-center gap-1 font-semibold text-neutral-700 hover:text-neutral-900"
-                    >
-                      <FileCode2 className="h-3.5 w-3.5" />
-                      {state.appMode === 'prod'
-                        ? showExtraDetails
-                          ? 'Hide JSON Contract'
-                          : 'JSON Contract'
-                        : showExtraDetails
-                        ? 'Hide JSON & Prod Swap'
-                        : 'JSON & Prod Swap'}
-                      {showExtraDetails ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                    </button>
+                    <div className="inline-flex shrink-0 items-center">
+                      <button
+                        type="button"
+                        onClick={() => setShowExtraDetails((v) => !v)}
+                        className="inline-flex items-center gap-1 font-semibold text-neutral-700 hover:text-neutral-900"
+                      >
+                        <FileCode2 className="h-3.5 w-3.5" />
+                        {state.appMode === 'prod'
+                          ? showExtraDetails
+                            ? 'Hide JSON Contract'
+                            : 'JSON Contract'
+                          : showExtraDetails
+                          ? 'Hide JSON & Prod Swap'
+                          : 'JSON & Prod Swap'}
+                        {showExtraDetails ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                      </button>
+                      <InfoTooltip
+                        title="Validated JSON Handoff Contract"
+                        description="Inspect the exact structured JSON artifact (RequirementSpec, ImplementationReport, TestReport, ReviewReport, or MergeResult) passed to the next isolated agent."
+                        side="left"
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
