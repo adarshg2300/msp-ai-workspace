@@ -129,6 +129,15 @@ export interface Repository {
   }>;
 }
 
+export interface ProjectIntegrationConfig {
+  githubRepo: string;
+  githubWebhookSecret: string;
+  jiraSiteUrl: string;
+  jiraProjectKey: string;
+  jiraWebhookSecret: string;
+  aiProvider: 'inherit' | 'gemini' | 'groq' | 'anthropic';
+}
+
 export interface Project {
   id: string;
   tenantId: string;
@@ -148,6 +157,7 @@ export interface Project {
     coverageThreshold: number;
     shadowMode: boolean;
   };
+  integrationConfig?: ProjectIntegrationConfig;
   contextPreview?: {
     claudeMd: string;
     architectureSummary: string;

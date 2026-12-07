@@ -1,7 +1,8 @@
-import { errorJson, okJson } from '@/server/http/response';
 import { dbQuery, isDatabaseConfigured } from '@/server/db/pool';
+import { errorJson, okJson } from '@/server/http/response';
 import {
   createTicket,
+  getProjectByKey,
   getTicketDetail,
   recordWebhookDeliveryDurable,
 } from '@/server/repositories/mspRepository';
@@ -21,6 +22,7 @@ interface JiraWebhookPayload {
       description?: unknown;
       labels?: string[];
       priority?: { name?: string };
+      project?: { key?: string };
     };
   };
   user?: { displayName?: string; accountId?: string };
@@ -31,7 +33,6 @@ interface JiraWebhookPayload {
 function extractDescriptionText(desc: unknown, fallback: string): string {
   if (typeof desc === 'string' && desc.trim()) return desc.trim();
   if (desc && typeof desc === 'object') {
-    // Handle Jira Cloud Atlassian Document Format (ADF)
     try {
       const json = JSON.stringify(desc);
       const matches = Array.from(json.matchAll(/"text":"([^"]+)"/g)).map((m) => m[1]);
@@ -45,12 +46,36 @@ function extractDescriptionText(desc: unknown, fallback: string): string {
 
 export async function POST(request: Request) {
   const rawBody = await request.text();
-  const secret = process.env.JIRA_WEBHOOK_SECRET || 'msp-demo-jira-secret';
-  // Support both custom X-Jira-Signature and native Jira Cloud X-Hub-Signature
+  const projectKeyParam = new URL(request.url).searchParams.get('project')?.trim().toUpperCase() || '';
+
+  let parsedPreview: JiraWebhookPayload | null = null;
+  try {
+    parsedPreview = JSON.parse(rawBody) as JiraWebhookPayload;
+  } catch {
+    parsedPreview = null;
+  }
+
+  // Resolve project either from ?project=KEY query param or from Jira issue prefix (e.g. KAN-12 -> KAN)
+  const inferredKey =
+    projectKeyParam ||
+    parsedPreview?.issue?.fields?.project?.key?.toUpperCase() ||
+    parsedPreview?.issue?.key?.split('-')[0]?.toUpperCase() ||
+    '';
+
+  const matchedProject = inferredKey
+    ? await getProjectByKey('tenant-msp-default', inferredKey).catch(() => null)
+    : null;
+
+  const globalSecret = process.env.JIRA_WEBHOOK_SECRET || 'msp-demo-jira-secret';
+  const projectSecret = matchedProject?.integrationConfig?.jiraWebhookSecret;
   const signature =
     request.headers.get('x-jira-signature') || request.headers.get('x-hub-signature');
 
-  if (!verifyHmacSha256(rawBody, signature, secret)) {
+  const sigValid =
+    (projectSecret ? verifyHmacSha256(rawBody, signature, projectSecret) : false) ||
+    verifyHmacSha256(rawBody, signature, globalSecret);
+
+  if (!sigValid) {
     return errorJson(
       'INVALID_SIGNATURE',
       'HMAC-SHA256 verification failed on X-Jira-Signature / X-Hub-Signature header.',
@@ -58,26 +83,27 @@ export async function POST(request: Request) {
     );
   }
 
-  let payload: JiraWebhookPayload;
-  try {
-    payload = JSON.parse(rawBody) as JiraWebhookPayload;
-  } catch {
+  if (!parsedPreview) {
     return errorJson('INVALID_JSON', 'Webhook body must be valid JSON.', 400);
   }
+  const payload = parsedPreview;
 
   const deliveryId =
     request.headers.get('x-atlassian-webhook-identifier') ||
     payload.deliveryId ||
     `jira-${Date.now()}`;
+  const projectTag = matchedProject?.projectKey || projectKeyParam || null;
 
-  const deliveryKey = `jira:${deliveryId}`;
+  const deliveryKey = `jira:${projectTag || 'global'}:${deliveryId}`;
   const { duplicate } = recordDeliveryIfNew(deliveryKey);
   const durable = duplicate
     ? { duplicate: true, persistedToDb: false }
     : await recordWebhookDeliveryDurable({
         deliveryKey,
         source: 'jira',
-        eventType: payload.webhookEvent ?? 'jira:issue_updated',
+        eventType: projectTag
+          ? `${payload.webhookEvent ?? 'jira:issue_updated'}[${projectTag}]`
+          : payload.webhookEvent ?? 'jira:issue_updated',
         decision: 'ACCEPTED',
         rawBody,
       });
@@ -86,6 +112,7 @@ export async function POST(request: Request) {
     return okJson({
       decision: 'DEDUPLICATED',
       deliveryId,
+      projectKey: projectTag,
       message: 'Duplicate webhook delivery ignored idempotently.',
     });
   }
@@ -100,6 +127,7 @@ export async function POST(request: Request) {
       decision: 'IGNORED_BOT',
       deliveryId,
       actor,
+      projectKey: projectTag,
       message: 'Self-authored bot webhook ignored to prevent infinite recursion.',
     });
   }
@@ -108,7 +136,7 @@ export async function POST(request: Request) {
   const ticketKey = payload.issue?.key ?? 'UNKNOWN';
   const eventName = payload.webhookEvent ?? 'jira:issue_updated';
 
-  // Persist real incoming Jira issues & audit logs into PostgreSQL when configured
+  // Persist real incoming Jira issues routed to their matched project in PostgreSQL
   let syncedToDb = false;
   if (isDatabaseConfigured() && ticketKey !== 'UNKNOWN') {
     try {
@@ -120,14 +148,16 @@ export async function POST(request: Request) {
           `Imported automatically from Jira Cloud webhook (${eventName}).`
         );
         const created = await createTicket('tenant-msp-default', actor || 'Jira Webhook', {
+          projectId: matchedProject?.id,
           ticketKey,
           title,
           description,
           targetBranch: 'develop',
           repositoryName:
-            process.env.GITHUB_ORG && process.env.GITHUB_REPO
+            matchedProject?.integrationConfig.githubRepo ||
+            (process.env.GITHUB_ORG && process.env.GITHUB_REPO
               ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
-              : 'your-org/msp-core-api',
+              : 'your-org/msp-core-api'),
         });
         syncedToDb = created.ok;
       } else {
@@ -138,7 +168,7 @@ export async function POST(request: Request) {
             'tenant-msp-default',
             existing?.ticket.id ?? null,
             ticketKey,
-            `Jira webhook received (${eventName}) for ${ticketKey}`,
+            `${projectTag ? `[${projectTag}] ` : ''}Jira webhook received (${eventName}) for ${ticketKey}`,
             `deliveryId=${deliveryId} actor=${actor || 'unknown'}`,
           ]
         );
@@ -155,6 +185,7 @@ export async function POST(request: Request) {
       action: 'SIGNAL_STOP',
       deliveryId,
       ticketKey,
+      projectKey: projectTag,
       syncedToDb,
       temporalCommand: `signal("stop") on ticket-${ticketKey}`,
     });
@@ -165,6 +196,7 @@ export async function POST(request: Request) {
     action: labels.includes('ai-eligible') ? 'START_WORKFLOW' : 'SIGNAL_TICKET',
     deliveryId,
     ticketKey,
+    projectKey: projectTag,
     event: eventName,
     syncedToDb,
     temporalCommand: `start_workflow("TicketWorkflow", id="ticket-${ticketKey}")`,

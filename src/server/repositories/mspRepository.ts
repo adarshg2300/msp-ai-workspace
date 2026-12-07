@@ -6,6 +6,7 @@ import type {
   ApprovalType,
   EventLevel,
   PriorityLevel,
+  ProjectIntegrationConfig,
   RiskLevel,
   TicketCategory,
   UserRole,
@@ -49,6 +50,7 @@ export interface DbProjectRecord {
     coverageThreshold: number;
     shadowMode: boolean;
   };
+  integrationConfig: ProjectIntegrationConfig;
   contextDocs: {
     claudeMd?: string;
     architectureSummary?: string;
@@ -167,6 +169,7 @@ export interface CreateProjectInput {
   repoFullName?: string;
   readiness?: Record<string, boolean>;
   workflowSettings?: Partial<DbProjectRecord['workflowSettings']>;
+  integrationConfig?: Partial<ProjectIntegrationConfig>;
   contextDocs?: DbProjectRecord['contextDocs'];
 }
 
@@ -232,6 +235,14 @@ function createMemoryStore(): MemoryStore {
           diffBudgetLines: 800,
           coverageThreshold: 0.8,
           shadowMode: false,
+        },
+        integrationConfig: {
+          githubRepo: 'your-org/msp-core-api',
+          githubWebhookSecret: 'msp-demo-github-secret',
+          jiraSiteUrl: '',
+          jiraProjectKey: 'MSP',
+          jiraWebhookSecret: 'msp-demo-jira-secret',
+          aiProvider: 'inherit',
         },
         contextDocs: {},
         environment: 'prod',
@@ -342,14 +353,43 @@ function mapProjectRow(
   const readiness = (r.readiness && typeof r.readiness === 'object'
     ? r.readiness
     : {}) as Record<string, boolean>;
-  const contextDocs = (r.context_docs && typeof r.context_docs === 'object'
+  const rawDocs = (r.context_docs && typeof r.context_docs === 'object'
     ? r.context_docs
-    : {}) as DbProjectRecord['contextDocs'];
+    : {}) as Record<string, unknown>;
+
+  const storedInt = (rawDocs.__integration && typeof rawDocs.__integration === 'object'
+    ? rawDocs.__integration
+    : {}) as Partial<ProjectIntegrationConfig>;
+
+  const { __integration: _ignored, ...cleanDocs } = rawDocs;
+  void _ignored;
+
+  const projectKey = String(r.project_key);
+  const defaultRepo =
+    repos[0]?.fullName ||
+    (process.env.GITHUB_ORG && process.env.GITHUB_REPO
+      ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
+      : '');
+
+  const integrationConfig: ProjectIntegrationConfig = {
+    githubRepo: storedInt.githubRepo || defaultRepo,
+    githubWebhookSecret:
+      storedInt.githubWebhookSecret ||
+      process.env.GITHUB_WEBHOOK_SECRET ||
+      `whsec_gh_${projectKey.toLowerCase()}`,
+    jiraSiteUrl: storedInt.jiraSiteUrl || (process.env.JIRA_BASE_URL || '').trim(),
+    jiraProjectKey: storedInt.jiraProjectKey || projectKey,
+    jiraWebhookSecret:
+      storedInt.jiraWebhookSecret ||
+      process.env.JIRA_WEBHOOK_SECRET ||
+      `whsec_jira_${projectKey.toLowerCase()}`,
+    aiProvider: storedInt.aiProvider || 'inherit',
+  };
 
   return {
     id: String(r.id),
     tenantId: String(r.tenant_id),
-    projectKey: String(r.project_key),
+    projectKey,
     name: String(r.name),
     description: String(r.description ?? ''),
     techStack: Array.isArray(r.tech_stack) ? (r.tech_stack as string[]) : [],
@@ -358,7 +398,8 @@ function mapProjectRow(
     repositories: repos,
     readiness,
     workflowSettings: { ...DEFAULT_WORKFLOW_SETTINGS, ...wf },
-    contextDocs,
+    integrationConfig,
+    contextDocs: cleanDocs as DbProjectRecord['contextDocs'],
     environment: (r.environment as 'demo' | 'prod') || 'prod',
     createdAt: new Date(String(r.created_at)).toISOString(),
   };
@@ -535,9 +576,27 @@ export async function createProject(
     ...(input.workflowSettings ?? {}),
   };
   const contextDocs = input.contextDocs ?? {};
-  const repoFullName = input.repoFullName?.trim() || '';
+  const repoFullName = (input.integrationConfig?.githubRepo || input.repoFullName || '').trim();
+  const integrationConfig: ProjectIntegrationConfig = {
+    githubRepo: repoFullName,
+    githubWebhookSecret:
+      input.integrationConfig?.githubWebhookSecret?.trim() ||
+      `whsec_gh_${key.toLowerCase()}_${crypto.randomBytes(10).toString('hex')}`,
+    jiraSiteUrl:
+      input.integrationConfig?.jiraSiteUrl?.trim().replace(/\/+$/, '') ||
+      (process.env.JIRA_BASE_URL || '').trim(),
+    jiraProjectKey: input.integrationConfig?.jiraProjectKey?.trim().toUpperCase() || key,
+    jiraWebhookSecret:
+      input.integrationConfig?.jiraWebhookSecret?.trim() ||
+      `whsec_jira_${key.toLowerCase()}_${crypto.randomBytes(10).toString('hex')}`,
+    aiProvider: input.integrationConfig?.aiProvider || 'inherit',
+  };
+  const persistedContextDocs = {
+    ...contextDocs,
+    __integration: integrationConfig,
+  };
   const now = new Date().toISOString();
-  const jiraConnected = Boolean(process.env.JIRA_BASE_URL && process.env.JIRA_API_TOKEN);
+  const jiraConnected = Boolean(integrationConfig.jiraSiteUrl || process.env.JIRA_BASE_URL);
   const ticketSystemState = ticketSystem === 'Jira' && jiraConnected ? 'Connected' : 'Not connected';
 
   if (!isDatabaseConfigured()) {
@@ -567,6 +626,7 @@ export async function createProject(
       repositories: repos,
       readiness,
       workflowSettings,
+      integrationConfig,
       contextDocs,
       environment: 'prod',
       createdAt: now,
@@ -596,7 +656,7 @@ export async function createProject(
         ticketSystemState,
         JSON.stringify(readiness),
         JSON.stringify(workflowSettings),
-        JSON.stringify(contextDocs),
+        JSON.stringify(persistedContextDocs),
       ]
     );
 
@@ -626,10 +686,92 @@ export async function createProject(
     await client.query(
       `INSERT INTO activity_events (tenant_id, agent_id, level, summary)
        VALUES ($1, 'Orchestrator', 'SUCCESS', $2)`,
-      [tenantId, `Project "${input.name.trim()}" (${key}) created in Production PostgreSQL.`]
+      [tenantId, `Project "${input.name.trim()}" (${key}) created with dedicated webhooks.`]
     );
 
     return mapProjectRow(res.rows[0], createdRepos);
+  });
+}
+
+export async function getProjectByKey(
+  tenantId: string,
+  projectKey: string
+): Promise<DbProjectRecord | null> {
+  const normalized = projectKey.trim().toUpperCase();
+  if (!normalized) return null;
+  const projects = await listProjects(tenantId);
+  return (
+    projects.find(
+      (p) =>
+        p.projectKey.toUpperCase() === normalized ||
+        p.integrationConfig.jiraProjectKey.toUpperCase() === normalized
+    ) ?? null
+  );
+}
+
+export async function updateProjectIntegration(
+  tenantId: string,
+  projectId: string,
+  updates: Partial<ProjectIntegrationConfig>
+): Promise<DbProjectRecord | null> {
+  const existing = (await listProjects(tenantId)).find((p) => p.id === projectId);
+  if (!existing) return null;
+
+  const merged: ProjectIntegrationConfig = {
+    ...existing.integrationConfig,
+    ...updates,
+    jiraSiteUrl: (updates.jiraSiteUrl ?? existing.integrationConfig.jiraSiteUrl)
+      .trim()
+      .replace(/\/+$/, ''),
+    githubRepo: (updates.githubRepo ?? existing.integrationConfig.githubRepo).trim(),
+  };
+
+  if (!isDatabaseConfigured()) {
+    existing.integrationConfig = merged;
+    return existing;
+  }
+
+  return withTransaction(async (client) => {
+    const nextDocs = {
+      ...existing.contextDocs,
+      __integration: merged,
+    };
+    const res = await client.query(
+      `UPDATE projects
+       SET context_docs = $1::jsonb,
+           ticket_system_state = $2
+       WHERE tenant_id = $3 AND id = $4
+       RETURNING id, tenant_id, project_key, name, description, tech_stack,
+                 ticket_system, ticket_system_state, readiness, workflow_settings,
+                 context_docs, environment, created_at`,
+      [
+        JSON.stringify(nextDocs),
+        merged.jiraSiteUrl ? 'Connected' : existing.ticketSystemState,
+        tenantId,
+        projectId,
+      ]
+    );
+
+    if (merged.githubRepo) {
+      const shortName = merged.githubRepo.split('/').pop() || merged.githubRepo;
+      const repoId = `repo-${crypto.randomUUID().slice(0, 8)}`;
+      await client.query(
+        `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, default_branch, connection_state, last_synced_at)
+         VALUES ($1, $2, $3, $4, $5, 'develop', 'Connected', NOW())
+         ON CONFLICT (tenant_id, full_name) DO UPDATE
+         SET project_id = EXCLUDED.project_id, connection_state = 'Connected', last_synced_at = NOW()`,
+        [repoId, tenantId, projectId, shortName, merged.githubRepo]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO activity_events (tenant_id, agent_id, level, summary)
+       VALUES ($1, 'Orchestrator', 'INFO', $2)`,
+      [tenantId, `Updated dedicated integrations & webhooks for project ${existing.projectKey}.`]
+    );
+
+    const updatedList = await listProjects(tenantId);
+    return updatedList.find((p) => p.id === projectId) ?? mapProjectRow(res.rows[0], existing.repositories);
   });
 }
 

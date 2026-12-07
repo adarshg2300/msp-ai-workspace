@@ -212,6 +212,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           ? p.contextDocs
           : undefined) as Project['contextPreview'] | undefined;
 
+        const rawInt = (p.integrationConfig && typeof p.integrationConfig === 'object'
+          ? p.integrationConfig
+          : undefined) as Project['integrationConfig'] | undefined;
+
         return {
           id: String(p.id),
           tenantId: String(p.tenantId || 'tenant-msp-default'),
@@ -241,6 +245,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             coverageThreshold: rawWf.coverageThreshold ?? 0.8,
             shadowMode: rawWf.shadowMode ?? false,
           },
+          integrationConfig: rawInt,
           contextPreview: rawCtx && Object.keys(rawCtx).length > 0 ? rawCtx : undefined,
         };
       });

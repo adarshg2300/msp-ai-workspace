@@ -1,7 +1,10 @@
 import { validateBranchTarget } from '@/domain/state-machine/workflowMachine';
 import { dbQuery, isDatabaseConfigured } from '@/server/db/pool';
 import { errorJson, okJson } from '@/server/http/response';
-import { recordWebhookDeliveryDurable } from '@/server/repositories/mspRepository';
+import {
+  getProjectByKey,
+  recordWebhookDeliveryDurable,
+} from '@/server/repositories/mspRepository';
 import {
   isBotActor,
   recordDeliveryIfNew,
@@ -29,10 +32,20 @@ interface GitHubWebhookPayload {
 
 export async function POST(request: Request) {
   const rawBody = await request.text();
-  const secret = process.env.GITHUB_WEBHOOK_SECRET || 'msp-demo-github-secret';
+  const projectKeyParam = new URL(request.url).searchParams.get('project')?.trim().toUpperCase() || '';
+  const matchedProject = projectKeyParam
+    ? await getProjectByKey('tenant-msp-default', projectKeyParam).catch(() => null)
+    : null;
+
+  const globalSecret = process.env.GITHUB_WEBHOOK_SECRET || 'msp-demo-github-secret';
+  const projectSecret = matchedProject?.integrationConfig?.githubWebhookSecret;
   const signature = request.headers.get('x-hub-signature-256');
 
-  if (!verifyHmacSha256(rawBody, signature, secret)) {
+  const sigValid =
+    (projectSecret ? verifyHmacSha256(rawBody, signature, projectSecret) : false) ||
+    verifyHmacSha256(rawBody, signature, globalSecret);
+
+  if (!sigValid) {
     return errorJson(
       'INVALID_SIGNATURE',
       'HMAC-SHA256 verification failed on X-Hub-Signature-256 header.',
@@ -49,15 +62,16 @@ export async function POST(request: Request) {
 
   const eventName = request.headers.get('x-github-event') || 'unknown';
   const deliveryId = request.headers.get('x-github-delivery') || `gh-${Date.now()}`;
+  const projectTag = matchedProject?.projectKey || projectKeyParam || null;
 
-  const deliveryKey = `github:${deliveryId}`;
+  const deliveryKey = `github:${projectTag || 'global'}:${deliveryId}`;
   const { duplicate } = recordDeliveryIfNew(deliveryKey);
   const durable = duplicate
     ? { duplicate: true, persistedToDb: false }
     : await recordWebhookDeliveryDurable({
         deliveryKey,
         source: 'github',
-        eventType: eventName,
+        eventType: projectTag ? `${eventName}[${projectTag}]` : eventName,
         decision: 'ACCEPTED',
         rawBody,
       });
@@ -67,6 +81,7 @@ export async function POST(request: Request) {
       decision: 'DEDUPLICATED',
       deliveryId,
       event: eventName,
+      projectKey: projectTag,
       message: 'Duplicate GitHub delivery ignored idempotently.',
     });
   }
@@ -76,6 +91,7 @@ export async function POST(request: Request) {
       decision: 'IGNORED_BOT',
       deliveryId,
       sender: payload.sender?.login,
+      projectKey: projectTag,
       message: 'Self-authored bot comment ignored.',
     });
   }
@@ -87,11 +103,12 @@ export async function POST(request: Request) {
     if (!branchCheck.allowed) {
       if (isDatabaseConfigured()) {
         await dbQuery(
-          `INSERT INTO activity_events (tenant_id, agent_id, level, summary, technical_log)
-           VALUES ($1, 'Security', 'BLOCKED', $2, $3)`,
+          `INSERT INTO activity_events (tenant_id, ticket_key, agent_id, level, summary, technical_log)
+           VALUES ($1, $2, 'Security', 'BLOCKED', $3, $4)`,
           [
             'tenant-msp-default',
-            `Blocked GitHub PR #${payload.pull_request?.number ?? '?'} targeting forbidden branch "${baseBranch}"`,
+            projectTag,
+            `[${projectTag || 'GLOBAL'}] Blocked GitHub PR #${payload.pull_request?.number ?? '?'} targeting forbidden branch "${baseBranch}"`,
             `repo=${payload.repository?.full_name ?? 'unknown'} delivery=${deliveryId}`,
           ]
         ).catch(() => {});
@@ -102,16 +119,18 @@ export async function POST(request: Request) {
 
   // Persist real GitHub webhook events into PostgreSQL audit trail
   if (isDatabaseConfigured()) {
-    const repo = payload.repository?.full_name ?? 'unknown';
+    const repo = payload.repository?.full_name ?? matchedProject?.integrationConfig.githubRepo ?? 'unknown';
+    const prefix = projectTag ? `[${projectTag}] ` : '';
     const detail =
       eventName === 'ping'
-        ? `GitHub webhook ping verified for ${repo}`
-        : `GitHub ${eventName} (${payload.action || payload.ref || 'event'}) on ${repo}`;
+        ? `${prefix}GitHub webhook ping verified for ${repo}`
+        : `${prefix}GitHub ${eventName} (${payload.action || payload.ref || 'event'}) on ${repo}`;
     await dbQuery(
-      `INSERT INTO activity_events (tenant_id, agent_id, level, summary, technical_log)
-       VALUES ($1, 'Orchestrator', $2, $3, $4)`,
+      `INSERT INTO activity_events (tenant_id, ticket_key, agent_id, level, summary, technical_log)
+       VALUES ($1, $2, 'Orchestrator', $3, $4, $5)`,
       [
         'tenant-msp-default',
+        projectTag,
         eventName === 'ping' ? 'SUCCESS' : 'INFO',
         detail,
         `deliveryId=${deliveryId} sender=${payload.sender?.login ?? 'unknown'}`,
@@ -123,6 +142,7 @@ export async function POST(request: Request) {
     decision: 'ACCEPTED',
     deliveryId,
     event: eventName,
+    projectKey: projectTag,
     repository: payload.repository?.full_name ?? 'unknown',
     headSha: payload.check_suite?.head_sha ?? payload.pull_request?.head?.sha ?? null,
     conclusion: payload.check_suite?.conclusion ?? payload.action ?? 'received',
