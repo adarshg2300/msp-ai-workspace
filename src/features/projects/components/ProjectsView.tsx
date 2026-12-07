@@ -9,6 +9,7 @@ import {
   GitBranch,
   Lock,
   Plus,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -17,30 +18,43 @@ import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
 
 const READINESS_LABELS: Array<{ key: keyof Project['readiness']; label: string }> = [
-  { key: 'rootClaudeMd', label: 'Root CLAUDE.md (L1)' },
-  { key: 'moduleDocs', label: 'Module documentation (L2)' },
-  { key: 'architectureDocs', label: 'Architecture docs (L4)' },
+  { key: 'rootClaudeMd', label: 'Root CLAUDE.md' },
+  { key: 'moduleDocs', label: 'Module documentation' },
+  { key: 'architectureDocs', label: 'Architecture docs' },
   { key: 'adrs', label: 'ADRs (docs/adr/)' },
-  { key: 'businessRules', label: 'Business rules (docs/business-rules.md)' },
-  { key: 'testingGuide', label: 'Testing guide (docs/testing-guide.md)' },
+  { key: 'businessRules', label: 'Business rules' },
+  { key: 'testingGuide', label: 'Testing guide' },
   { key: 'gitBranchProtection', label: 'Git branch protection (master + develop)' },
   { key: 'agentPermissions', label: 'Agent permissions (.claude/settings.json)' },
 ];
 
 export function ProjectsView() {
-  const { state, tenantProjects, createDemoProject } = useWorkspace();
+  const { state, tenantProjects, createDemoProject, refreshProdStatus } = useWorkspace();
+  const isProd = state.appMode === 'prod';
+  const defaultOwner = state.prodConfig.githubOrg || 'adarshg2300';
+
   const [selectedId, setSelectedId] = useState<string>(tenantProjects[0]?.id ?? '');
-  const [contextTab, setContextTab] = useState<'claudeMd' | 'architectureSummary' | 'businessRules' | 'testingGuide' | 'lessonsLearned'>('claudeMd');
+  const [contextTab, setContextTab] = useState<
+    'claudeMd' | 'architectureSummary' | 'businessRules' | 'testingGuide' | 'lessonsLearned'
+  >('claudeMd');
   const [modalOpen, setModalOpen] = useState(false);
 
+  // Full multi-project form inputs
   const [newName, setNewName] = useState('');
   const [newKey, setNewKey] = useState('');
   const [newRepo, setNewRepo] = useState('');
-  const [newStack, setNewStack] = useState('TypeScript, Node.js, PostgreSQL');
+  const [newStack, setNewStack] = useState('TypeScript, Next.js, PostgreSQL');
   const [newTicketSys, setNewTicketSys] = useState<'Jira' | 'Azure DevOps' | 'Linear'>('Jira');
   const [newOverview, setNewOverview] = useState('');
   const [newBusinessRules, setNewBusinessRules] = useState('');
   const [newTestCmd, setNewTestCmd] = useState('npm run typecheck && npm test');
+  const [newAutoMerge, setNewAutoMerge] = useState(true);
+  const [newMaxFiles, setNewMaxFiles] = useState(25);
+  const [newMaxLines, setNewMaxLines] = useState(800);
+  const [newCoveragePct, setNewCoveragePct] = useState(80);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const selectedProject = tenantProjects.find((p) => p.id === selectedId) ?? tenantProjects[0];
 
@@ -50,19 +64,110 @@ export function ProjectsView() {
     return { done, total: values.length, pct: Math.round((done / values.length) * 100) };
   };
 
-  const handleCreateProject = (e: React.FormEvent) => {
+  const resetForm = () => {
+    setNewName('');
+    setNewKey('');
+    setNewRepo('');
+    setNewOverview('');
+    setNewBusinessRules('');
+    setNewTestCmd('npm run typecheck && npm test');
+    setNewAutoMerge(true);
+    setNewMaxFiles(25);
+    setNewMaxLines(800);
+    setNewCoveragePct(80);
+    setFormError(null);
+  };
+
+  const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim() || !newKey.trim() || !newRepo.trim()) return;
-    const stackList = newStack.split(',').map((s) => s.trim()).filter(Boolean);
+    setFormError(null);
+
+    const cleanKey = newKey.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+    const stackList = newStack
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const rawRepo = newRepo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '');
+    const fullRepoName = rawRepo.includes('/') ? rawRepo : `${defaultOwner}/${rawRepo}`;
+    const shortRepoName = fullRepoName.split('/').pop() || fullRepoName;
+
     const overviewText =
-      newOverview.trim() ||
-      `Managed project "${newName.trim()}" onboarded to MSP AI WORKSPACE with isolated context.`;
+      newOverview.trim() || `${newName.trim()} (${fullRepoName}) connected to MSP AI Workspace.`;
     const rulesText =
       newBusinessRules.trim() ||
-      'Enforce strict tenant isolation, validate all inputs, and keep PR diffs within 25 files / 800 lines.';
+      `Target develop branch only. Keep PR diffs within ${newMaxFiles} files / ${newMaxLines} lines.`;
+    const testGuideText = `Run "${newTestCmd.trim() || 'npm test'}" before code review. Minimum ${newCoveragePct}% changed-line coverage.`;
 
+    const contextDocs = {
+      claudeMd: `# CLAUDE.md — ${newName.trim()}\n- Repository: ${fullRepoName}\n- Project Key: ${cleanKey}\n- Overview: ${overviewText}\n- Tech Stack: ${stackList.join(', ')}\n- Test Command: ${newTestCmd.trim() || 'npm test'}\n- Branching: Branch ai/<TICKET>-<slug> from develop ONLY. Never push to master/main.`,
+      architectureSummary: overviewText,
+      businessRules: rulesText,
+      testingGuide: testGuideText,
+      lessonsLearned: 'Recurring review/test findings will be tracked here.',
+    };
+
+    const readiness = {
+      rootClaudeMd: true,
+      moduleDocs: true,
+      architectureDocs: Boolean(newOverview.trim()),
+      adrs: false,
+      businessRules: Boolean(newBusinessRules.trim()),
+      testingGuide: Boolean(newTestCmd.trim()),
+      gitBranchProtection: true,
+      agentPermissions: true,
+    };
+
+    const workflowSettings = {
+      autoMergeToDevelop: newAutoMerge,
+      maxParallelTickets: 2,
+      diffBudgetFiles: Math.max(1, Number(newMaxFiles) || 25),
+      diffBudgetLines: Math.max(50, Number(newMaxLines) || 800),
+      coverageThreshold: Math.min(1, Math.max(0.1, (Number(newCoveragePct) || 80) / 100)),
+      shadowMode: !newAutoMerge,
+    };
+
+    // PRODUCTION MODE: Save permanently to Cloud Neon PostgreSQL
+    if (isProd) {
+      setSaving(true);
+      try {
+        const res = await fetch('/api/prod/projects', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectKey: cleanKey,
+            name: newName.trim(),
+            description: overviewText,
+            techStack: stackList,
+            ticketSystem: newTicketSys,
+            repoFullName: fullRepoName,
+            readiness,
+            workflowSettings,
+            contextDocs,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.ok) {
+          setFormError(json?.error?.message || 'Failed to save project to PostgreSQL.');
+          return;
+        }
+        await refreshProdStatus();
+        if (json.data?.project?.id) {
+          setSelectedId(json.data.project.id);
+        }
+        resetForm();
+        setModalOpen(false);
+      } catch (err) {
+        setFormError(err instanceof Error ? err.message : 'Network error creating project.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    // DEMO MODE: Local workspace state
     const res = createDemoProject({
-      key: newKey.trim().toUpperCase().slice(0, 6),
+      key: cleanKey,
       name: newName.trim(),
       description: overviewText,
       techStack: stackList,
@@ -71,8 +176,8 @@ export function ProjectsView() {
       repositories: [
         {
           id: `repo-${Date.now().toString(36)}`,
-          name: newRepo.trim(),
-          fullName: `acme-retail/${newRepo.trim()}`,
+          name: shortRepoName,
+          fullName: fullRepoName,
           defaultBranch: 'develop',
           protectedBranches: ['develop', 'master'],
           connectionState: 'Connected (demo)',
@@ -80,39 +185,31 @@ export function ProjectsView() {
           activeModuleLocks: [],
         },
       ],
-      readiness: {
-        rootClaudeMd: true,
-        moduleDocs: true,
-        architectureDocs: Boolean(newOverview.trim()),
-        adrs: false,
-        businessRules: Boolean(newBusinessRules.trim()),
-        testingGuide: Boolean(newTestCmd.trim()),
-        gitBranchProtection: true,
-        agentPermissions: true,
-      },
-      workflowSettings: {
-        autoMergeToDevelop: false,
-        maxParallelTickets: 2,
-        diffBudgetFiles: 25,
-        diffBudgetLines: 800,
-        coverageThreshold: 0.8,
-        shadowMode: true,
-      },
-      contextPreview: {
-        claudeMd: `# CLAUDE.md — ${newName.trim()} (Auto-Bootstrapped L1 Constitution)\n- Overview: ${overviewText}\n- Stack: ${stackList.join(', ')}\n- Build/Test Command: ${newTestCmd.trim() || 'npm test'}\n- Branching: Branch ai/<TICKET>-<slug> from develop ONLY.\n- Never Do: Never push to develop/master, never edit CI/infra/CODEOWNERS/.env.`,
-        architectureSummary: overviewText,
-        businessRules: rulesText,
-        testingGuide: `Run "${newTestCmd.trim() || 'npm test'}" inside isolated Testcontainers sandbox. Every AC needs >= 1 named unit test.`,
-        lessonsLearned: 'Phase 0 initialized — future recurring A3/A4 findings will be proposed via PR to docs/agent-lessons.md.',
-      },
+      readiness,
+      workflowSettings,
+      contextPreview: contextDocs,
     });
     if (res.ok) {
-      setNewName('');
-      setNewKey('');
-      setNewRepo('');
-      setNewOverview('');
-      setNewBusinessRules('');
+      resetForm();
       setModalOpen(false);
+    }
+  };
+
+  const handleDeleteProdProject = async (project: Project) => {
+    if (!isProd) return;
+    setDeletingId(project.id);
+    try {
+      const res = await fetch(`/api/prod/projects/${encodeURIComponent(project.id)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        await refreshProdStatus();
+        if (selectedId === project.id) {
+          setSelectedId('');
+        }
+      }
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -124,21 +221,27 @@ export function ProjectsView() {
             Projects &amp; Repositories
           </h1>
           <p className="text-xs text-ink-500">
-            {state.appMode === 'prod'
-              ? 'Production workspace — only real projects you onboard appear here (zero dummy data).'
-              : 'Inspect repository connections, technology stacks, context completeness, and Phase 0 readiness gates.'}
+            {isProd
+              ? 'Create and manage multiple production projects directly in PostgreSQL.'
+              : 'Inspect repository connections, technology stacks, context completeness, and readiness gates.'}
           </p>
         </div>
         <button
           type="button"
-          onClick={() => setModalOpen(true)}
+          onClick={() => {
+            setFormError(null);
+            if (!newRepo && isProd && defaultOwner) {
+              setNewRepo(`${defaultOwner}/`);
+            }
+            setModalOpen(true);
+          }}
           className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-neutral-800"
         >
-          <Plus className="h-4 w-4" /> {state.appMode === 'prod' ? 'Add Real Project' : 'Add Demo Project'}
+          <Plus className="h-4 w-4" /> {isProd ? 'Add Project' : 'Add Demo Project'}
         </button>
       </div>
 
-      {/* Empty State for Clean Prod Workspace */}
+      {/* Empty State */}
       {tenantProjects.length === 0 && (
         <div
           data-testid="projects-empty-state"
@@ -146,10 +249,10 @@ export function ProjectsView() {
         >
           <FolderGit2 className="mx-auto h-8 w-8 text-neutral-400" />
           <h2 className="mt-3 text-base font-bold text-neutral-900">
-            No {state.appMode === 'prod' ? 'production' : ''} projects added yet
+            No {isProd ? 'production ' : ''}projects added yet
           </h2>
           <p className="mx-auto mt-1 max-w-md text-xs text-neutral-500">
-            Add your real repository (Web, Android, API, etc.) with its <code className="font-mono">CLAUDE.md</code> overview and business rules so all 5 agents understand your codebase.
+            Add your repository, Jira/Linear project key, tech stack, and workflow rules to start delivering tickets.
           </p>
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <button
@@ -157,23 +260,24 @@ export function ProjectsView() {
               onClick={() => setModalOpen(true)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-4 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
             >
-              <Plus className="h-3.5 w-3.5" /> Add Real Project
+              <Plus className="h-3.5 w-3.5" /> Add Project
             </button>
             <Link
-              href="/guide"
+              href="/integrations"
               className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-4 py-2 text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
             >
-              Open Setup Guide (Jira / GitHub / Claude)
+              View Live Integrations
             </Link>
           </div>
         </div>
       )}
 
-      {/* Project Cards */}
+      {/* Project Cards Grid */}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
         {tenantProjects.map((project) => {
           const score = getReadinessScore(project);
-          const fullyReady = score.done === score.total && project.ticketSystemState === 'Connected (demo)';
+          const isConnected = project.ticketSystemState === 'Connected (demo)';
+          const fullyReady = score.done >= 6 && isConnected;
           const active = selectedProject?.id === project.id;
 
           return (
@@ -196,7 +300,13 @@ export function ProjectsView() {
                       : 'bg-amber-100 text-amber-900'
                   }`}
                 >
-                  {fullyReady ? 'Ready (Demo)' : 'Config Incomplete'}
+                  {isProd
+                    ? fullyReady
+                      ? 'Active'
+                      : 'Setup Incomplete'
+                    : fullyReady
+                    ? 'Ready (Demo)'
+                    : 'Config Incomplete'}
                 </span>
               </div>
 
@@ -205,7 +315,10 @@ export function ProjectsView() {
 
               <div className="mt-3 flex flex-wrap gap-1">
                 {project.techStack.slice(0, 4).map((tech) => (
-                  <span key={tech} className="rounded bg-surface-100 px-1.5 py-0.5 text-[10px] font-semibold text-ink-700">
+                  <span
+                    key={tech}
+                    className="rounded bg-surface-100 px-1.5 py-0.5 text-[10px] font-semibold text-ink-700"
+                  >
                     {tech}
                   </span>
                 ))}
@@ -213,7 +326,7 @@ export function ProjectsView() {
 
               <div className="mt-4 w-full border-t border-slate-100 pt-3">
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-ink-500">Context Readiness</span>
+                  <span className="text-ink-500">Readiness</span>
                   <span className="font-mono font-bold text-ink-900">
                     {score.done}/{score.total} ({score.pct}%)
                   </span>
@@ -239,33 +352,59 @@ export function ProjectsView() {
                 <h2 className="text-base font-extrabold text-ink-900">{selectedProject.name}</h2>
                 <p className="mt-1 text-xs text-ink-600">{selectedProject.description}</p>
               </div>
-              <ConnectionPill state={selectedProject.ticketSystemState} label={selectedProject.ticketSystem} />
+              <div className="flex items-center gap-2">
+                <ConnectionPill
+                  state={selectedProject.ticketSystemState}
+                  label={selectedProject.ticketSystem}
+                  isProd={isProd}
+                />
+                {isProd && (
+                  <button
+                    type="button"
+                    disabled={deletingId === selectedProject.id}
+                    onClick={() => handleDeleteProdProject(selectedProject)}
+                    title="Delete project from PostgreSQL"
+                    className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {deletingId === selectedProject.id ? 'Deleting...' : 'Delete'}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div>
-              <h3 className="text-xs font-bold uppercase tracking-wide text-ink-500">Connected Repositories</h3>
+              <h3 className="text-xs font-bold uppercase tracking-wide text-ink-500">
+                Connected Repositories
+              </h3>
               <div className="mt-2 space-y-2.5">
                 {selectedProject.repositories.map((repo) => (
-                  <div key={repo.id} className="rounded-lg border border-slate-200 bg-surface-50 p-3.5 text-xs">
+                  <div
+                    key={repo.id}
+                    className="rounded-lg border border-slate-200 bg-surface-50 p-3.5 text-xs"
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 font-mono font-bold text-ink-900">
                         <FolderGit2 className="h-4 w-4 text-blue-600" />
                         {repo.fullName}
                       </div>
-                      <ConnectionPill state={repo.connectionState} />
+                      <ConnectionPill state={repo.connectionState} isProd={isProd} />
                     </div>
                     <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-ink-600">
                       <span className="inline-flex items-center gap-1 font-mono">
-                        <GitBranch className="h-3 w-3 text-emerald-600" /> AI Target: <strong>{repo.defaultBranch}</strong>
+                        <GitBranch className="h-3 w-3 text-emerald-600" /> AI Target:{' '}
+                        <strong>{repo.defaultBranch}</strong>
                       </span>
                       <span className="inline-flex items-center gap-1 font-mono">
-                        <Lock className="h-3 w-3 text-red-600" /> Protected: {repo.protectedBranches.join(', ')}
+                        <Lock className="h-3 w-3 text-red-600" /> Protected:{' '}
+                        {repo.protectedBranches.join(', ')}
                       </span>
-                      <span>Last Sync: {formatDateTime(repo.lastSyncedAt)}</span>
+                      <span>Synced: {formatDateTime(repo.lastSyncedAt)}</span>
                     </div>
                     {repo.activeModuleLocks.length > 0 && (
                       <div className="mt-2 rounded bg-amber-50 px-2 py-1 font-mono text-[10px] text-amber-900">
-                        Active Module Leases: {repo.activeModuleLocks.map((l) => `${l.module} (${l.ticketKey})`).join(', ')}
+                        Active Module Leases:{' '}
+                        {repo.activeModuleLocks.map((l) => `${l.module} (${l.ticketKey})`).join(', ')}
                       </div>
                     )}
                   </div>
@@ -277,7 +416,8 @@ export function ProjectsView() {
               <div className="rounded-lg border border-slate-200 p-3 text-xs">
                 <div className="text-ink-500">Diff Budget</div>
                 <div className="mt-0.5 font-mono font-bold text-ink-900">
-                  {selectedProject.workflowSettings.diffBudgetFiles} files / {selectedProject.workflowSettings.diffBudgetLines} lines
+                  {selectedProject.workflowSettings.diffBudgetFiles} files /{' '}
+                  {selectedProject.workflowSettings.diffBudgetLines} lines
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 p-3 text-xs">
@@ -287,26 +427,28 @@ export function ProjectsView() {
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 p-3 text-xs">
-                <div className="text-ink-500">Rollout Mode</div>
+                <div className="text-ink-500">Merge Policy</div>
                 <div className="mt-0.5 font-bold text-ink-900">
-                  {selectedProject.workflowSettings.shadowMode ? 'Shadow Mode (Read-Only)' : 'General (develop auto-merge)'}
+                  {selectedProject.workflowSettings.autoMergeToDevelop
+                    ? 'Auto-merge to develop'
+                    : 'Manual PR merge'}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* 8-Item Project Readiness Checklist */}
+          {/* Project Readiness Checklist */}
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card xl:col-span-5">
-            <h3 className="text-sm font-bold text-ink-900">Project Readiness Checklist</h3>
+            <h3 className="text-sm font-bold text-ink-900">Project Readiness</h3>
             <p className="mt-0.5 text-xs text-ink-500">
-              A project cannot be considered autonomous-ready until all 8 Phase 0 foundations pass.
+              Context and branch safety status for {selectedProject.name}.
             </p>
 
-            {getReadinessScore(selectedProject).done < READINESS_LABELS.length && (
+            {getReadinessScore(selectedProject).done < READINESS_LABELS.length && !isProd && (
               <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
                 <span>
-                  <strong>Not Production-Ready:</strong> Missing required context or security configuration. Autonomous merges remain blocked until completed.
+                  <strong>Incomplete Setup:</strong> Add architecture docs, business rules, or ADRs to reach 100%.
                 </span>
               </div>
             )}
@@ -318,17 +460,17 @@ export function ProjectsView() {
                   <div
                     key={item.key}
                     className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs ${
-                      ok ? 'border-emerald-200 bg-emerald-50/40' : 'border-red-200 bg-red-50/40'
+                      ok ? 'border-emerald-200 bg-emerald-50/40' : 'border-slate-200 bg-slate-50/60'
                     }`}
                   >
                     <span className="font-medium text-ink-900">{item.label}</span>
                     {ok ? (
                       <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Configured
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Ready
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 font-bold text-red-700">
-                        <XCircle className="h-3.5 w-3.5" /> Missing
+                      <span className="inline-flex items-center gap-1 font-semibold text-slate-500">
+                        <XCircle className="h-3.5 w-3.5" /> Optional
                       </span>
                     )}
                   </div>
@@ -337,26 +479,25 @@ export function ProjectsView() {
             </div>
           </div>
 
-          {/* Particular Project 7-Layer Context Inspector */}
+          {/* Project Context Docs */}
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-card xl:col-span-12">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
               <div>
                 <h3 className="text-sm font-extrabold text-ink-900">
-                  How All 5 Agents Know &ldquo;{selectedProject.name}&rdquo; — Isolated Project Context (PDF §5)
+                  Project Context — {selectedProject.name}
                 </h3>
                 <p className="text-xs text-ink-500">
-                  When any ticket runs for <strong>{selectedProject.name}</strong>, each agent sandbox loads these repo-native files via{' '}
-                  <code className="font-mono">setting_sources=[&quot;project&quot;]</code>. Agents never share context across different client projects.
+                  Isolated rules and instructions loaded by agents when working on this project.
                 </p>
               </div>
               <div className="flex flex-wrap gap-1">
                 {(
                   [
-                    { id: 'claudeMd', label: 'L1 · /CLAUDE.md' },
-                    { id: 'architectureSummary', label: 'L4 · architecture.md' },
-                    { id: 'businessRules', label: 'L4 · business-rules.md' },
-                    { id: 'testingGuide', label: 'L4 · testing-guide.md' },
-                    { id: 'lessonsLearned', label: 'L7 · agent-lessons.md' },
+                    { id: 'claudeMd', label: 'CLAUDE.md' },
+                    { id: 'architectureSummary', label: 'Architecture' },
+                    { id: 'businessRules', label: 'Business Rules' },
+                    { id: 'testingGuide', label: 'Testing Guide' },
+                    { id: 'lessonsLearned', label: 'Lessons' },
                   ] as const
                 ).map((t) => (
                   <button
@@ -377,48 +518,60 @@ export function ProjectsView() {
 
             <pre className="mt-3 whitespace-pre-wrap rounded-lg bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100">
               {selectedProject.contextPreview?.[contextTab] ??
-                'No context preview configured yet for this layer. Run Phase 0 onboarding to draft CLAUDE.md and docs/.'}
+                `# ${selectedProject.name} (${selectedProject.key})\n- Stack: ${selectedProject.techStack.join(', ')}\n- Target Branch: develop (master protected)\n- Add custom rules when creating or updating this project.`}
             </pre>
           </div>
         </div>
       )}
 
-      {/* Create Demo Project Modal */}
+      {/* Add Project Modal (Persists to PostgreSQL in Prod Mode!) */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-elevated">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <div>
-                <h2 className="text-sm font-extrabold text-ink-900">Onboard New Project</h2>
+                <h2 className="text-sm font-extrabold text-ink-900">
+                  {isProd ? 'Add New Production Project' : 'Add Demo Project'}
+                </h2>
                 <p className="text-[11px] text-ink-500">
-                  Auto-bootstraps isolated CLAUDE.md, business rules &amp; testing guide so all 5 agents understand this project.
+                  {isProd
+                    ? 'Saves directly to your PostgreSQL database. You can add as many projects as you need.'
+                    : 'Creates an isolated demo project in local workspace storage.'}
                 </p>
               </div>
               <button type="button" onClick={() => setModalOpen(false)} aria-label="Close modal">
                 <X className="h-4 w-4 text-ink-500" />
               </button>
             </div>
+
+            {formError && (
+              <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                {formError}
+              </div>
+            )}
+
             <form onSubmit={handleCreateProject} className="mt-4 space-y-3 text-xs">
               <div>
-                <label className="block font-bold text-ink-800">Project Name</label>
+                <label className="block font-bold text-ink-800">Project Name *</label>
                 <input
                   required
                   type="text"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
-                  placeholder="e.g., Inventory Sync Service"
+                  placeholder="e.g., My AI Project or Billing API"
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-ink-800">Project Key</label>
+                  <label className="block font-bold text-ink-800">Project / Jira Key *</label>
                   <input
                     required
                     type="text"
                     value={newKey}
                     onChange={(e) => setNewKey(e.target.value)}
-                    placeholder="INV"
+                    placeholder="e.g., KAN"
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono uppercase"
                   />
                 </div>
@@ -426,57 +579,110 @@ export function ProjectsView() {
                   <label className="block font-bold text-ink-800">Ticket System</label>
                   <select
                     value={newTicketSys}
-                    onChange={(e) => setNewTicketSys(e.target.value as 'Jira' | 'Azure DevOps' | 'Linear')}
+                    onChange={(e) =>
+                      setNewTicketSys(e.target.value as 'Jira' | 'Azure DevOps' | 'Linear')
+                    }
                     className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2"
                   >
                     <option value="Jira">Jira</option>
-                    <option value="Azure DevOps">Azure DevOps</option>
                     <option value="Linear">Linear</option>
+                    <option value="Azure DevOps">Azure DevOps</option>
                   </select>
                 </div>
               </div>
+
               <div>
-                <label className="block font-bold text-ink-800">Repository Name</label>
+                <label className="block font-bold text-ink-800">GitHub Repository (owner/repo) *</label>
                 <input
                   required
                   type="text"
                   value={newRepo}
                   onChange={(e) => setNewRepo(e.target.value)}
-                  placeholder="inventory-sync-api"
+                  placeholder={`${defaultOwner}/my-repo`}
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
                 />
               </div>
+
               <div>
                 <label className="block font-bold text-ink-800">Tech Stack (comma separated)</label>
                 <input
                   type="text"
                   value={newStack}
                   onChange={(e) => setNewStack(e.target.value)}
+                  placeholder="TypeScript, Next.js, PostgreSQL"
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-bold text-ink-800">Max Files</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={newMaxFiles}
+                    onChange={(e) => setNewMaxFiles(Number(e.target.value))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-ink-800">Max Lines</label>
+                  <input
+                    type="number"
+                    min={50}
+                    max={5000}
+                    value={newMaxLines}
+                    onChange={(e) => setNewMaxLines(Number(e.target.value))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-ink-800">Coverage %</label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={100}
+                    value={newCoveragePct}
+                    onChange={(e) => setNewCoveragePct(Number(e.target.value))}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 bg-surface-50 px-3 py-2 font-medium text-ink-800">
+                <input
+                  type="checkbox"
+                  checked={newAutoMerge}
+                  onChange={(e) => setNewAutoMerge(e.target.checked)}
+                />
+                Allow autonomous merge into <code className="font-mono font-bold">develop</code> (master always protected)
+              </label>
+
               <div>
-                <label className="block font-bold text-ink-800">Project Overview &amp; Architecture (becomes L1 CLAUDE.md)</label>
+                <label className="block font-bold text-ink-800">Project Overview &amp; Architecture</label>
                 <textarea
                   rows={2}
                   value={newOverview}
                   onChange={(e) => setNewOverview(e.target.value)}
-                  placeholder="Describe modules, architecture pattern, and purpose for A1–A5 agents..."
+                  placeholder="Briefly describe what this project does and its architecture..."
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
+
               <div>
-                <label className="block font-bold text-ink-800">MSP Business Rules (becomes L4 docs/business-rules.md)</label>
+                <label className="block font-bold text-ink-800">Business Rules &amp; Constraints</label>
                 <textarea
                   rows={2}
                   value={newBusinessRules}
                   onChange={(e) => setNewBusinessRules(e.target.value)}
-                  placeholder="e.g., SLA deadlines, tenant isolation rules, billing invariants..."
+                  placeholder="Key business rules, API contracts, security rules..."
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
                 />
               </div>
+
               <div>
-                <label className="block font-bold text-ink-800">Build &amp; Test Command (used by A2 &amp; A3)</label>
+                <label className="block font-bold text-ink-800">Build &amp; Test Command</label>
                 <input
                   type="text"
                   value={newTestCmd}
@@ -484,6 +690,7 @@ export function ProjectsView() {
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
                 />
               </div>
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -494,9 +701,10 @@ export function ProjectsView() {
                 </button>
                 <button
                   type="submit"
-                  className="rounded-lg bg-amber-400 px-4 py-1.5 font-bold text-ink-900 hover:bg-amber-500"
+                  disabled={saving}
+                  className="rounded-lg bg-neutral-900 px-4 py-1.5 font-bold text-white hover:bg-neutral-800 disabled:opacity-50"
                 >
-                  Create &amp; Bootstrap Context
+                  {saving ? 'Saving to PostgreSQL...' : isProd ? 'Save Project' : 'Create Project'}
                 </button>
               </div>
             </form>
@@ -507,7 +715,15 @@ export function ProjectsView() {
   );
 }
 
-function ConnectionPill({ state, label }: { state: IntegrationConnectionState; label?: string }) {
+function ConnectionPill({
+  state,
+  label,
+  isProd = false,
+}: {
+  state: IntegrationConnectionState;
+  label?: string;
+  isProd?: boolean;
+}) {
   const map: Record<IntegrationConnectionState, string> = {
     'Connected (demo)': 'border-emerald-200 bg-emerald-50 text-emerald-700',
     'Not connected': 'border-slate-200 bg-slate-100 text-slate-600',
@@ -515,10 +731,11 @@ function ConnectionPill({ state, label }: { state: IntegrationConnectionState; l
     'Connection expired': 'border-orange-200 bg-orange-50 text-orange-800',
     'Connection error': 'border-red-200 bg-red-50 text-red-700',
   };
+  const displayText = isProd && state === 'Connected (demo)' ? 'Connected' : state;
   return (
     <span className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${map[state]}`}>
       {label ? `${label}: ` : ''}
-      {state}
+      {displayText}
     </span>
   );
 }

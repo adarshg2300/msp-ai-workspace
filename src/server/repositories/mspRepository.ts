@@ -19,6 +19,17 @@ import {
 } from '@/domain/state-machine/workflowMachine';
 import { dbQuery, isDatabaseConfigured, withTransaction } from '@/server/db/pool';
 
+export interface DbRepoRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  fullName: string;
+  defaultBranch: 'develop';
+  protectedBranches: string[];
+  connectionState: string;
+  lastSyncedAt: string;
+}
+
 export interface DbProjectRecord {
   id: string;
   tenantId: string;
@@ -28,6 +39,23 @@ export interface DbProjectRecord {
   techStack: string[];
   ticketSystem: 'Jira' | 'Azure DevOps' | 'Linear';
   ticketSystemState: string;
+  repositories: DbRepoRecord[];
+  readiness: Record<string, boolean>;
+  workflowSettings: {
+    autoMergeToDevelop: boolean;
+    maxParallelTickets: number;
+    diffBudgetFiles: number;
+    diffBudgetLines: number;
+    coverageThreshold: number;
+    shadowMode: boolean;
+  };
+  contextDocs: {
+    claudeMd?: string;
+    architectureSummary?: string;
+    businessRules?: string;
+    testingGuide?: string;
+    lessonsLearned?: string;
+  };
   environment: 'demo' | 'prod';
   createdAt: string;
 }
@@ -137,6 +165,9 @@ export interface CreateProjectInput {
   techStack?: string[];
   ticketSystem?: 'Jira' | 'Azure DevOps' | 'Linear';
   repoFullName?: string;
+  readiness?: Record<string, boolean>;
+  workflowSettings?: Partial<DbProjectRecord['workflowSettings']>;
+  contextDocs?: DbProjectRecord['contextDocs'];
 }
 
 export interface CreateTicketInput {
@@ -183,6 +214,26 @@ function createMemoryStore(): MemoryStore {
         techStack: ['TypeScript', 'Next.js', 'PostgreSQL', 'Docker', 'Kubernetes'],
         ticketSystem: 'Jira',
         ticketSystemState: 'Not connected',
+        repositories: [],
+        readiness: {
+          rootClaudeMd: true,
+          moduleDocs: true,
+          architectureDocs: true,
+          adrs: false,
+          businessRules: true,
+          testingGuide: true,
+          gitBranchProtection: true,
+          agentPermissions: true,
+        },
+        workflowSettings: {
+          autoMergeToDevelop: true,
+          maxParallelTickets: 2,
+          diffBudgetFiles: 25,
+          diffBudgetLines: 800,
+          coverageThreshold: 0.8,
+          shadowMode: false,
+        },
+        contextDocs: {},
         environment: 'prod',
         createdAt: now,
       },
@@ -272,7 +323,29 @@ export function resetMemoryStoreForTest(): void {
 // =============================================================================
 // Row Mappers (PostgreSQL snake_case -> Domain camelCase)
 // =============================================================================
-function mapProjectRow(r: Record<string, unknown>): DbProjectRecord {
+const DEFAULT_WORKFLOW_SETTINGS: DbProjectRecord['workflowSettings'] = {
+  autoMergeToDevelop: true,
+  maxParallelTickets: 2,
+  diffBudgetFiles: 25,
+  diffBudgetLines: 800,
+  coverageThreshold: 0.8,
+  shadowMode: false,
+};
+
+function mapProjectRow(
+  r: Record<string, unknown>,
+  repos: DbRepoRecord[] = []
+): DbProjectRecord {
+  const wf = (r.workflow_settings && typeof r.workflow_settings === 'object'
+    ? r.workflow_settings
+    : {}) as Partial<DbProjectRecord['workflowSettings']>;
+  const readiness = (r.readiness && typeof r.readiness === 'object'
+    ? r.readiness
+    : {}) as Record<string, boolean>;
+  const contextDocs = (r.context_docs && typeof r.context_docs === 'object'
+    ? r.context_docs
+    : {}) as DbProjectRecord['contextDocs'];
+
   return {
     id: String(r.id),
     tenantId: String(r.tenant_id),
@@ -282,6 +355,10 @@ function mapProjectRow(r: Record<string, unknown>): DbProjectRecord {
     techStack: Array.isArray(r.tech_stack) ? (r.tech_stack as string[]) : [],
     ticketSystem: (r.ticket_system as DbProjectRecord['ticketSystem']) || 'Jira',
     ticketSystemState: String(r.ticket_system_state ?? 'Not connected'),
+    repositories: repos,
+    readiness,
+    workflowSettings: { ...DEFAULT_WORKFLOW_SETTINGS, ...wf },
+    contextDocs,
     environment: (r.environment as 'demo' | 'prod') || 'prod',
     createdAt: new Date(String(r.created_at)).toISOString(),
   };
@@ -394,15 +471,45 @@ export async function listProjects(tenantId: string): Promise<DbProjectRecord[]>
   if (!isDatabaseConfigured()) {
     return getMemoryStore().projects.filter((p) => p.tenantId === tenantId);
   }
-  const res = await dbQuery(
-    `SELECT id, tenant_id, project_key, name, description, tech_stack,
-            ticket_system, ticket_system_state, environment, created_at
-     FROM projects
-     WHERE tenant_id = $1
-     ORDER BY created_at DESC`,
-    [tenantId]
-  );
-  return res.rows.map((r) => mapProjectRow(r));
+  const [projRes, repoRes] = await Promise.all([
+    dbQuery(
+      `SELECT id, tenant_id, project_key, name, description, tech_stack,
+              ticket_system, ticket_system_state, readiness, workflow_settings,
+              context_docs, environment, created_at
+       FROM projects
+       WHERE tenant_id = $1
+       ORDER BY created_at DESC`,
+      [tenantId]
+    ),
+    dbQuery(
+      `SELECT id, project_id, name, full_name, default_branch, protected_branches,
+              connection_state, last_synced_at, created_at
+       FROM repositories
+       WHERE tenant_id = $1`,
+      [tenantId]
+    ),
+  ]);
+
+  const reposByProject = new Map<string, DbRepoRecord[]>();
+  for (const r of repoRes.rows) {
+    const pid = String(r.project_id);
+    const list = reposByProject.get(pid) ?? [];
+    list.push({
+      id: String(r.id),
+      projectId: pid,
+      name: String(r.name),
+      fullName: String(r.full_name),
+      defaultBranch: 'develop',
+      protectedBranches: Array.isArray(r.protected_branches)
+        ? (r.protected_branches as string[])
+        : ['master', 'main', 'develop'],
+      connectionState: String(r.connection_state ?? 'Connected'),
+      lastSyncedAt: new Date(String(r.last_synced_at ?? r.created_at)).toISOString(),
+    });
+    reposByProject.set(pid, list);
+  }
+
+  return projRes.rows.map((r) => mapProjectRow(r, reposByProject.get(String(r.id)) ?? []));
 }
 
 export async function createProject(
@@ -413,8 +520,41 @@ export async function createProject(
   const key = input.projectKey.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'MSP';
   const techStack = input.techStack ?? ['TypeScript', 'PostgreSQL'];
   const ticketSystem = input.ticketSystem ?? 'Jira';
+  const readiness = input.readiness ?? {
+    rootClaudeMd: true,
+    moduleDocs: true,
+    architectureDocs: Boolean(input.description?.trim()),
+    adrs: false,
+    businessRules: Boolean(input.contextDocs?.businessRules?.trim()),
+    testingGuide: Boolean(input.contextDocs?.testingGuide?.trim()),
+    gitBranchProtection: true,
+    agentPermissions: true,
+  };
+  const workflowSettings: DbProjectRecord['workflowSettings'] = {
+    ...DEFAULT_WORKFLOW_SETTINGS,
+    ...(input.workflowSettings ?? {}),
+  };
+  const contextDocs = input.contextDocs ?? {};
+  const repoFullName = input.repoFullName?.trim() || '';
+  const now = new Date().toISOString();
+  const jiraConnected = Boolean(process.env.JIRA_BASE_URL && process.env.JIRA_API_TOKEN);
+  const ticketSystemState = ticketSystem === 'Jira' && jiraConnected ? 'Connected' : 'Not connected';
 
   if (!isDatabaseConfigured()) {
+    const repos: DbRepoRecord[] = repoFullName
+      ? [
+          {
+            id: `repo-${crypto.randomUUID().slice(0, 8)}`,
+            projectId: id,
+            name: repoFullName.split('/').pop() || repoFullName,
+            fullName: repoFullName,
+            defaultBranch: 'develop',
+            protectedBranches: ['master', 'main', 'develop'],
+            connectionState: 'Connected',
+            lastSyncedAt: now,
+          },
+        ]
+      : [];
     const record: DbProjectRecord = {
       id,
       tenantId,
@@ -423,9 +563,13 @@ export async function createProject(
       description: input.description?.trim() ?? '',
       techStack,
       ticketSystem,
-      ticketSystemState: 'Not connected',
+      ticketSystemState,
+      repositories: repos,
+      readiness,
+      workflowSettings,
+      contextDocs,
       environment: 'prod',
-      createdAt: new Date().toISOString(),
+      createdAt: now,
     };
     getMemoryStore().projects.unshift(record);
     return record;
@@ -433,27 +577,86 @@ export async function createProject(
 
   return withTransaction(async (client) => {
     const res = await client.query(
-      `INSERT INTO projects (id, tenant_id, project_key, name, description, tech_stack, ticket_system, environment)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'prod')
+      `INSERT INTO projects (
+        id, tenant_id, project_key, name, description, tech_stack,
+        ticket_system, ticket_system_state, readiness, workflow_settings, context_docs, environment
+      )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11::jsonb, 'prod')
        RETURNING id, tenant_id, project_key, name, description, tech_stack,
-                 ticket_system, ticket_system_state, environment, created_at`,
-      [id, tenantId, key, input.name.trim(), input.description?.trim() ?? '', techStack, ticketSystem]
+                 ticket_system, ticket_system_state, readiness, workflow_settings,
+                 context_docs, environment, created_at`,
+      [
+        id,
+        tenantId,
+        key,
+        input.name.trim(),
+        input.description?.trim() ?? '',
+        techStack,
+        ticketSystem,
+        ticketSystemState,
+        JSON.stringify(readiness),
+        JSON.stringify(workflowSettings),
+        JSON.stringify(contextDocs),
+      ]
     );
 
-    if (input.repoFullName?.trim()) {
+    const createdRepos: DbRepoRecord[] = [];
+    if (repoFullName) {
       const repoId = `repo-${crypto.randomUUID().slice(0, 8)}`;
-      const fullName = input.repoFullName.trim();
-      const shortName = fullName.split('/').pop() || fullName;
+      const shortName = repoFullName.split('/').pop() || repoFullName;
       await client.query(
-        `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, default_branch)
-         VALUES ($1, $2, $3, $4, $5, 'develop')
-         ON CONFLICT (tenant_id, full_name) DO NOTHING`,
-        [repoId, tenantId, id, shortName, fullName]
+        `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, default_branch, connection_state, last_synced_at)
+         VALUES ($1, $2, $3, $4, $5, 'develop', 'Connected', NOW())
+         ON CONFLICT (tenant_id, full_name) DO UPDATE
+         SET project_id = EXCLUDED.project_id, connection_state = 'Connected', last_synced_at = NOW()`,
+        [repoId, tenantId, id, shortName, repoFullName]
       );
+      createdRepos.push({
+        id: repoId,
+        projectId: id,
+        name: shortName,
+        fullName: repoFullName,
+        defaultBranch: 'develop',
+        protectedBranches: ['master', 'main', 'develop'],
+        connectionState: 'Connected',
+        lastSyncedAt: now,
+      });
     }
 
-    return mapProjectRow(res.rows[0]);
+    await client.query(
+      `INSERT INTO activity_events (tenant_id, agent_id, level, summary)
+       VALUES ($1, 'Orchestrator', 'SUCCESS', $2)`,
+      [tenantId, `Project "${input.name.trim()}" (${key}) created in Production PostgreSQL.`]
+    );
+
+    return mapProjectRow(res.rows[0], createdRepos);
   });
+}
+
+export async function deleteProject(
+  tenantId: string,
+  projectId: string
+): Promise<{ deleted: boolean }> {
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const before = mem.projects.length;
+    mem.projects = mem.projects.filter((p) => !(p.tenantId === tenantId && p.id === projectId));
+    return { deleted: mem.projects.length < before };
+  }
+
+  const res = await dbQuery(
+    `DELETE FROM projects WHERE tenant_id = $1 AND id = $2 RETURNING id, project_key, name`,
+    [tenantId, projectId]
+  );
+  if (res.rows.length > 0) {
+    const r = res.rows[0];
+    await dbQuery(
+      `INSERT INTO activity_events (tenant_id, agent_id, level, summary)
+       VALUES ($1, 'Orchestrator', 'INFO', $2)`,
+      [tenantId, `Project "${String(r.name)}" (${String(r.project_key)}) removed from Production.`]
+    ).catch(() => {});
+  }
+  return { deleted: res.rows.length > 0 };
 }
 
 export async function listTickets(

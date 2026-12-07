@@ -98,7 +98,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         className={cn(
           'border-b px-4 py-1.5 text-xs transition-colors',
           isProd
-            ? 'border-blue-200 bg-blue-50/80 text-blue-950'
+            ? prodStepsDone >= 4
+              ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+              : 'border-blue-200 bg-blue-50/80 text-blue-950'
             : 'border-neutral-200 bg-white text-neutral-600'
         )}
       >
@@ -108,20 +110,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide',
                 isProd
-                  ? 'bg-blue-600 text-white'
+                  ? prodStepsDone >= 4
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-blue-600 text-white'
                   : 'bg-neutral-100 text-neutral-800 border border-neutral-200'
               )}
             >
               <span className={cn('h-1.5 w-1.5 rounded-full', isProd ? 'bg-white' : 'bg-emerald-500')} />
-              {isProd ? 'PROD SETUP MODE' : 'DEMO MODE'}
+              {isProd ? (prodStepsDone >= 4 ? 'PRODUCTION LIVE' : 'PROD SETUP') : 'DEMO MODE'}
             </span>
             {isProd ? (
-              <span className="text-blue-900">
-                Production configuration workspace ({prodStepsDone}/4 connections ready).{' '}
-                <Link href="/guide" className="font-semibold underline hover:text-blue-700">
-                  Open Setup Guide
-                </Link>
-              </span>
+              prodStepsDone >= 4 ? (
+                <span className="text-emerald-900">
+                  Live PostgreSQL, AI, GitHub &amp; Jira Webhooks connected.{' '}
+                  <Link href="/integrations" className="font-semibold underline hover:text-emerald-700">
+                    View Webhooks
+                  </Link>
+                </span>
+              ) : (
+                <span className="text-blue-900">
+                  Production workspace ({prodStepsDone}/4 connected).{' '}
+                  <Link href="/integrations" className="font-semibold underline hover:text-blue-700">
+                    View Connections
+                  </Link>
+                </span>
+              )
             ) : (
               <span>
                 Local interactive simulation — step through A1–A5 without external keys.

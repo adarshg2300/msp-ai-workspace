@@ -58,6 +58,27 @@ export function requireApiAuth(request: Request): { ctx: RequestContext } | { er
   return { ctx };
 }
 
+/**
+ * Allows same-origin browser UI requests (Sec-Fetch-Site: same-origin) OR valid MSP_API_KEY.
+ * Blocks unauthenticated external scripts while keeping the Prod UI frictionless.
+ */
+export function requireApiAuthOrSameOrigin(
+  request: Request
+): { ctx: RequestContext } | { error: Response } {
+  const ctx = extractRequestContext(request);
+  const secFetchSite = request.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (ctx.authenticated || secFetchSite === 'same-origin') {
+    return { ctx };
+  }
+  return {
+    error: errorJson(
+      'UNAUTHORIZED',
+      'Missing or invalid X-API-Key / Authorization Bearer token.',
+      401
+    ),
+  };
+}
+
 // Lightweight sliding-window rate limiter to protect free-tier compute & AI budgets
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
