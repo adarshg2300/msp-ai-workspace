@@ -239,4 +239,38 @@ test.describe('MSP AI WORKSPACE — End-to-End Acceptance Suite', () => {
     await page.goto('/guide');
     await expect(page).toHaveTitle(/Setup Guide \| MSP AI WORKSPACE/);
   });
+
+  test('15. Auto-start on task creation, Pause/Resume auto-run, live popup, and Human Task Detail Side Tracker work', async ({ page }) => {
+    await page.goto('/tasks/new');
+    await page.getByTestId('wizard-title-input').fill('Show confirmation popup on Demo to Prod switch');
+    await page.getByTestId('wizard-description-input').fill('Display a centered confirmation modal whenever a user switches from Demo mode to Prod mode.');
+    await page.getByTestId('wizard-next-btn').click();
+    await page.getByTestId('wizard-next-btn').click();
+    await expect(page.getByTestId('wizard-autostart-checkbox')).toBeChecked();
+    await page.getByTestId('wizard-next-btn').click();
+    await page.getByTestId('wizard-submit-btn').click();
+
+    await expect(page).toHaveURL(/\/workflow/);
+    await expect(page.getByTestId('task-execution-popup')).toBeVisible();
+    await expect(page.getByTestId('auto-run-pause-btn')).toBeVisible();
+
+    // Pause auto-run cleanly
+    await page.getByTestId('auto-run-pause-btn').click();
+    await expect(page.getByTestId('auto-run-paused-badge')).toBeVisible();
+    await expect(page.getByTestId('auto-run-start-btn')).toBeVisible();
+
+    // Open Human Task Detail & Live Tracking Side UI
+    await page.getByTestId('open-task-tracker-btn').click();
+    await expect(page.getByTestId('task-tracker-drawer')).toBeVisible();
+    await expect(page.getByTestId('tracker-stage-intake')).toBeVisible();
+    await expect(page.getByTestId('tracker-stage-a1')).toBeVisible();
+    await expect(page.getByTestId('tracker-stage-a5')).toBeVisible();
+
+    // Resume from inside the side tracker and close
+    await page.getByTestId('tracker-start-btn').click();
+    await expect(page.getByTestId('tracker-pause-btn')).toBeVisible();
+    await page.getByTestId('tracker-pause-btn').click();
+    await page.getByTestId('close-task-tracker-btn').click();
+    await expect(page.getByTestId('task-tracker-drawer')).not.toBeVisible();
+  });
 });

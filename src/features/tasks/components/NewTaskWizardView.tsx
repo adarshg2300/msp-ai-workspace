@@ -39,7 +39,16 @@ const STEPS = [
 
 export function NewTaskWizardView() {
   const router = useRouter();
-  const { state, tenantProjects, tenantTickets, createTask, refreshProdStatus } = useWorkspace();
+  const {
+    state,
+    tenantProjects,
+    tenantTickets,
+    createTask,
+    refreshProdStatus,
+    selectActiveTicket,
+    startAutoRun,
+    showTaskCreatedPopup,
+  } = useWorkspace();
   const isProd = state.appMode === 'prod';
 
   const defaultProject =
@@ -72,6 +81,7 @@ export function NewTaskWizardView() {
     runE2eTests: true,
   });
 
+  const [autoStartOnCreate, setAutoStartOnCreate] = useState(true);
   const [syncToJira, setSyncToJira] = useState(true);
   const [customTicketKey, setCustomTicketKey] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -152,7 +162,27 @@ export function NewTaskWizardView() {
           return;
         }
         await refreshProdStatus();
-        router.push('/tasks');
+        const created = json.data?.ticket as { id?: string; ticketKey?: string; key?: string } | undefined;
+        const createdId = created?.id;
+        const createdKey = created?.ticketKey || created?.key || customTicketKey.trim() || 'TASK';
+        if (createdId) {
+          selectActiveTicket(createdId);
+          showTaskCreatedPopup({
+            ticketId: createdId,
+            ticketKey: createdKey,
+            title: form.title.trim(),
+            autoStarted: autoStartOnCreate && form.aiEligible,
+            syncedToJira: Boolean(json.data?.syncedToJira),
+            jiraIssueUrl: json.data?.jiraIssueUrl ?? null,
+            jiraSyncNotice: json.data?.jiraSyncNotice ?? null,
+          });
+          if (autoStartOnCreate && form.aiEligible) {
+            startAutoRun(createdId);
+          }
+          router.push(form.aiEligible ? '/workflow' : `/tasks/${createdId}`);
+        } else {
+          router.push('/tasks');
+        }
       } catch (err) {
         setSubmitError(err instanceof Error ? err.message : 'Network error creating task.');
       } finally {
@@ -163,7 +193,17 @@ export function NewTaskWizardView() {
 
     const res = createTask(form);
     if (res.ok && res.createdTicketId) {
+      const createdTicket = res.state.tickets.find((t) => t.id === res.createdTicketId);
+      showTaskCreatedPopup({
+        ticketId: res.createdTicketId,
+        ticketKey: createdTicket?.key ?? 'TASK',
+        title: form.title.trim(),
+        autoStarted: autoStartOnCreate && form.aiEligible,
+      });
       if (form.aiEligible) {
+        if (autoStartOnCreate) {
+          startAutoRun(res.createdTicketId);
+        }
         router.push('/workflow');
       } else {
         router.push(`/tasks/${res.createdTicketId}`);
@@ -663,6 +703,26 @@ export function NewTaskWizardView() {
                 className="h-4 w-4 accent-amber-500"
               />
             </div>
+
+            {form.aiEligible && (
+              <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5">
+                <div>
+                  <div className="flex items-center text-xs font-bold text-emerald-950">
+                    Auto-start all pipeline steps immediately on create
+                  </div>
+                  <p className="text-[11px] text-emerald-900/80">
+                    Runs A1 → A2 → CI → A3 → A4 → A5 automatically right after submitting. You can Pause, Resume, or track every Pass/Fail check live anytime.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  data-testid="wizard-autostart-checkbox"
+                  checked={autoStartOnCreate}
+                  onChange={(e) => setAutoStartOnCreate(e.target.checked)}
+                  className="h-4 w-4 accent-emerald-600"
+                />
+              </div>
+            )}
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div>

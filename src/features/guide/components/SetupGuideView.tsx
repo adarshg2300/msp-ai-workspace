@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -145,10 +145,12 @@ export function SetupGuideView() {
   const [templateTab, setTemplateTab] = useState<'claude' | 'settings' | 'env'>('claude');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const origin =
-    typeof window !== 'undefined' && window.location.origin
-      ? window.location.origin
-      : 'https://msp-ai-workspace.onrender.com';
+  const [origin, setOrigin] = useState('https://msp-ai-workspace.onrender.com');
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.origin) {
+      setOrigin(window.location.origin);
+    }
+  }, []);
 
   const effectiveProjectKey = (activeProject?.key || selectedProjectKey || 'PROJ').toUpperCase();
   const perProjectGithubWebhook = `${origin}/api/webhooks/github?project=${encodeURIComponent(effectiveProjectKey)}`;

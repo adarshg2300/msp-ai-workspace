@@ -84,6 +84,44 @@ function createBootState(): WorkspaceState {
   };
 }
 
+export type AutoRunStatus =
+  | 'idle'
+  | 'running'
+  | 'paused'
+  | 'waiting_human'
+  | 'completed'
+  | 'stopped'
+  | 'error';
+
+export interface AutoRunState {
+  ticketId: string | null;
+  status: AutoRunStatus;
+  lastMessage: string | null;
+  stepsExecuted: number;
+  startedAt: string | null;
+}
+
+export interface TaskCreatedPopupInfo {
+  ticketId: string;
+  ticketKey: string;
+  title: string;
+  autoStarted: boolean;
+  syncedToJira?: boolean;
+  jiraIssueUrl?: string | null;
+  jiraSyncNotice?: string | null;
+}
+
+const DEFAULT_AUTO_RUN: AutoRunState = {
+  ticketId: null,
+  status: 'idle',
+  lastMessage: null,
+  stepsExecuted: 0,
+  startedAt: null,
+};
+
+const TERMINAL_WORKFLOW_STATES = new Set(['MERGED_TO_DEVELOP', 'STOPPED', 'REJECTED', 'STALLED']);
+const HUMAN_WAIT_STATES = new Set(['NEEDS_INFO', 'SPEC_APPROVAL', 'ESCALATED']);
+
 interface WorkspaceContextValue {
   state: WorkspaceState;
   hydrated: boolean;
@@ -96,6 +134,18 @@ interface WorkspaceContextValue {
   activeTicket: Ticket | null;
   toasts: ToastNotification[];
   dismissToast: (id: string) => void;
+  // Auto-run & Human Task Tracker Side UI
+  autoRun: AutoRunState;
+  trackerTicketId: string | null;
+  taskCreatedPopup: TaskCreatedPopupInfo | null;
+  startAutoRun: (ticketId?: string) => void;
+  pauseAutoRun: () => void;
+  resumeAutoRun: (ticketId?: string) => void;
+  stopAutoRun: () => void;
+  openTaskTracker: (ticketId: string) => void;
+  closeTaskTracker: () => void;
+  showTaskCreatedPopup: (info: TaskCreatedPopupInfo) => void;
+  dismissTaskCreatedPopup: () => void;
   // Mode, Role & Tenant
   setAppMode: (mode: AppMode) => void;
   updateProdConfig: (updates: Partial<ProdConnectionConfig>) => void;
@@ -159,8 +209,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [prodLive, setProdLive] = useState<ProdLiveSnapshot>(DEFAULT_PROD_LIVE);
   const [prodActionLoading, setProdActionLoading] = useState(false);
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
+  const [autoRun, setAutoRun] = useState<AutoRunState>(DEFAULT_AUTO_RUN);
+  const [trackerTicketId, setTrackerTicketId] = useState<string | null>(null);
+  const [taskCreatedPopup, setTaskCreatedPopup] = useState<TaskCreatedPopupInfo | null>(null);
+
   const stateRef = useRef(state);
   stateRef.current = state;
+  const autoRunRef = useRef(autoRun);
+  autoRunRef.current = autoRun;
+  const autoRunBusyRef = useRef(false);
 
   const notify = useCallback((level: EventLevel, title: string, message: string) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -173,6 +230,22 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const openTaskTracker = useCallback((ticketId: string) => {
+    setTrackerTicketId(ticketId);
+  }, []);
+
+  const closeTaskTracker = useCallback(() => {
+    setTrackerTicketId(null);
+  }, []);
+
+  const showTaskCreatedPopup = useCallback((info: TaskCreatedPopupInfo) => {
+    setTaskCreatedPopup(info);
+  }, []);
+
+  const dismissTaskCreatedPopup = useCallback(() => {
+    setTaskCreatedPopup(null);
   }, []);
 
   // Hydrate from localStorage on mount & ensure backward compatibility
@@ -628,6 +701,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       }
       const res = startDemoScenario(stateRef.current, scenarioId);
       if (res.ok && autoStart) {
+        const targetId = res.state.simulation.activeTicketId;
         const nextState: WorkspaceState = {
           ...res.state,
           simulation: {
@@ -637,9 +711,19 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           },
         };
         setState(nextState);
+        if (targetId) {
+          setAutoRun({
+            ticketId: targetId,
+            status: 'running',
+            lastMessage: 'Auto-running pipeline steps...',
+            stepsExecuted: 0,
+            startedAt: new Date().toISOString(),
+          });
+        }
         notify('INFO', 'Auto Playback Started', res.message);
         return { ...res, state: nextState };
       }
+      setAutoRun(DEFAULT_AUTO_RUN);
       setState(res.state);
       notify(res.level, res.ok ? 'Scenario Ready' : 'Cannot Start Scenario', res.message);
       return res;
@@ -648,6 +732,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const selectActiveTicket = useCallback((ticketId: string) => {
+    setAutoRun((prev) =>
+      prev.ticketId && prev.ticketId !== ticketId && prev.status === 'running'
+        ? { ...prev, status: 'paused', lastMessage: 'Paused when switching active ticket.' }
+        : prev
+    );
     setState((prev) => {
       const ticket = prev.tickets.find((t) => t.id === ticketId);
       return {
@@ -685,7 +774,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const executeProdStep = useCallback(
-    async (ticketId: string, clarificationAnswers?: Record<string, string>) => {
+    async (
+      ticketId: string,
+      clarificationAnswers?: Record<string, string>,
+      silentSuccessToast = false
+    ): Promise<{ ok: boolean; ticketState?: string; errorCode?: string; message: string }> => {
       setProdActionLoading(true);
       try {
         const res = await fetch(`/api/prod/tickets/${encodeURIComponent(ticketId)}/step`, {
@@ -694,14 +787,23 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify(clarificationAnswers ? { clarificationAnswers } : {}),
         });
         const json = await res.json();
-        if (!res.ok || !json?.ok) {
-          notify('BLOCKED', 'Step Blocked', json?.error?.message || 'Could not execute workflow step.');
-        } else {
-          notify('SUCCESS', 'Live Step Persisted', json.data?.message || 'Workflow advanced in PostgreSQL.');
-        }
         await refreshProdStatus();
+        if (!res.ok || !json?.ok) {
+          const msg = json?.error?.message || 'Could not execute workflow step.';
+          const errorCode = String(json?.error?.code || 'STEP_BLOCKED');
+          notify('BLOCKED', 'Step Blocked', msg);
+          return { ok: false, errorCode, message: msg };
+        }
+        const msg = String(json.data?.message || 'Workflow advanced in PostgreSQL.');
+        const nextState = json.data?.ticket?.state ? String(json.data.ticket.state) : undefined;
+        if (!silentSuccessToast) {
+          notify('SUCCESS', 'Live Step Persisted', msg);
+        }
+        return { ok: true, ticketState: nextState, message: msg };
       } catch (err) {
-        notify('ERROR', 'Execution Error', err instanceof Error ? err.message : 'Network error calling live backend.');
+        const msg = err instanceof Error ? err.message : 'Network error calling live backend.';
+        notify('ERROR', 'Execution Error', msg);
+        return { ok: false, errorCode: 'NETWORK_ERROR', message: msg };
       } finally {
         setProdActionLoading(false);
       }
@@ -735,42 +837,309 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [executeProdStep, notify]
   );
 
-  const startAutoPlayback = useCallback(
+  const startAutoRun = useCallback(
     (ticketId?: string) => {
-      if (stateRef.current.appMode === 'prod') return;
-      setState((prev) => {
-        const targetId = ticketId ?? prev.simulation.activeTicketId;
-        if (!targetId) return prev;
-        return {
-          ...prev,
-          simulation: {
-            ...prev.simulation,
-            activeTicketId: targetId,
-            mode: 'auto',
-            playbackState: 'running',
-          },
-        };
+      const current = stateRef.current;
+      const targetId = ticketId ?? current.simulation.activeTicketId;
+      if (!targetId) {
+        notify('WARNING', 'No Task Selected', 'Select or create a task first to start auto-execution.');
+        return;
+      }
+
+      setState((prev) => ({
+        ...prev,
+        simulation: {
+          ...prev.simulation,
+          activeTicketId: targetId,
+          mode: 'auto',
+          playbackState: 'running',
+        },
+      }));
+
+      setAutoRun({
+        ticketId: targetId,
+        status: 'running',
+        lastMessage:
+          current.appMode === 'prod'
+            ? 'Auto-running live pipeline steps (A1 → A5)...'
+            : 'Auto-running pipeline steps (A1 → A5)...',
+        stepsExecuted: 0,
+        startedAt: new Date().toISOString(),
       });
-      notify('INFO', 'Auto Playback Running', 'Orchestrator advancing workflow automatically.');
+
+      notify(
+        'INFO',
+        'Pipeline Auto-Run Started',
+        'All steps will execute automatically. You can Pause or Stop anytime.'
+      );
     },
     [notify]
   );
 
-  const pausePlayback = useCallback(() => {
+  const pauseAutoRun = useCallback(() => {
+    setAutoRun((prev) =>
+      prev.ticketId
+        ? {
+            ...prev,
+            status: 'paused',
+            lastMessage: 'Paused by user. Click Resume / Start to continue automatically.',
+          }
+        : prev
+    );
     setState((prev) => ({
       ...prev,
       simulation: { ...prev.simulation, playbackState: 'paused' },
     }));
-    notify('INFO', 'Simulation Paused', 'Playback paused. Use Run Next Step or Resume.');
+    notify('INFO', 'Pipeline Paused', 'Execution paused. Click Start / Resume or run single steps manually.');
   }, [notify]);
 
+  const resumeAutoRun = useCallback(
+    (ticketId?: string) => {
+      const targetId = ticketId ?? autoRunRef.current.ticketId ?? stateRef.current.simulation.activeTicketId;
+      if (!targetId) {
+        notify('WARNING', 'No Task Selected', 'Select a task to resume.');
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        simulation: {
+          ...prev.simulation,
+          activeTicketId: targetId,
+          mode: 'auto',
+          playbackState: 'running',
+        },
+      }));
+      setAutoRun((prev) => ({
+        ticketId: targetId,
+        status: 'running',
+        lastMessage: 'Resumed automatic step execution...',
+        stepsExecuted: prev.ticketId === targetId ? prev.stepsExecuted : 0,
+        startedAt: prev.startedAt ?? new Date().toISOString(),
+      }));
+      notify('INFO', 'Pipeline Resumed', 'Continuing automatic step-by-step execution.');
+    },
+    [notify]
+  );
+
+  const stopAutoRun = useCallback(() => {
+    setAutoRun((prev) =>
+      prev.ticketId
+        ? { ...prev, status: 'stopped', lastMessage: 'Auto-run stopped.' }
+        : DEFAULT_AUTO_RUN
+    );
+  }, []);
+
+  const startAutoPlayback = useCallback(
+    (ticketId?: string) => {
+      startAutoRun(ticketId);
+    },
+    [startAutoRun]
+  );
+
+  const pausePlayback = useCallback(() => {
+    pauseAutoRun();
+  }, [pauseAutoRun]);
+
   const resumePlayback = useCallback(() => {
-    setState((prev) => ({
-      ...prev,
-      simulation: { ...prev.simulation, mode: 'auto', playbackState: 'running' },
-    }));
-    notify('INFO', 'Simulation Resumed', 'Automatic playback resumed.');
-  }, [notify]);
+    resumeAutoRun();
+  }, [resumeAutoRun]);
+
+  // Autonomous Sequential Step Runner (supports BOTH Prod Mode and Demo Mode)
+  useEffect(() => {
+    if (autoRun.status !== 'running' || !autoRun.ticketId) return;
+
+    const targetTicketId = autoRun.ticketId;
+    let cancelled = false;
+
+    const delayMs =
+      stateRef.current.appMode === 'prod'
+        ? autoRun.stepsExecuted === 0
+          ? 450
+          : 950
+        : autoRun.stepsExecuted === 0
+        ? 550
+        : Math.min(2000, Math.max(950, stateRef.current.simulation.speedMs || 1200));
+
+    const timer = window.setTimeout(async () => {
+      if (cancelled || autoRunBusyRef.current) return;
+      if (autoRunRef.current.status !== 'running' || autoRunRef.current.ticketId !== targetTicketId) {
+        return;
+      }
+
+      const current = stateRef.current;
+      if (current.settings.securitySettings.globalKillSwitch) {
+        setAutoRun((prev) => ({
+          ...prev,
+          status: 'paused',
+          lastMessage: 'Paused: Global Kill Switch is active.',
+        }));
+        return;
+      }
+
+      const liveTicket = current.tickets.find((t) => t.id === targetTicketId);
+      if (liveTicket) {
+        if (TERMINAL_WORKFLOW_STATES.has(liveTicket.state)) {
+          const isMerged = liveTicket.state === 'MERGED_TO_DEVELOP';
+          setAutoRun((prev) => ({
+            ...prev,
+            status: isMerged ? 'completed' : 'stopped',
+            lastMessage: isMerged
+              ? `${liveTicket.key} completed all stages and merged to develop.`
+              : `${liveTicket.key} reached terminal state ${liveTicket.state}.`,
+          }));
+          if (isMerged) {
+            notify('SUCCESS', `${liveTicket.key} Completed`, 'All pipeline steps passed and merged to develop.');
+          }
+          return;
+        }
+
+        const hasPendingApprovals = current.approvals.some(
+          (a) =>
+            a.ticketId === targetTicketId &&
+            a.status === 'Pending' &&
+            (liveTicket.state === 'SPEC_APPROVAL' ||
+              liveTicket.state === 'VERIFIED' ||
+              liveTicket.state === 'ESCALATED')
+        );
+
+        if (HUMAN_WAIT_STATES.has(liveTicket.state) || hasPendingApprovals) {
+          setAutoRun((prev) => ({
+            ...prev,
+            status: 'waiting_human',
+            lastMessage: `Waiting for human action at ${liveTicket.state}.`,
+          }));
+          notify(
+            'WARNING',
+            `Human Action Needed (${liveTicket.key})`,
+            `Pipeline paused at ${liveTicket.state}. Open Track Details or complete action inline to continue.`
+          );
+          return;
+        }
+      }
+
+      autoRunBusyRef.current = true;
+      try {
+        if (current.appMode === 'prod') {
+          const result = await executeProdStep(targetTicketId, undefined, true);
+          if (cancelled || autoRunRef.current.status !== 'running') return;
+
+          if (!result.ok) {
+            const isHumanWait =
+              result.errorCode === 'WAITING_FOR_HUMAN' ||
+              result.errorCode === 'WAITING_FOR_APPROVAL';
+            setAutoRun((prev) => ({
+              ...prev,
+              status: isHumanWait ? 'waiting_human' : 'error',
+              lastMessage: result.message,
+            }));
+            return;
+          }
+
+          const nextSt = result.ticketState;
+          if (nextSt && TERMINAL_WORKFLOW_STATES.has(nextSt)) {
+            const isMerged = nextSt === 'MERGED_TO_DEVELOP';
+            setAutoRun((prev) => ({
+              ...prev,
+              status: isMerged ? 'completed' : 'stopped',
+              stepsExecuted: prev.stepsExecuted + 1,
+              lastMessage: result.message,
+            }));
+            notify(
+              isMerged ? 'SUCCESS' : 'WARNING',
+              isMerged ? 'Task Completed!' : `Task ${nextSt}`,
+              result.message
+            );
+            return;
+          }
+
+          if (nextSt && HUMAN_WAIT_STATES.has(nextSt)) {
+            setAutoRun((prev) => ({
+              ...prev,
+              status: 'waiting_human',
+              stepsExecuted: prev.stepsExecuted + 1,
+              lastMessage: result.message,
+            }));
+            notify('WARNING', 'Human Action Required', result.message);
+            return;
+          }
+
+          setAutoRun((prev) => ({
+            ...prev,
+            stepsExecuted: prev.stepsExecuted + 1,
+            lastMessage: result.message,
+          }));
+        } else {
+          const stepRes = stepTicketWorkflow(stateRef.current, targetTicketId);
+          setState(stepRes.state);
+          if (cancelled || autoRunRef.current.status !== 'running') return;
+
+          const updatedTicket = stepRes.state.tickets.find((t) => t.id === targetTicketId);
+          const nextSt = updatedTicket?.state;
+
+          if (!stepRes.ok) {
+            const isHumanWait = Boolean(nextSt && HUMAN_WAIT_STATES.has(nextSt)) ||
+              stepRes.state.simulation.playbackState === 'waiting_human';
+            setAutoRun((prev) => ({
+              ...prev,
+              status: isHumanWait ? 'waiting_human' : 'paused',
+              lastMessage: stepRes.message,
+            }));
+            if (isHumanWait) {
+              notify('WARNING', 'Human Action Required', stepRes.message);
+            }
+            return;
+          }
+
+          if (nextSt && TERMINAL_WORKFLOW_STATES.has(nextSt)) {
+            const isMerged = nextSt === 'MERGED_TO_DEVELOP';
+            setAutoRun((prev) => ({
+              ...prev,
+              status: isMerged ? 'completed' : 'stopped',
+              stepsExecuted: prev.stepsExecuted + 1,
+              lastMessage: stepRes.message,
+            }));
+            notify(
+              isMerged ? 'SUCCESS' : 'WARNING',
+              isMerged ? `${updatedTicket?.key ?? 'Task'} Merged to develop` : `Task ${nextSt}`,
+              stepRes.message
+            );
+            return;
+          }
+
+          const hasPendingAfter = stepRes.state.approvals.some(
+            (a) =>
+              a.ticketId === targetTicketId &&
+              a.status === 'Pending' &&
+              (nextSt === 'SPEC_APPROVAL' || nextSt === 'VERIFIED' || nextSt === 'ESCALATED')
+          );
+
+          if ((nextSt && HUMAN_WAIT_STATES.has(nextSt)) || hasPendingAfter) {
+            setAutoRun((prev) => ({
+              ...prev,
+              status: 'waiting_human',
+              stepsExecuted: prev.stepsExecuted + 1,
+              lastMessage: stepRes.message,
+            }));
+            notify('WARNING', 'Human Action Required', stepRes.message);
+            return;
+          }
+
+          setAutoRun((prev) => ({
+            ...prev,
+            stepsExecuted: prev.stepsExecuted + 1,
+            lastMessage: stepRes.message,
+          }));
+        }
+      } finally {
+        autoRunBusyRef.current = false;
+      }
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [autoRun.status, autoRun.ticketId, autoRun.stepsExecuted, executeProdStep, notify]);
 
   const stopWorkflow = useCallback(
     (ticketId?: string, reason?: string): EngineActionResult => {
@@ -778,6 +1147,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const targetId = ticketId ?? current.simulation.activeTicketId;
       if (!targetId) {
         return { state: current, ok: false, level: 'WARNING', message: 'No active ticket selected.' };
+      }
+
+      if (autoRunRef.current.ticketId === targetId) {
+        setAutoRun((prev) => ({
+          ...prev,
+          status: 'stopped',
+          lastMessage: 'Workflow stopped by user.',
+        }));
       }
 
       if (current.appMode === 'prod') {
@@ -842,8 +1219,19 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const answerClarification = useCallback(
     (ticketId: string, answers: Record<string, string>): EngineActionResult => {
       const current = stateRef.current;
+      const shouldResume =
+        autoRunRef.current.ticketId === ticketId && autoRunRef.current.status === 'waiting_human';
       if (current.appMode === 'prod') {
-        void executeProdStep(ticketId, answers);
+        void executeProdStep(ticketId, answers).then((r) => {
+          if (r.ok && shouldResume) {
+            setAutoRun((prev) => ({
+              ...prev,
+              status: 'running',
+              stepsExecuted: prev.stepsExecuted + 1,
+              lastMessage: 'Clarification received — resumed automatic execution.',
+            }));
+          }
+        });
         return { state: current, ok: true, level: 'INFO', message: 'Submitting clarification answers to PostgreSQL...' };
       }
       const res = submitClarificationAnswers(
@@ -854,6 +1242,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         current.currentUserRole
       );
       setState(res.state);
+      if (res.ok && shouldResume) {
+        setAutoRun((prev) => ({
+          ...prev,
+          status: 'running',
+          stepsExecuted: prev.stepsExecuted + 1,
+          lastMessage: 'Clarification received — resumed automatic execution.',
+        }));
+      }
       notify(res.level, res.ok ? 'Clarification Submitted' : 'Clarification Error', res.message);
       return res;
     },
@@ -880,6 +1276,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       reason: string
     ): EngineActionResult => {
       const current = stateRef.current;
+      const targetApproval = current.approvals.find((a) => a.id === approvalId);
+      const shouldResume =
+        decision === 'Approved' &&
+        targetApproval &&
+        autoRunRef.current.ticketId === targetApproval.ticketId &&
+        autoRunRef.current.status === 'waiting_human';
+
       if (current.appMode === 'prod') {
         if (decision === 'Rejected' && !reason.trim()) {
           notify('BLOCKED', 'Reason Required', 'Provide a reason when rejecting an approval request.');
@@ -902,6 +1305,22 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
               notify('SUCCESS', `Approval ${decision}`, 'Decision persisted to PostgreSQL.');
             }
             await refreshProdStatus();
+            if (res.ok && json?.ok && shouldResume && targetApproval) {
+              const remainingPending = stateRef.current.approvals.some(
+                (a) =>
+                  a.ticketId === targetApproval.ticketId &&
+                  a.id !== approvalId &&
+                  a.status === 'Pending'
+              );
+              if (!remainingPending) {
+                setAutoRun((prev) => ({
+                  ...prev,
+                  status: 'running',
+                  stepsExecuted: prev.stepsExecuted + 1,
+                  lastMessage: 'Approval granted — resumed automatic execution.',
+                }));
+              }
+            }
           })
           .catch((err) => {
             notify('ERROR', 'Approval Error', err instanceof Error ? err.message : 'Network error recording approval.');
@@ -920,6 +1339,19 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         current.currentUserRole
       );
       setState(res.state);
+      if (res.ok && shouldResume && targetApproval) {
+        const remainingPending = res.state.approvals.some(
+          (a) => a.ticketId === targetApproval.ticketId && a.status === 'Pending'
+        );
+        if (!remainingPending) {
+          setAutoRun((prev) => ({
+            ...prev,
+            status: 'running',
+            stepsExecuted: prev.stepsExecuted + 1,
+            lastMessage: 'Approval granted — resumed automatic execution.',
+          }));
+        }
+      }
       notify(res.level, res.ok ? `Approval ${decision}` : 'Authorization / Validation Blocked', res.message);
       return res;
     },
@@ -1217,6 +1649,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const setAppMode = useCallback(
     (mode: AppMode) => {
+      setAutoRun(DEFAULT_AUTO_RUN);
+      setTrackerTicketId(null);
+      setTaskCreatedPopup(null);
       setState((prev) => {
         const firstForMode = prev.tickets.find(
           (t) =>
@@ -1268,6 +1703,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     activeTicket,
     toasts,
     dismissToast,
+    autoRun,
+    trackerTicketId,
+    taskCreatedPopup,
+    startAutoRun,
+    pauseAutoRun,
+    resumeAutoRun,
+    stopAutoRun,
+    openTaskTracker,
+    closeTaskTracker,
+    showTaskCreatedPopup,
+    dismissTaskCreatedPopup,
     setAppMode,
     updateProdConfig,
     setRole,

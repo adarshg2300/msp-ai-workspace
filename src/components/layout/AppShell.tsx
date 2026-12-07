@@ -28,6 +28,8 @@ import { cn } from '@/lib/utils/format';
 import { ErrorBoundary } from '@/components/shared/ErrorBoundary';
 import { HowItWorksModal } from '@/components/shared/HowItWorksModal';
 import { EventLevelBadge } from '@/components/shared/StatusBadges';
+import { TaskTrackerDrawer } from '@/components/tasks/TaskTrackerDrawer';
+import { TaskExecutionPopup } from '@/components/tasks/TaskExecutionPopup';
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -420,6 +422,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Quick Tour Modal */}
       <HowItWorksModal open={howItWorksOpen} onClose={() => setHowItWorksOpen(false)} />
 
+      {/* Global Human Task Detail & Live Tracking Side UI */}
+      <TaskTrackerDrawer />
+
+      {/* Global Floating Task Created & Auto-Run Progress Popup */}
+      <TaskExecutionPopup />
+
       {/* Clean Toast Notifications */}
       <div
         aria-live="polite"
@@ -429,12 +437,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div
             key={toast.id}
             data-testid="toast-notification"
-            className="pointer-events-auto rounded-xl border border-neutral-200 bg-white p-3.5 shadow-lg"
+            className={cn(
+              'pointer-events-auto rounded-xl border border-l-4 bg-white p-3.5 shadow-xl ring-1 ring-black/5',
+              toast.level === 'SUCCESS'
+                ? 'border-emerald-200 border-l-emerald-500'
+                : toast.level === 'ERROR' || toast.level === 'BLOCKED'
+                ? 'border-rose-200 border-l-rose-500'
+                : toast.level === 'WARNING'
+                ? 'border-amber-200 border-l-amber-500'
+                : 'border-neutral-200 border-l-blue-500'
+            )}
           >
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2">
                 <EventLevelBadge level={toast.level} />
-                <span className="text-xs font-semibold text-neutral-900">{toast.title}</span>
+                <span className="text-xs font-bold text-neutral-900">{toast.title}</span>
               </div>
               <button
                 type="button"

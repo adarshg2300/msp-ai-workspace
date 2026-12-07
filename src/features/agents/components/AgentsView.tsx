@@ -111,13 +111,20 @@ export function AgentsView() {
           const selected = selectedAgent === id;
           const displayModel = getDisplayModel(id);
           return (
-            <button
+            <div
               key={id}
-              type="button"
+              role="button"
+              tabIndex={0}
               data-testid={`agent-card-${id}`}
               onClick={() => setSelectedAgent(id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setSelectedAgent(id);
+                }
+              }}
               className={cn(
-                'flex flex-col rounded-xl border-2 bg-white p-4 text-left shadow-card transition',
+                'flex cursor-pointer flex-col rounded-xl border-2 bg-white p-4 text-left shadow-card transition',
                 selected ? `${def.borderClasses} ring-2 ring-amber-300/60` : 'border-slate-200 hover:border-slate-300'
               )}
             >
@@ -153,7 +160,7 @@ export function AgentsView() {
                   <span className="font-mono font-bold text-ink-900">{st.totalRuns}</span>
                 </div>
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
@@ -310,7 +317,7 @@ export function AgentsView() {
                     </span>
                     <span>turns: {run.turnsUsed}/{run.maxTurns}</span>
                     <span>cost: {formatCurrency(run.estimatedCostUsd)}</span>
-                    <span>{formatTimeShort(run.startedAt)}</span>
+                    <span suppressHydrationWarning>{formatTimeShort(run.startedAt)}</span>
                   </div>
                 </div>
               ))

@@ -11,7 +11,11 @@ import {
   ChevronRight,
   GitBranch,
   GitPullRequest,
+  Loader2,
   Lock,
+  PanelRightOpen,
+  Pause,
+  Play,
   Send,
   ShieldAlert,
   Square,
@@ -21,7 +25,8 @@ import {
 import type { WorkflowState } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { AGENT_DEFINITIONS } from '@/lib/constants/agents';
-import { formatCurrency, formatDateTime, formatDurationMs, formatTimeShort } from '@/lib/utils/format';
+import { cn, formatCurrency, formatDateTime, formatDurationMs, formatTimeShort } from '@/lib/utils/format';
+import { computeTaskProgress } from '@/lib/utils/taskProgress';
 import { WorkflowGraph } from '@/components/workflow/WorkflowGraph';
 import {
   EventLevelBadge,
@@ -51,7 +56,13 @@ export function TaskDetailView() {
     state,
     prodActionLoading,
     tenantTickets,
+    tenantApprovals,
     tenantEvents,
+    autoRun,
+    startAutoRun,
+    pauseAutoRun,
+    resumeAutoRun,
+    openTaskTracker,
     runNextStep,
     stopWorkflow,
     answerClarification,
@@ -97,6 +108,12 @@ export function TaskDetailView() {
   const latestReview = ticket.reviewReports[ticket.reviewReports.length - 1];
   const latestMerge = ticket.mergeResults[ticket.mergeResults.length - 1];
   const relatedEvents = tenantEvents.filter((e) => e.ticketId === ticket.id);
+  const progress = computeTaskProgress(
+    ticket,
+    tenantApprovals.filter((a) => a.ticketId === ticket.id)
+  );
+  const isRunning = autoRun.ticketId === ticket.id && autoRun.status === 'running';
+  const isPaused = autoRun.ticketId === ticket.id && autoRun.status === 'paused';
 
   return (
     <div className="space-y-5">
@@ -115,17 +132,50 @@ export function TaskDetailView() {
               <WorkflowStateBadge state={ticket.state} />
               <RiskBadge risk={ticket.risk} />
               <PriorityBadge priority={ticket.priority} />
+              {isRunning && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2 py-0.5 font-mono text-[10px] font-bold text-white">
+                  <Loader2 className="h-3 w-3 animate-spin" /> AUTO-RUNNING
+                </span>
+              )}
+              {isPaused && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-900">
+                  <Pause className="h-3 w-3" /> PAUSED
+                </span>
+              )}
             </div>
             <h1 className="mt-1.5 text-xl font-extrabold text-ink-900">{ticket.title}</h1>
             <p className="mt-1 max-w-3xl text-xs text-ink-600">{ticket.description}</p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {ticket.aiEligible && !progress.isTerminal && (
+              isRunning ? (
+                <button
+                  type="button"
+                  onClick={pauseAutoRun}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-600"
+                >
+                  <Pause className="h-3.5 w-3.5" /> Pause Auto
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isProd && prodActionLoading}
+                  onClick={() =>
+                    isPaused ? resumeAutoRun(ticket.id) : startAutoRun(ticket.id)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  {isPaused ? 'Resume Auto' : 'Start Auto'}
+                </button>
+              )
+            )}
             {ticket.aiEligible && (
               <>
                 <button
                   type="button"
-                  disabled={isProd && prodActionLoading}
+                  disabled={progress.isTerminal || isRunning || (isProd && prodActionLoading)}
                   onClick={() => runNextStep(ticket.id)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-ink-900 hover:bg-amber-500 disabled:opacity-50"
                 >
@@ -149,6 +199,53 @@ export function TaskDetailView() {
                 </Link>
               </>
             )}
+            <button
+              type="button"
+              onClick={() => openTaskTracker(ticket.id)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900 hover:bg-blue-100"
+            >
+              <PanelRightOpen className="h-3.5 w-3.5" /> Track Side UI
+            </button>
+          </div>
+        </div>
+
+        {/* Live Progress & Pass/Fail Strip */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-100 bg-slate-50/70 px-3.5 py-2.5 text-xs">
+          <div className="flex min-w-[220px] flex-1 items-center gap-3">
+            <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-200">
+              <div
+                className={cn(
+                  'h-full rounded-full transition-all duration-300',
+                  progress.isMerged
+                    ? 'bg-emerald-500'
+                    : progress.hasFailure
+                    ? 'bg-rose-500'
+                    : 'bg-blue-600'
+                )}
+                style={{ width: `${Math.max(6, progress.percent)}%` }}
+              />
+            </div>
+            <span className="font-mono text-[11px] font-bold text-ink-800">
+              {progress.percent}% · Step {progress.currentStepNum}/{progress.totalSteps} ({progress.currentStageTitle})
+            </span>
+          </div>
+          <div className="flex items-center gap-2 font-mono text-[11px]">
+            <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-bold text-emerald-800">
+              ✓ {progress.passedChecks} Pass
+            </span>
+            <span
+              className={cn(
+                'rounded-full px-2 py-0.5 font-bold',
+                progress.failedChecks > 0
+                  ? 'bg-rose-100 text-rose-800'
+                  : 'bg-slate-200 text-slate-600'
+              )}
+            >
+              ✕ {progress.failedChecks} Fail
+            </span>
+            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-slate-700">
+              {progress.pendingChecks} Pending
+            </span>
           </div>
         </div>
 

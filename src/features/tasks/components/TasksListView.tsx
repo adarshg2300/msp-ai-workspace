@@ -8,6 +8,10 @@ import {
   ChevronRight,
   ExternalLink,
   Filter,
+  Loader2,
+  PanelRightOpen,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -17,7 +21,8 @@ import {
 } from 'lucide-react';
 import type { PriorityLevel, RiskLevel, WorkflowState } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
-import { formatCurrency, formatDateTime } from '@/lib/utils/format';
+import { cn, formatCurrency, formatDateTime } from '@/lib/utils/format';
+import { computeTaskProgress } from '@/lib/utils/taskProgress';
 import {
   PriorityBadge,
   RiskBadge,
@@ -28,7 +33,19 @@ import { InfoTooltip } from '@/components/shared/InfoTooltip';
 const PAGE_SIZE = 6;
 
 export function TasksListView() {
-  const { state, tenantTickets, tenantProjects, selectActiveTicket, refreshProdStatus } = useWorkspace();
+  const {
+    state,
+    tenantTickets,
+    tenantProjects,
+    tenantApprovals,
+    autoRun,
+    selectActiveTicket,
+    startAutoRun,
+    pauseAutoRun,
+    resumeAutoRun,
+    openTaskTracker,
+    refreshProdStatus,
+  } = useWorkspace();
   const isProd = state.appMode === 'prod';
 
   const [syncingJira, setSyncingJira] = useState(false);
@@ -405,35 +422,78 @@ export function TasksListView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {paginated.map((ticket) => (
+              {paginated.map((ticket) => {
+                const progress = computeTaskProgress(
+                  ticket,
+                  tenantApprovals.filter((a) => a.ticketId === ticket.id)
+                );
+                const isRunning = autoRun.ticketId === ticket.id && autoRun.status === 'running';
+                const isPaused = autoRun.ticketId === ticket.id && autoRun.status === 'paused';
+
+                return (
                 <tr key={ticket.id} className="hover:bg-surface-50">
                   <td className="px-4 py-3">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Link
-                        href={`/tasks/${ticket.id}`}
+                      <button
+                        type="button"
+                        onClick={() => openTaskTracker(ticket.id)}
                         className="font-mono font-bold text-ink-900 hover:text-blue-600"
                       >
                         {ticket.key}
-                      </Link>
+                      </button>
                       <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-ink-600">
                         {ticket.category}
                       </span>
+                      {isRunning && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-1.5 py-0.5 font-mono text-[9px] font-bold text-blue-800">
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" /> RUNNING
+                        </span>
+                      )}
                       {ticket.outOfAutonomousScope && (
                         <span className="inline-flex items-center gap-1 rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-bold text-red-700">
                           <ShieldAlert className="h-3 w-3" /> Outside Autonomous Scope
                         </span>
                       )}
                     </div>
-                    <Link
-                      href={`/tasks/${ticket.id}`}
-                      className="mt-1 block max-w-sm truncate font-semibold text-ink-800 hover:text-blue-600"
+                    <button
+                      type="button"
+                      onClick={() => openTaskTracker(ticket.id)}
+                      className="mt-1 block max-w-sm truncate text-left font-semibold text-ink-800 hover:text-blue-600"
                     >
                       {ticket.title}
-                    </Link>
+                    </button>
                   </td>
                   <td className="px-4 py-3 font-mono text-[11px] text-ink-600">{ticket.repositoryName}</td>
                   <td className="px-4 py-3">
-                    <WorkflowStateBadge state={ticket.state} />
+                    <div className="space-y-1.5">
+                      <WorkflowStateBadge state={ticket.state} />
+                      <div className="flex items-center gap-1.5">
+                        <div className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200">
+                          <div
+                            className={cn(
+                              'h-full rounded-full transition-all',
+                              progress.isMerged
+                                ? 'bg-emerald-500'
+                                : progress.hasFailure
+                                ? 'bg-rose-500'
+                                : 'bg-blue-600'
+                            )}
+                            style={{ width: `${Math.max(8, progress.percent)}%` }}
+                          />
+                        </div>
+                        <span className="font-mono text-[10px] font-semibold text-ink-500">
+                          {progress.currentStepNum}/{progress.totalSteps}
+                        </span>
+                        <span className="font-mono text-[10px] font-bold text-emerald-700">
+                          ✓{progress.passedChecks}
+                        </span>
+                        {progress.failedChecks > 0 && (
+                          <span className="font-mono text-[10px] font-bold text-rose-700">
+                            ✕{progress.failedChecks}
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </td>
                   <td className="px-4 py-3">
                     <RiskBadge risk={ticket.risk} />
@@ -452,6 +512,38 @@ export function TasksListView() {
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="inline-flex items-center gap-1.5">
+                      {ticket.aiEligible && !progress.isTerminal && (
+                        isRunning ? (
+                          <button
+                            type="button"
+                            onClick={pauseAutoRun}
+                            title="Pause automatic execution"
+                            className="inline-flex items-center gap-1 rounded-md bg-amber-500 px-2 py-1 text-[11px] font-bold text-white hover:bg-amber-600"
+                          >
+                            <Pause className="h-3 w-3" /> Pause
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isPaused ? resumeAutoRun(ticket.id) : startAutoRun(ticket.id)
+                            }
+                            title="Start automatic step execution"
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[11px] font-bold text-white hover:bg-emerald-700"
+                          >
+                            <Play className="h-3 w-3 fill-current" /> {isPaused ? 'Resume' : 'Start'}
+                          </button>
+                        )
+                      )}
+                      <button
+                        type="button"
+                        data-testid={`tasks-track-btn-${ticket.id}`}
+                        onClick={() => openTaskTracker(ticket.id)}
+                        title="Open Human Task Detail & Pass/Fail Side UI"
+                        className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] font-bold text-blue-900 hover:bg-blue-100"
+                      >
+                        <PanelRightOpen className="h-3 w-3" /> Track
+                      </button>
                       <Link
                         href={`/tasks/${ticket.id}`}
                         className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-ink-700 hover:bg-slate-100"
@@ -481,7 +573,8 @@ export function TasksListView() {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
               {paginated.length === 0 && (
                 <tr>
                   <td colSpan={9} className="px-4 py-10 text-center text-xs text-ink-500">
