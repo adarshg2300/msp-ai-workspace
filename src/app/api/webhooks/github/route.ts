@@ -1,4 +1,5 @@
 import { validateBranchTarget } from '@/domain/state-machine/workflowMachine';
+import { dbQuery, isDatabaseConfigured } from '@/server/db/pool';
 import { errorJson, okJson } from '@/server/http/response';
 import { recordWebhookDeliveryDurable } from '@/server/repositories/mspRepository';
 import {
@@ -9,11 +10,13 @@ import {
 
 interface GitHubWebhookPayload {
   action?: string;
+  zen?: string;
   ref?: string;
   sender?: { login?: string };
   repository?: { full_name?: string };
   pull_request?: {
     number?: number;
+    title?: string;
     base?: { ref?: string };
     head?: { ref?: string; sha?: string };
   };
@@ -82,8 +85,38 @@ export async function POST(request: Request) {
   if (baseBranch) {
     const branchCheck = validateBranchTarget(baseBranch);
     if (!branchCheck.allowed) {
+      if (isDatabaseConfigured()) {
+        await dbQuery(
+          `INSERT INTO activity_events (tenant_id, agent_id, level, summary, technical_log)
+           VALUES ($1, 'Security', 'BLOCKED', $2, $3)`,
+          [
+            'tenant-msp-default',
+            `Blocked GitHub PR #${payload.pull_request?.number ?? '?'} targeting forbidden branch "${baseBranch}"`,
+            `repo=${payload.repository?.full_name ?? 'unknown'} delivery=${deliveryId}`,
+          ]
+        ).catch(() => {});
+      }
       return errorJson('FORBIDDEN_TARGET_BRANCH', branchCheck.reason ?? 'Only develop is allowed.', 403);
     }
+  }
+
+  // Persist real GitHub webhook events into PostgreSQL audit trail
+  if (isDatabaseConfigured()) {
+    const repo = payload.repository?.full_name ?? 'unknown';
+    const detail =
+      eventName === 'ping'
+        ? `GitHub webhook ping verified for ${repo}`
+        : `GitHub ${eventName} (${payload.action || payload.ref || 'event'}) on ${repo}`;
+    await dbQuery(
+      `INSERT INTO activity_events (tenant_id, agent_id, level, summary, technical_log)
+       VALUES ($1, 'Orchestrator', $2, $3, $4)`,
+      [
+        'tenant-msp-default',
+        eventName === 'ping' ? 'SUCCESS' : 'INFO',
+        detail,
+        `deliveryId=${deliveryId} sender=${payload.sender?.login ?? 'unknown'}`,
+      ]
+    ).catch(() => {});
   }
 
   return okJson({
