@@ -652,6 +652,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hydrated) return;
     refreshProdStatus();
+    if (state.appMode !== 'prod') return;
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshProdStatus();
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
   }, [hydrated, state.appMode, refreshProdStatus]);
 
   const setRole = useCallback(

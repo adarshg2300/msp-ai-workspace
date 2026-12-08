@@ -1,9 +1,11 @@
+import type { PriorityLevel, TicketCategory } from '@/domain/models/types';
 import { dbQuery, isDatabaseConfigured } from '@/server/db/pool';
 import { errorJson, okJson } from '@/server/http/response';
 import {
   createTicket,
   getProjectByKey,
   getTicketDetail,
+  listProjects,
   recordWebhookDeliveryDurable,
 } from '@/server/repositories/mspRepository';
 import {
@@ -22,6 +24,7 @@ interface JiraWebhookPayload {
       description?: unknown;
       labels?: string[];
       priority?: { name?: string };
+      issuetype?: { name?: string };
       project?: { key?: string };
     };
   };
@@ -42,6 +45,22 @@ function extractDescriptionText(desc: unknown, fallback: string): string {
     }
   }
   return fallback;
+}
+
+function mapJiraPriority(name?: string): PriorityLevel {
+  const n = (name || '').toLowerCase();
+  if (n.includes('highest') || n.includes('critical') || n.includes('blocker')) return 'Critical';
+  if (n.includes('high')) return 'High';
+  if (n.includes('low')) return 'Low';
+  return 'Medium';
+}
+
+function mapJiraIssueType(name?: string): TicketCategory {
+  const n = (name || '').toLowerCase();
+  if (n.includes('bug')) return 'Bug fix';
+  if (n.includes('doc')) return 'Documentation task';
+  if (n.includes('security')) return 'Security-related task';
+  return 'Small feature';
 }
 
 export async function POST(request: Request) {
@@ -69,7 +88,9 @@ export async function POST(request: Request) {
   const globalSecret = process.env.JIRA_WEBHOOK_SECRET || 'msp-demo-jira-secret';
   const projectSecret = matchedProject?.integrationConfig?.jiraWebhookSecret;
   const signature =
-    request.headers.get('x-jira-signature') || request.headers.get('x-hub-signature');
+    request.headers.get('x-jira-signature') ||
+    request.headers.get('x-hub-signature') ||
+    request.headers.get('x-hub-signature-256');
 
   const sigValid =
     (projectSecret ? verifyHmacSha256(rawBody, signature, projectSecret) : false) ||
@@ -142,19 +163,24 @@ export async function POST(request: Request) {
     try {
       const existing = await getTicketDetail('tenant-msp-default', ticketKey);
       if (!existing && (eventName === 'jira:issue_created' || eventName === 'jira:issue_updated')) {
+        const targetProject =
+          matchedProject || (await listProjects('tenant-msp-default').catch(() => []))[0] || null;
         const title = payload.issue?.fields?.summary || `Jira Ticket ${ticketKey}`;
         const description = extractDescriptionText(
           payload.issue?.fields?.description,
           `Imported automatically from Jira Cloud webhook (${eventName}).`
         );
         const created = await createTicket('tenant-msp-default', actor || 'Jira Webhook', {
-          projectId: matchedProject?.id,
+          projectId: targetProject?.id,
           ticketKey,
           title,
           description,
+          category: mapJiraIssueType(payload.issue?.fields?.issuetype?.name),
+          priority: mapJiraPriority(payload.issue?.fields?.priority?.name),
           targetBranch: 'develop',
           repositoryName:
-            matchedProject?.integrationConfig.githubRepo ||
+            targetProject?.integrationConfig.githubRepo ||
+            targetProject?.repositories[0]?.fullName ||
             (process.env.GITHUB_ORG && process.env.GITHUB_REPO
               ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
               : ''),

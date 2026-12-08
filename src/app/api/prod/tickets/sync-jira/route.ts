@@ -79,24 +79,105 @@ export async function POST(request: Request) {
       : null;
 
     const baseUrl = (matchedProj?.integrationConfig.jiraSiteUrl || globalBaseUrl).replace(/\/+$/, '');
-    const jql = requestedKey
-      ? `project = "${requestedKey}" ORDER BY updated DESC`
-      : 'ORDER BY updated DESC';
+    const jiraFilterKey = (
+      matchedProj?.integrationConfig.jiraProjectKey?.trim() ||
+      requestedKey ||
+      ''
+    )
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '');
+
+    const initialJql = jiraFilterKey
+      ? `project = "${jiraFilterKey}" ORDER BY updated DESC`
+      : 'updated >= -90d ORDER BY updated DESC';
 
     const authHeader = Buffer.from(`${email}:${token}`).toString('base64');
-    const searchRes = await fetch(`${baseUrl}/rest/api/3/search/jql`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${authHeader}`,
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        jql,
-        maxResults: 25,
-        fields: ['summary', 'description', 'priority', 'issuetype', 'project', 'reporter', 'labels'],
-      }),
-    });
+    const jiraHeaders = {
+      Authorization: `Basic ${authHeader}`,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+
+    const runJqlSearch = (jqlQuery: string) =>
+      fetch(`${baseUrl}/rest/api/3/search/jql`, {
+        method: 'POST',
+        headers: jiraHeaders,
+        body: JSON.stringify({
+          jql: jqlQuery,
+          maxResults: 25,
+          fields: [
+            'key',
+            'summary',
+            'description',
+            'priority',
+            'issuetype',
+            'project',
+            'reporter',
+            'labels',
+          ],
+        }),
+      });
+
+    let activeJql = initialJql;
+    let searchRes = await runJqlSearch(activeJql);
+
+    // Fallback: if Jira Cloud rejects a date-only query as unbounded, discover accessible Jira projects and bound with project IN (...)
+    if (!searchRes.ok && searchRes.status === 400 && !jiraFilterKey) {
+      const firstErrText = await searchRes.text();
+      if (firstErrText.toLowerCase().includes('unbounded')) {
+        const discoveredKeys = new Set<string>();
+        try {
+          const projRes = await fetch(`${baseUrl}/rest/api/3/project/search?maxResults=50`, {
+            method: 'GET',
+            headers: {
+              Authorization: `Basic ${authHeader}`,
+              Accept: 'application/json',
+            },
+          });
+          if (projRes.ok) {
+            const projJson = (await projRes.json()) as {
+              values?: Array<{ key?: string }>;
+            };
+            for (const p of projJson.values ?? []) {
+              const clean = p.key?.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+              if (clean) discoveredKeys.add(clean);
+            }
+          }
+        } catch {
+          // fall back to locally configured Jira project keys
+        }
+
+        if (discoveredKeys.size === 0) {
+          for (const p of projects) {
+            const clean = (p.integrationConfig.jiraProjectKey || p.projectKey || '')
+              .trim()
+              .toUpperCase()
+              .replace(/[^A-Z0-9_-]/g, '');
+            if (clean) discoveredKeys.add(clean);
+          }
+        }
+
+        if (discoveredKeys.size > 0) {
+          const keyList = Array.from(discoveredKeys)
+            .map((k) => `"${k}"`)
+            .join(', ');
+          activeJql = `project IN (${keyList}) ORDER BY updated DESC`;
+          searchRes = await runJqlSearch(activeJql);
+        } else {
+          return errorJson(
+            'JIRA_SYNC_ERROR',
+            `Jira API error (400): ${firstErrText.slice(0, 200)}`,
+            502
+          );
+        }
+      } else {
+        return errorJson(
+          'JIRA_SYNC_ERROR',
+          `Jira API error (400): ${firstErrText.slice(0, 200)}`,
+          502
+        );
+      }
+    }
 
     if (!searchRes.ok) {
       const errText = await searchRes.text();
@@ -105,7 +186,7 @@ export async function POST(request: Request) {
 
     const searchJson = (await searchRes.json()) as {
       issues?: Array<{
-        key: string;
+        key?: string;
         fields?: {
           summary?: string;
           description?: unknown;
@@ -121,15 +202,19 @@ export async function POST(request: Request) {
     let importedCount = 0;
     let skippedCount = 0;
     const importedKeys: string[] = [];
+    const failedKeys: string[] = [];
 
     for (const issue of issues) {
-      const existing = await getTicketDetail(auth.ctx.tenantId, issue.key);
+      const issueKey = issue.key?.trim().toUpperCase();
+      if (!issueKey) continue;
+
+      const existing = await getTicketDetail(auth.ctx.tenantId, issueKey);
       if (existing) {
         skippedCount += 1;
         continue;
       }
 
-      const issueProjKey = (issue.fields?.project?.key || issue.key.split('-')[0] || '').toUpperCase();
+      const issueProjKey = (issue.fields?.project?.key || issueKey.split('-')[0] || '').toUpperCase();
       const targetProject =
         projects.find(
           (p) =>
@@ -142,11 +227,11 @@ export async function POST(request: Request) {
         issue.fields?.reporter?.displayName || 'Jira Cloud Sync',
         {
           projectId: targetProject?.id,
-          ticketKey: issue.key,
-          title: issue.fields?.summary || `Jira Issue ${issue.key}`,
+          ticketKey: issueKey,
+          title: issue.fields?.summary || `Jira Issue ${issueKey}`,
           description: extractAdfText(
             issue.fields?.description,
-            `Synced from Jira Cloud (${baseUrl}/browse/${issue.key}).`
+            `Synced from Jira Cloud (${baseUrl}/browse/${issueKey}).`
           ),
           category: mapJiraIssueType(issue.fields?.issuetype?.name),
           priority: mapJiraPriority(issue.fields?.priority?.name),
@@ -161,15 +246,19 @@ export async function POST(request: Request) {
 
       if (created.ok) {
         importedCount += 1;
-        importedKeys.push(issue.key);
+        importedKeys.push(issueKey);
+      } else {
+        failedKeys.push(`${issueKey} (${created.message})`);
       }
     }
 
     return okJson({
+      jql: activeJql,
       scanned: issues.length,
       importedCount,
       skippedCount,
       importedKeys,
+      ...(failedKeys.length > 0 ? { failedKeys } : {}),
     });
   } catch (err) {
     return errorJson(
