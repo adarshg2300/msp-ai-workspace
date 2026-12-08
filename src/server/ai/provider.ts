@@ -84,7 +84,42 @@ export async function runCostOptimizedCompletion(
       }
     );
     if (!res.ok) {
-      throw new Error(`Gemini API error (${res.status}): ${await res.text()}`);
+      const errBody = await res.text();
+      // Automatic fallback if Gemini is geo-restricted (e.g., Render Singapore) and Groq is configured
+      if (process.env.GROQ_API_KEY?.trim()) {
+        const groqModel = selectOptimizedModel('groq', req.agentId, req.risk);
+        const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${process.env.GROQ_API_KEY.trim()}`,
+          },
+          body: JSON.stringify({
+            model: groqModel,
+            max_tokens: maxTokens,
+            temperature: 0.2,
+            messages: [
+              { role: 'system', content: req.systemPrompt },
+              { role: 'user', content: req.userPrompt },
+            ],
+          }),
+        });
+        if (groqRes.ok) {
+          const groqJson = (await groqRes.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+            usage?: { prompt_tokens?: number; completion_tokens?: number };
+          };
+          return {
+            provider: 'groq',
+            model: groqModel,
+            text: groqJson.choices?.[0]?.message?.content ?? '',
+            inputTokens: groqJson.usage?.prompt_tokens ?? 0,
+            outputTokens: groqJson.usage?.completion_tokens ?? 0,
+            estimatedCostUsd: 0,
+          };
+        }
+      }
+      throw new Error(`Gemini API error (${res.status}): ${errBody}`);
     }
     const json = (await res.json()) as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;

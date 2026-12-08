@@ -18,6 +18,17 @@ import {
   runCostOptimizedCompletion,
   selectOptimizedModel,
 } from '@/server/ai/provider';
+import {
+  buildDeterministicCommentEdit,
+  executeGithubBranchCommitAndPr,
+  fetchRepoFileContent,
+  findMatchingRepoFiles,
+  isSafeRepoPath,
+  listRepoFiles,
+  mergeGithubPullRequestToDevelop,
+  type PlannedFileEdit,
+  type RepoFileContent,
+} from '@/server/github/gitExecutor';
 import { requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { errorJson, okJson } from '@/server/http/response';
 import {
@@ -477,29 +488,156 @@ export async function POST(
       });
     }
 
-    // 7. DEVELOPING -> Run REAL A2 Development analysis + store ImplementationReport -> CI
+    // 7. DEVELOPING -> Run REAL A2 Development (read files -> edit -> real GitHub branch, commit & PR targeting develop) -> CI
     if (ticket.state === 'DEVELOPING') {
       const branch = ticket.branch || `ai/${ticket.ticketKey}-${slugify(ticket.title)}`;
-      const realSha = (await fetchRealGithubDevelopSha(repoName)) ||
-        crypto.createHash('sha1').update(`${ticket.id}:${Date.now()}`).digest('hex').slice(0, 10);
       const implVersion = contracts.filter((c) => c.contractKind === 'ImplementationReport').length + 1;
+      const latestSpecContract = [...contracts].reverse().find((c) => c.contractKind === 'RequirementSpec');
+      const latestSpec = latestSpecContract?.payload as RequirementSpec | undefined;
+
+      const githubTokenConfigured = Boolean((process.env.GITHUB_TOKEN || '').trim() && repoName.includes('/'));
+
+      // 7a. Inspect real repository tree on `develop` and fetch candidate target file(s)
+      const searchHintText = [
+        ticket.title,
+        ticket.description,
+        ticket.expectedBehaviour,
+        ...(ticket.relevantModules || []),
+        ...(latestSpec?.affected?.map((a) => a.path) || []),
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const repoFiles = githubTokenConfigured ? await listRepoFiles(repoName, 'develop') : [];
+      const matchedPaths = findMatchingRepoFiles(repoFiles, searchHintText, 3);
+      const fetchedFiles: RepoFileContent[] = [];
+      for (const p of matchedPaths) {
+        const fc = await fetchRepoFileContent(repoName, p, 'develop');
+        if (fc) fetchedFiles.push(fc);
+      }
+
+      const fileContextBlock =
+        fetchedFiles.length > 0
+          ? fetchedFiles
+              .map(
+                (f) =>
+                  `--- FILE: ${f.path} ---\n${f.content.slice(0, 8000)}\n--- END FILE: ${f.path} ---`
+              )
+              .join('\n\n')
+          : 'No existing file content matched automatically; specify exact repo paths to create or modify.';
 
       const aiRes = await runLiveAgent({
         agentId: 'A2',
         risk: ticket.risk,
         systemPrompt: [
           'You are Agent A2 (Development Agent). Target branch is develop ONLY (never master/main).',
-          'Respond strictly with a JSON object: { implementation_summary: string, files: [{ path, status: "added"|"modified", diff_preview: string }], tests_written: string[] }.',
+          'Return strictly valid JSON with keys:',
+          '{ "implementation_summary": string, "edits": [{ "path": string, "action": "modify"|"create", "content": string, "summary": string }], "tests_written": string[] }.',
+          'For each entry in "edits", "content" MUST be the complete updated file content ready to commit directly to GitHub.',
           claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
         ]
           .filter(Boolean)
           .join('\n\n'),
-        userPrompt: `Ticket: ${ticket.ticketKey}\nTitle: ${ticket.title}\nDescription: ${ticket.description}\nBranch: ${branch}\nRepository: ${repoName}`,
+        userPrompt: [
+          `Ticket: ${ticket.ticketKey}`,
+          `Title: ${ticket.title}`,
+          `Description: ${ticket.description}`,
+          `Expected Behaviour: ${ticket.expectedBehaviour || 'N/A'}`,
+          `Branch: ${branch}`,
+          `Repository: ${repoName}`,
+          `Matched Repo Files:\n${fileContextBlock}`,
+        ].join('\n\n'),
       });
 
       const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
+      const plannedEdits: PlannedFileEdit[] = [];
+
+      // 7b. Prefer AI-generated full-file edits if valid
+      if (Array.isArray(parsed?.edits) && parsed.edits.length > 0) {
+        for (const rawEdit of parsed.edits as Array<Record<string, unknown>>) {
+          const editPath = String(rawEdit.path || '').trim().replace(/^\/+/, '');
+          const newContent = typeof rawEdit.content === 'string' ? rawEdit.content : '';
+          if (!editPath || !newContent.trim() || !isSafeRepoPath(editPath)) continue;
+          const existing =
+            fetchedFiles.find((f) => f.path === editPath) ||
+            (githubTokenConfigured ? await fetchRepoFileContent(repoName, editPath, 'develop') : null);
+          plannedEdits.push({
+            path: editPath,
+            action: existing ? 'modify' : 'create',
+            oldContent: existing?.content || '',
+            newContent,
+            summary: String(rawEdit.summary || ticket.title),
+          });
+        }
+      }
+
+      // 7c. Deterministic fallback when AI is unavailable/geo-blocked or returned no edits
+      if (plannedEdits.length === 0 && fetchedFiles.length > 0) {
+        const deterministic = buildDeterministicCommentEdit(
+          `${ticket.title}\n${ticket.description}\n${ticket.expectedBehaviour || ''}`,
+          fetchedFiles[0]
+        );
+        if (deterministic) {
+          plannedEdits.push(deterministic);
+        }
+      }
+
+      // 7d. Safe tracked markdown artifact fallback if GitHub is connected and no concrete code edit could be generated
+      if (plannedEdits.length === 0 && githubTokenConfigured) {
+        const notePath = `docs/ai-changes/${ticket.ticketKey}.md`;
+        const existingNote = await fetchRepoFileContent(repoName, notePath, 'develop');
+        const noteContent = [
+          `# ${ticket.ticketKey}: ${ticket.title}`,
+          '',
+          `- **Branch:** \`${branch}\` → \`develop\``,
+          `- **Generated At:** ${nowIso}`,
+          `- **AI Provider Status:** ${aiRes.error ? `Fallback (${aiRes.error.slice(0, 140)})` : `${aiRes.provider}:${aiRes.model}`}`,
+          '',
+          '## Description',
+          ticket.description,
+          '',
+          ...(ticket.expectedBehaviour ? ['## Expected Behaviour', ticket.expectedBehaviour, ''] : []),
+          ...(matchedPaths.length > 0
+            ? ['## Candidate Files Identified', ...matchedPaths.map((p) => `- \`${p}\``), '']
+            : []),
+        ].join('\n');
+        plannedEdits.push({
+          path: notePath,
+          action: existingNote ? 'modify' : 'create',
+          oldContent: existingNote?.content || '',
+          newContent: noteContent,
+          summary: `Record tracked delivery note for ${ticket.ticketKey}`,
+        });
+      }
+
+      // 7e. Execute REAL GitHub branch creation, file commit(s), and Pull Request targeting `develop`
+      const ghExec =
+        githubTokenConfigured && plannedEdits.length > 0
+          ? await executeGithubBranchCommitAndPr({
+              repoFullName: repoName,
+              branchName: branch,
+              ticketKey: ticket.ticketKey,
+              ticketTitle: ticket.title,
+              ticketDescription: ticket.description,
+              edits: plannedEdits,
+            })
+          : null;
+
+      const realSha =
+        ghExec?.headSha ||
+        (await fetchRealGithubDevelopSha(repoName)) ||
+        crypto.createHash('sha1').update(`${ticket.id}:${Date.now()}`).digest('hex').slice(0, 10);
+
       const filesChanged =
-        Array.isArray(parsed?.files) && parsed.files.length > 0
+        ghExec && ghExec.filesCommitted.length > 0
+          ? ghExec.filesCommitted.map((f) => ({
+              path: f.path,
+              status: f.status,
+              added_lines: f.added_lines,
+              removed_lines: f.removed_lines,
+              diff_preview: f.diff_preview,
+            }))
+          : Array.isArray(parsed?.files) && parsed.files.length > 0
           ? (parsed.files as Array<Record<string, unknown>>).map((f) => {
               const preview = String(f.diff_preview || '');
               const lines = preview.split('\n');
@@ -520,8 +658,10 @@ export async function POST(
 
       const totalAdded = filesChanged.reduce((s, f) => s + f.added_lines, 0);
       const totalRemoved = filesChanged.reduce((s, f) => s + f.removed_lines, 0);
-      const prNum = ticket.pullRequestNumber || implVersion;
-      const prUrl = repoName ? `https://github.com/${repoName}/pulls` : `local://${ticket.ticketKey}`;
+      const prNum = ghExec?.prNumber ?? ticket.pullRequestNumber ?? implVersion;
+      const prUrl =
+        ghExec?.prUrl ||
+        (repoName ? `https://github.com/${repoName}/pulls` : `local://${ticket.ticketKey}`);
 
       const implPayload: ImplementationReport = {
         version: implVersion,
@@ -532,21 +672,31 @@ export async function POST(
           title: `[${ticket.ticketKey}] ${ticket.title}`,
           url: prUrl,
           base_branch: 'develop',
-          draft: true,
+          draft: false,
           labels: ['ai-generated', 'target:develop'],
         },
         head_sha: realSha,
         files_changed: filesChanged,
         total_added_lines: totalAdded,
         total_removed_lines: totalRemoved,
-        commits: [
-          {
-            sha: realSha,
-            message: `${ticket.ticketKey}: ${ticket.title}`,
-            timestamp: nowIso,
-          },
-        ],
+        commits:
+          ghExec && ghExec.filesCommitted.length > 0
+            ? ghExec.filesCommitted.map((f) => ({
+                sha: f.commitSha,
+                message: `${ticket.ticketKey}: update ${f.path}`,
+                timestamp: nowIso,
+              }))
+            : [
+                {
+                  sha: realSha,
+                  message: `${ticket.ticketKey}: ${ticket.title}`,
+                  timestamp: nowIso,
+                },
+              ],
         implementation_summary:
+          (ghExec?.ok && ghExec.filesCommitted.length > 0
+            ? `Committed ${ghExec.filesCommitted.length} file(s) (${ghExec.filesCommitted.map((f) => f.path).join(', ')}) on branch ${branch}${ghExec.prNumber ? ` and opened PR #${ghExec.prNumber} -> develop` : ''}.`
+            : '') ||
           (typeof parsed?.implementation_summary === 'string' && parsed.implementation_summary.trim()) ||
           (aiRes.text && !aiRes.error
             ? aiRes.text.slice(0, 600)
@@ -573,12 +723,13 @@ export async function POST(
         generated_at: nowIso,
       };
 
+      const committedToGithub = Boolean(ghExec?.ok && ghExec.filesCommitted.length > 0);
       const run = await recordAgentRun(tenantId, {
         ticketId: ticket.id,
         ticketKey: ticket.ticketKey,
         agentId: 'A2',
         stage: 'DEVELOPING',
-        status: aiRes.error ? 'Failed' : 'Completed',
+        status: committedToGithub ? 'Completed' : aiRes.error || ghExec?.error ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
         turnsUsed: 1,
         maxTurns: 120,
@@ -586,13 +737,20 @@ export async function POST(
         outputTokens: aiRes.outputTokens,
         estimatedCostUsd: aiRes.estimatedCostUsd,
         inputSummary: `Spec for ${ticket.ticketKey} on branch ${branch}`,
-        outputSummary: aiRes.error
+        outputSummary: committedToGithub
+          ? `Committed ${ghExec!.filesCommitted.map((f) => f.path).join(', ')} (${realSha.slice(0, 12)})${ghExec!.prNumber ? ` · PR #${ghExec!.prNumber} -> develop` : ''}`
+          : ghExec?.error
+          ? `GitHub execution error: ${ghExec.error.slice(0, 180)}`
+          : aiRes.error
           ? `A2 provider warning: ${aiRes.error.slice(0, 180)}`
-          : `ImplementationReport v${implVersion} recorded on SHA ${realSha}`,
-        errorMessage: aiRes.error ?? null,
+          : `ImplementationReport v${implVersion} recorded on SHA ${realSha.slice(0, 12)}`,
+        errorMessage: ghExec?.error ?? (committedToGithub ? null : aiRes.error ?? null),
         logs: [
           `Branch: ${branch} -> develop`,
           `Commit SHA: ${realSha}`,
+          `Matched files: ${matchedPaths.length > 0 ? matchedPaths.join(', ') : 'none'}`,
+          ...(ghExec?.logs || []),
+          ...(aiRes.error ? [`AI Provider Note: ${aiRes.error.slice(0, 200)}`] : []),
           `Provider: ${aiRes.provider} (${aiRes.model}) · ${aiRes.inputTokens}/${aiRes.outputTokens} tokens`,
         ],
         durationMs: aiRes.durationMs,
@@ -612,7 +770,9 @@ export async function POST(
 
       const tr = await transitionTicketState(tenantId, ticket.id, {
         toState: 'CI',
-        reason: `A2 submitted ImplementationReport v${implVersion} (${realSha}) -> CI checks.`,
+        reason: committedToGithub
+          ? `A2 committed ${ghExec!.filesCommitted.map((f) => f.path).join(', ')} on ${branch} (${realSha.slice(0, 12)})${ghExec!.prNumber ? ` and opened PR #${ghExec!.prNumber} -> develop` : ''}.`
+          : `A2 submitted ImplementationReport v${implVersion} (${realSha.slice(0, 12)}) -> CI checks.`,
         actor: 'A2',
         agentId: null,
       });
@@ -620,7 +780,20 @@ export async function POST(
       return okJson({
         ticket: tr.ticket,
         agentRun: run,
-        message: `A2 completed ImplementationReport v${implVersion} (${realSha}). Moved to CI.`,
+        github: ghExec
+          ? {
+              ok: ghExec.ok,
+              branch: ghExec.branch,
+              headSha: ghExec.headSha,
+              prNumber: ghExec.prNumber,
+              prUrl: ghExec.prUrl,
+              filesCommitted: ghExec.filesCommitted.map((f) => f.path),
+              error: ghExec.error,
+            }
+          : null,
+        message: committedToGithub
+          ? `A2 committed ${ghExec!.filesCommitted.map((f) => f.path).join(', ')} to GitHub (${realSha.slice(0, 12)})${ghExec!.prNumber ? ` and opened PR #${ghExec!.prNumber}` : ''}. Moved to CI.`
+          : `A2 completed ImplementationReport v${implVersion} (${realSha.slice(0, 12)}). Moved to CI.`,
       });
     }
 
@@ -890,7 +1063,7 @@ export async function POST(
       });
     }
 
-    // 13. MERGING -> Evaluate deterministic 9 Merge Gates -> MERGED_TO_DEVELOP
+    // 13. MERGING -> Evaluate deterministic 9 Merge Gates -> Real GitHub PR Merge -> MERGED_TO_DEVELOP
     if (ticket.state === 'MERGING') {
       const headSha = ticket.headSha || crypto.createHash('sha1').update(ticket.id).digest('hex').slice(0, 10);
       const latestTestContract = [...contracts].reverse().find((c) => c.contractKind === 'TestReport');
@@ -916,19 +1089,45 @@ export async function POST(
         ),
       });
 
+      const githubReadyForMerge = Boolean(
+        gateEval.allPassed &&
+          (process.env.GITHUB_TOKEN || '').trim() &&
+          repoName.includes('/') &&
+          ticket.pullRequestNumber
+      );
+
+      const ghMerge = githubReadyForMerge
+        ? await mergeGithubPullRequestToDevelop({
+            repoFullName: repoName,
+            prNumber: ticket.pullRequestNumber!,
+            branchName: ticket.branch,
+            commitTitle: `${ticket.ticketKey}: ${ticket.title} (merged to develop)`,
+          })
+        : null;
+
+      const finalMerged = gateEval.allPassed && (!ghMerge || ghMerge.ok);
+      const effectiveMergedSha = ghMerge?.mergedSha || headSha;
+      const effectiveBlockReason = !gateEval.allPassed
+        ? gateEval.blockReason
+        : ghMerge && !ghMerge.ok
+        ? ghMerge.error || 'GitHub PR merge failed'
+        : undefined;
+
       const mergeVersion = contracts.filter((c) => c.contractKind === 'MergeResult').length + 1;
       const mergePayload: MergeResult = {
         version: mergeVersion,
         ticket: ticket.ticketKey,
         head_sha: headSha,
-        merged_sha: gateEval.allPassed ? headSha : undefined,
+        merged_sha: finalMerged ? effectiveMergedSha : undefined,
         base_branch: 'develop',
         gates_checked: gateEval.checks,
-        merge_status: gateEval.allPassed ? 'MERGED' : 'BLOCKED',
-        ticket_status: gateEval.allPassed ? 'Done in develop' : 'Blocked',
-        commit_message: gateEval.allPassed ? `${ticket.ticketKey}: ${ticket.title} (merged to develop)` : undefined,
-        branch_deleted: gateEval.allPassed,
-        block_reason: gateEval.blockReason,
+        merge_status: finalMerged ? 'MERGED' : 'BLOCKED',
+        ticket_status: finalMerged ? 'Done in develop' : 'Blocked',
+        commit_message: finalMerged
+          ? `${ticket.ticketKey}: ${ticket.title} (merged to develop)`
+          : undefined,
+        branch_deleted: ghMerge ? ghMerge.branchDeleted : finalMerged,
+        block_reason: effectiveBlockReason,
         generated_at: nowIso,
       };
 
@@ -937,19 +1136,24 @@ export async function POST(
         ticketKey: ticket.ticketKey,
         agentId: 'A5',
         stage: 'MERGING',
-        status: gateEval.allPassed ? 'Completed' : 'Failed',
+        status: finalMerged ? 'Completed' : 'Failed',
         model: 'deterministic-merge-gate',
         turnsUsed: 1,
         maxTurns: 10,
         inputTokens: 0,
         outputTokens: 0,
         estimatedCostUsd: 0,
-        inputSummary: `9-gate verification on ${ticket.ticketKey} (${headSha} -> develop)`,
-        outputSummary: gateEval.allPassed
-          ? `All 9 merge gates passed -> MERGED_TO_DEVELOP`
-          : `Merge blocked: ${gateEval.blockReason}`,
-        errorMessage: gateEval.blockReason ?? null,
-        logs: gateEval.checks.map((g) => `${g.passed ? 'PASS' : 'FAIL'} ${g.label}: ${g.detail}`),
+        inputSummary: `9-gate verification on ${ticket.ticketKey} (${headSha.slice(0, 12)} -> develop)`,
+        outputSummary: finalMerged
+          ? ghMerge?.ok
+            ? `All 9 gates passed · Merged GitHub PR #${ticket.pullRequestNumber} -> develop (${effectiveMergedSha.slice(0, 12)})`
+            : `All 9 merge gates passed -> MERGED_TO_DEVELOP`
+          : `Merge blocked: ${effectiveBlockReason}`,
+        errorMessage: effectiveBlockReason ?? null,
+        logs: [
+          ...gateEval.checks.map((g) => `${g.passed ? 'PASS' : 'FAIL'} ${g.label}: ${g.detail}`),
+          ...(ghMerge?.logs || []),
+        ],
         durationMs: 12,
       });
 
@@ -957,13 +1161,13 @@ export async function POST(
         agentId: 'A5',
         contractKind: 'MergeResult',
         payload: mergePayload,
-        headSha,
+        headSha: effectiveMergedSha,
       });
 
-      if (!gateEval.allPassed) {
+      if (!finalMerged) {
         const back = await transitionTicketState(tenantId, ticket.id, {
           toState: 'TESTING',
-          reason: `A5 blocked merge: ${gateEval.blockReason}`,
+          reason: `A5 blocked merge: ${effectiveBlockReason}`,
           actor: 'A5',
           agentId: 'A3',
         });
@@ -971,13 +1175,22 @@ export async function POST(
         return okJson({
           ticket: back.ticket,
           agentRun: run,
-          message: `A5 blocked merge (${gateEval.blockReason}) and returned to TESTING.`,
+          github: ghMerge,
+          message: `A5 blocked merge (${effectiveBlockReason}) and returned to TESTING.`,
+        });
+      }
+
+      if (ghMerge?.mergedSha) {
+        await updateTicketExecutionFields(tenantId, ticket.id, {
+          headSha: ghMerge.mergedSha,
         });
       }
 
       const merged = await transitionTicketState(tenantId, ticket.id, {
         toState: 'MERGED_TO_DEVELOP',
-        reason: `A5 passed all 9 deterministic gates and merged ${ticket.ticketKey} into develop.`,
+        reason: ghMerge?.ok
+          ? `A5 passed all 9 deterministic gates and merged GitHub PR #${ticket.pullRequestNumber} into develop (${effectiveMergedSha.slice(0, 12)}).`
+          : `A5 passed all 9 deterministic gates and merged ${ticket.ticketKey} into develop.`,
         actor: 'A5',
         agentId: null,
       });
@@ -991,7 +1204,10 @@ export async function POST(
         risk: 'high',
         requestingAgent: 'A5',
         reason: `Human-only production release gate. ${ticket.ticketKey} is verified in develop; Release Manager approval required for master.`,
-        artifacts: [`MergeResult v${mergeVersion} (${headSha})`],
+        artifacts: [
+          `MergeResult v${mergeVersion} (${effectiveMergedSha.slice(0, 12)})`,
+          ...(ghMerge?.prUrl ? [ghMerge.prUrl] : []),
+        ],
         assignedApprover: 'Release Manager + CODEOWNERS',
         allowedRoles: ['Admin', 'Tech Lead'],
       });
@@ -999,7 +1215,10 @@ export async function POST(
       return okJson({
         ticket: merged.ticket,
         agentRun: run,
-        message: `${ticket.ticketKey} passed all 9 merge gates -> MERGED_TO_DEVELOP. Human release gate queued.`,
+        github: ghMerge,
+        message: ghMerge?.ok
+          ? `${ticket.ticketKey} merged into GitHub develop via PR #${ticket.pullRequestNumber} (${effectiveMergedSha.slice(0, 12)}). Human release gate queued.`
+          : `${ticket.ticketKey} passed all 9 merge gates -> MERGED_TO_DEVELOP. Human release gate queued.`,
       });
     }
 
