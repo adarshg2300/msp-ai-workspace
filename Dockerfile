@@ -24,7 +24,17 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ARG NEXT_PUBLIC_DEFAULT_APP_MODE=prod
 ENV NEXT_PUBLIC_DEFAULT_APP_MODE=$NEXT_PUBLIC_DEFAULT_APP_MODE
 ENV BACKEND_URL=http://127.0.0.1:4000
-RUN npm --prefix backend run build && npm --prefix frontend run build
+RUN npm --prefix backend run build && npm --prefix frontend run build \
+ && if [ -f /app/frontend/.next/standalone/frontend/server.js ]; then \
+      TARGET_DIR=/app/frontend/.next/standalone/frontend; \
+    else \
+      TARGET_DIR=/app/frontend/.next/standalone; \
+    fi \
+ && mkdir -p "$TARGET_DIR/.next" \
+ && rm -rf "$TARGET_DIR/.next/static" \
+ && cp -r /app/frontend/.next/static "$TARGET_DIR/.next/static" \
+ && ( [ -d /app/frontend/public ] && cp -r /app/frontend/public "$TARGET_DIR/public" || true ) \
+ && ls -la "$TARGET_DIR/.next/static/css"
 
 FROM node:20-alpine AS runner
 WORKDIR /app
@@ -43,7 +53,6 @@ COPY --from=builder --chown=nextjs:nodejs /app/backend/dist ./backend/dist
 COPY --from=builder --chown=nextjs:nodejs /app/backend/db ./backend/db
 COPY --from=builder --chown=nextjs:nodejs /app/backend/scripts ./backend/scripts
 COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/standalone ./frontend-server
-COPY --from=builder --chown=nextjs:nodejs /app/frontend/.next/static ./frontend-server/frontend/.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/scripts/docker-entrypoint.sh ./docker-entrypoint.sh
 RUN chmod +x /app/docker-entrypoint.sh
 
