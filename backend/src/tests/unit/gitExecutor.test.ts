@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  applyFilePatches,
   buildDeterministicCommentEdit,
   executeGithubBranchCommitAndPr,
   findMatchingRepoFiles,
   mergeGithubPullRequestToDevelop,
+  selectCompactRepoTree,
 } from '@/server/github/gitExecutor';
 
 describe('GitHub Real Execution Service (gitExecutor)', () => {
@@ -270,5 +272,74 @@ describe('GitHub Real Execution Service (gitExecutor)', () => {
       if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
       else process.env.GITHUB_TOKEN = prevToken;
     }
+  });
+
+  it('discovers exact repo files from plain-English QA descriptions without file paths and respects A1 priorityPaths', () => {
+    const repoFiles = [
+      'node_modules/react/index.js',
+      'public/logo.png',
+      '.env.local',
+      'src/features/checkout/CouponCalculator.ts',
+      'src/features/checkout/CheckoutSummary.tsx',
+      'src/features/auth/LoginForm.tsx',
+      'src/server/billing/invoicePdf.ts',
+      'README.md',
+    ];
+
+    const compact = selectCompactRepoTree(repoFiles, 20);
+    expect(compact).not.toContain('node_modules/react/index.js');
+    expect(compact).not.toContain('public/logo.png');
+    expect(compact).not.toContain('.env.local');
+    expect(compact[0]).toMatch(/^src\//);
+
+    // QA writes plain English with NO file path at all
+    const qaMatches = findMatchingRepoFiles(
+      repoFiles,
+      'Checkout coupon discount not applying on summary total',
+      3
+    );
+    expect(qaMatches).toContain('src/features/checkout/CouponCalculator.ts');
+    expect(qaMatches).toContain('src/features/checkout/CheckoutSummary.tsx');
+
+    // A1 explicit priorityPaths always rank #1
+    const prioritized = findMatchingRepoFiles(
+      repoFiles,
+      'Fix login validation',
+      2,
+      ['src/server/billing/invoicePdf.ts']
+    );
+    expect(prioritized[0]).toBe('src/server/billing/invoicePdf.ts');
+  });
+
+  it('applies targeted search/replace patches accurately without truncating untouched lines', () => {
+    const largeFile = [
+      'export function header() { return "keep-me-1"; }',
+      'export function applyCoupon(total: number, pct: number) {',
+      '  if (pct <= 0) return total;',
+      '  return total;',
+      '}',
+      'export function footer() { return "keep-me-2"; }',
+    ].join('\n');
+
+    const res = applyFilePatches(largeFile, [
+      {
+        search: '  if (pct <= 0) return total;\n  return total;',
+        replace: '  if (pct <= 0) return total;\n  return Number((total * (1 - pct / 100)).toFixed(2));',
+      },
+    ]);
+
+    expect(res.ok).toBe(true);
+    expect(res.appliedCount).toBe(1);
+    expect(res.content).toContain('return "keep-me-1"');
+    expect(res.content).toContain('return Number((total * (1 - pct / 100)).toFixed(2));');
+    expect(res.content).toContain('return "keep-me-2"');
+
+    // Non-matching patch fails cleanly without corrupting the file
+    const bad = applyFilePatches(largeFile, [
+      { search: 'nonExistentFunction()', replace: 'broken()' },
+    ]);
+    expect(bad.ok).toBe(false);
+    expect(bad.failedPatches.length).toBe(1);
+    expect(bad.content).toBe(largeFile);
   });
 });

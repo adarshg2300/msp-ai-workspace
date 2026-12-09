@@ -139,13 +139,10 @@ test.describe('MSP AI WORKSPACE — End-to-End Acceptance Suite', () => {
       await expect(page.getByTestId('demo-mode-banner')).toBeVisible();
     }
 
-    // Verify 4-step Task Creation Wizard
+    // Verify 1-screen QA Quick Create Task form
     await page.goto('/tasks/new');
     await page.getByTestId('wizard-title-input').fill('Add retry telemetry counter for checkout');
     await page.getByTestId('wizard-description-input').fill('Emit an OpenTelemetry counter whenever payment authorization retries execute.');
-    await page.getByTestId('wizard-next-btn').click();
-    await page.getByTestId('wizard-next-btn').click();
-    await page.getByTestId('wizard-next-btn').click();
     await page.getByTestId('wizard-submit-btn').click();
 
     await expect(page).toHaveURL(/\/workflow/);
@@ -244,10 +241,7 @@ test.describe('MSP AI WORKSPACE — End-to-End Acceptance Suite', () => {
     await page.goto('/tasks/new');
     await page.getByTestId('wizard-title-input').fill('Show confirmation popup on Demo to Prod switch');
     await page.getByTestId('wizard-description-input').fill('Display a centered confirmation modal whenever a user switches from Demo mode to Prod mode.');
-    await page.getByTestId('wizard-next-btn').click();
-    await page.getByTestId('wizard-next-btn').click();
     await expect(page.getByTestId('wizard-autostart-checkbox')).toBeChecked();
-    await page.getByTestId('wizard-next-btn').click();
     await page.getByTestId('wizard-submit-btn').click();
 
     await expect(page).toHaveURL(/\/workflow/);

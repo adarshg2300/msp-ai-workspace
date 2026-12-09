@@ -62,9 +62,9 @@ export function validateCreateTaskInput(
   }
 
   if (!description) {
-    errors.description = 'Detailed task description is required.';
-  } else if (description.length < 15) {
-    errors.description = 'Description must be at least 15 characters so A1 Requirement Agent has context.';
+    errors.description = 'Task description is required.';
+  } else if (description.length < 10) {
+    errors.description = 'Description must be at least 10 characters so Agent A1 understands the task.';
   } else if (description.length > MAX_DESCRIPTION_LENGTH) {
     errors.description = `Description exceeds maximum allowed length of ${MAX_DESCRIPTION_LENGTH} characters (currently ${description.length}).`;
   }

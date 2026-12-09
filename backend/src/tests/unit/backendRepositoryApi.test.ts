@@ -542,4 +542,44 @@ describe('Production Backend REST API (Tickets, Projects, Transitions, Contracts
     expect(shopTicket.repositoryName).toBe('my-org/shop-backend');
     expect(shopTicket.ticketKey).toMatch(/^SHOP-/);
   });
+
+  it('enforces per-ticket budget cap with audit event tracking before running another agent step', async () => {
+    const { recordAgentRun } = await import('@/server/repositories/mspRepository');
+
+    // Spend $1.60 on MSP-1001 (default perTicketLimitUsd is $1.50)
+    await recordAgentRun('tenant-msp-default', {
+      ticketId: 'tkt-msp-1001',
+      ticketKey: 'MSP-1001',
+      agentId: 'A2',
+      stage: 'DEVELOPING',
+      status: 'Completed',
+      model: 'anthropic:claude-3-5-sonnet-latest',
+      turnsUsed: 1,
+      maxTurns: 40,
+      inputTokens: 50000,
+      outputTokens: 100000,
+      estimatedCostUsd: 1.6,
+      inputSummary: 'Simulated heavy run',
+      outputSummary: 'Reached per-ticket limit',
+      logs: ['Simulated budget spend'],
+      durationMs: 500,
+    });
+
+    const stepRes = await postProdStep(
+      new Request('http://localhost:4000/api/prod/tickets/MSP-1001/step', { method: 'POST' }),
+      { params: { id: 'MSP-1001' } }
+    );
+    expect(stepRes.status).toBe(409);
+    const stepJson = await stepRes.json();
+    expect(stepJson.error.code).toBe('TICKET_BUDGET_LIMIT_REACHED');
+
+    // Audit log records the BudgetGuard BLOCKED event so tracking is never missed
+    const auditRes = await getAudit(new Request('http://localhost:4000/api/audit'));
+    const auditJson = await auditRes.json();
+    const blocked = auditJson.data.events.find(
+      (e: { agentId?: string; level?: string; ticketKey?: string }) =>
+        e.agentId === 'BudgetGuard' && e.level === 'BLOCKED' && e.ticketKey === 'MSP-1001'
+    );
+    expect(blocked).toBeTruthy();
+  });
 });

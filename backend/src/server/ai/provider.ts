@@ -8,6 +8,7 @@ export interface AiCompletionRequest {
   systemPrompt: string;
   userPrompt: string;
   maxOutputTokens?: number;
+  providerOverride?: AiProviderKind | 'inherit';
 }
 
 export interface AiCompletionResponse {
@@ -19,7 +20,10 @@ export interface AiCompletionResponse {
   estimatedCostUsd: number;
 }
 
-export function getActiveAiProvider(): AiProviderKind {
+export function getActiveAiProvider(override?: AiProviderKind | 'inherit'): AiProviderKind {
+  if (override && override !== 'inherit') {
+    return override;
+  }
   const raw = (process.env.AI_PROVIDER || 'none').trim().toLowerCase();
   if (raw === 'gemini' || raw === 'groq' || raw === 'anthropic') {
     return raw;
@@ -52,7 +56,7 @@ export function selectOptimizedModel(provider: AiProviderKind, agentId: AgentId,
 export async function runCostOptimizedCompletion(
   req: AiCompletionRequest
 ): Promise<AiCompletionResponse> {
-  const provider = getActiveAiProvider();
+  const provider = getActiveAiProvider(req.providerOverride);
   const model = selectOptimizedModel(provider, req.agentId, req.risk);
   const maxTokens = Math.min(req.maxOutputTokens ?? 1200, 4096);
 

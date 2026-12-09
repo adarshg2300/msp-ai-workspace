@@ -17,8 +17,10 @@ import {
   getActiveAiProvider,
   runCostOptimizedCompletion,
   selectOptimizedModel,
+  type AiProviderKind,
 } from '@/server/ai/provider';
 import {
+  applyFilePatches,
   buildDeterministicCommentEdit,
   computeLineDiff,
   executeGithubBranchCommitAndPr,
@@ -27,6 +29,8 @@ import {
   isSafeRepoPath,
   listRepoFiles,
   mergeGithubPullRequestToDevelop,
+  selectCompactRepoTree,
+  type FilePatchOp,
   type PlannedFileEdit,
   type RepoFileContent,
 } from '@/server/github/gitExecutor';
@@ -42,6 +46,7 @@ import {
   storeValidatedContract,
   transitionTicketState,
   updateTicketExecutionFields,
+  type DbContractRecord,
 } from '@/server/repositories/mspRepository';
 
 function slugify(text: string): string {
@@ -64,6 +69,46 @@ function tryExtractJson(raw: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function buildImplementationDiffContext(
+  contracts: DbContractRecord[],
+  maxChars = 6000
+): { summary: string; filePaths: string[] } {
+  const latestImplContract = [...contracts]
+    .reverse()
+    .find((c) => c.contractKind === 'ImplementationReport');
+  const impl = latestImplContract?.payload as ImplementationReport | undefined;
+  if (!impl) {
+    return { summary: 'No implementation diff recorded yet.', filePaths: [] };
+  }
+
+  const filePaths = (impl.files_changed || []).map((f) => f.path);
+  const totalLinesChanged = (impl.files_changed || []).reduce(
+    (sum, f) => sum + (f.added_lines || 0) + (f.removed_lines || 0),
+    0
+  );
+  const sections: string[] = [
+    `Branch: ${impl.branch} -> ${impl.pull_request?.base_branch || 'develop'} (SHA: ${impl.head_sha})`,
+    `PR Title: ${impl.pull_request?.title || 'N/A'}`,
+    `Tests Written: ${(impl.tests_written || []).join(', ') || 'None'}`,
+    `Diff Budget: ${filePaths.length}/${impl.diff_budget?.files_limit ?? 25} files, ${totalLinesChanged}/${impl.diff_budget?.lines_limit ?? 800} lines (within_budget=${String(impl.diff_budget?.within_budget ?? true)})`,
+  ];
+
+  let usedChars = sections.join('\n').length;
+  for (const fc of impl.files_changed || []) {
+    const header = `\n--- ${fc.path} (${fc.status}, +${fc.added_lines}/-${fc.removed_lines}) ---\n`;
+    const remaining = maxChars - usedChars - header.length;
+    if (remaining <= 120) break;
+    const preview = (fc.diff_preview || '(no diff preview)').slice(0, remaining);
+    sections.push(header + preview);
+    usedChars += header.length + preview.length;
+  }
+
+  return {
+    summary: sections.join('\n'),
+    filePaths,
+  };
 }
 
 async function fetchRealGithubBranchSha(
@@ -101,6 +146,7 @@ async function runLiveAgent(params: {
   systemPrompt: string;
   userPrompt: string;
   maxOutputTokens?: number;
+  providerOverride?: AiProviderKind | 'inherit';
 }): Promise<{
   provider: string;
   model: string;
@@ -112,7 +158,7 @@ async function runLiveAgent(params: {
   error?: string;
 }> {
   const start = Date.now();
-  const provider = getActiveAiProvider();
+  const provider = getActiveAiProvider(params.providerOverride);
   const model = selectOptimizedModel(provider, params.agentId, params.risk);
   try {
     const res = await runCostOptimizedCompletion({
@@ -121,6 +167,7 @@ async function runLiveAgent(params: {
       systemPrompt: params.systemPrompt,
       userPrompt: params.userPrompt,
       maxOutputTokens: params.maxOutputTokens ?? 1200,
+      providerOverride: params.providerOverride,
     });
     return {
       ...res,
@@ -188,7 +235,26 @@ export async function POST(
     }
 
     const { ticket, contracts, approvals } = detail;
+
+    // Enforce per-ticket budget cap so no single ticket can silently consume excess cost
+    if (
+      budget.budgetHardStop &&
+      budget.perTicketLimitUsd > 0 &&
+      ticket.estimatedCostUsd >= budget.perTicketLimitUsd
+    ) {
+      const capMsg = `Per-ticket AI budget limit ($${budget.perTicketLimitUsd.toFixed(2)}) reached for ${ticket.ticketKey} ($${ticket.estimatedCostUsd.toFixed(4)} spent).`;
+      await logActivityEvent(tenantId, {
+        ticketId: ticket.id,
+        ticketKey: ticket.ticketKey,
+        agentId: 'BudgetGuard',
+        level: 'BLOCKED',
+        summary: capMsg,
+      });
+      return errorJson('TICKET_BUDGET_LIMIT_REACHED', capMsg, 409);
+    }
+
     const project = projects.find((p) => p.id === ticket.projectId) ?? projects[0];
+    const projectAiProvider = project?.integrationConfig?.aiProvider ?? 'inherit';
     const projectWorkingBranch =
       project?.integrationConfig?.workingBranch?.trim() ||
       project?.repositories[0]?.defaultBranch?.trim() ||
@@ -334,18 +400,52 @@ export async function POST(
         return okJson({ ticket: esc.ticket, message: reason });
       }
 
+      const githubTokenConfiguredForA1 = Boolean(
+        (process.env.GITHUB_TOKEN || '').trim() && repoName.includes('/')
+      );
+      const a1RepoFiles = githubTokenConfiguredForA1
+        ? await listRepoFiles(repoName, targetBranch)
+        : [];
+      const compactRepoTree = selectCompactRepoTree(a1RepoFiles, 180);
+      const keywordMatchedCandidates = findMatchingRepoFiles(
+        a1RepoFiles,
+        [ticket.title, ticket.description, ticket.expectedBehaviour, ...(ticket.relevantModules || [])]
+          .filter(Boolean)
+          .join('\n'),
+        6
+      );
+
       const aiRes = await runLiveAgent({
         agentId: 'A1',
         risk: ticket.risk,
+        providerOverride: projectAiProvider,
+        maxOutputTokens: 1400,
         systemPrompt: [
           'You are Agent A1 (Requirement Analysis Agent) in an autonomous software delivery pipeline.',
+          'QA engineers write tickets in plain English WITHOUT knowing file paths. Your job is to inspect the Repository Files list below and choose the EXACT real file path(s) in `affected_paths` that must be modified or created.',
+          `Target working branch is "${targetBranch}" ONLY (protected master branch "${protectedBranch}" is strictly forbidden).`,
           'Respond strictly with a JSON object containing keys: summary (string), clarity_score (0..1 number), risk ("low"|"medium"|"high"), acceptance_criteria (array of {id,given,when,then}), affected_paths (array of {path,module,reason}), implementation_outline (array of strings), test_plan (array of strings), out_of_scope (array of strings).',
           claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
           businessRules ? `Business Rules:\n${businessRules}` : '',
         ]
           .filter(Boolean)
           .join('\n\n'),
-        userPrompt: `Ticket: ${ticket.ticketKey}\nTitle: ${ticket.title}\nDescription: ${ticket.description}\nExpected Behaviour: ${ticket.expectedBehaviour || 'Not specified'}\nRaw Acceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}\nModules: ${JSON.stringify(ticket.relevantModules)}`,
+        userPrompt: [
+          `Ticket: ${ticket.ticketKey}`,
+          `Title: ${ticket.title}`,
+          `Description: ${ticket.description}`,
+          `Expected Behaviour: ${ticket.expectedBehaviour || 'Not specified'}`,
+          `Raw Acceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}`,
+          `Modules Hint: ${JSON.stringify(ticket.relevantModules)}`,
+          keywordMatchedCandidates.length > 0
+            ? `Top Candidate Repo Files (auto-matched from QA keywords):\n${keywordMatchedCandidates.map((p) => `- ${p}`).join('\n')}`
+            : '',
+          compactRepoTree.length > 0
+            ? `Repository Files (${repoName}@${targetBranch}, showing ${compactRepoTree.length}/${a1RepoFiles.length}):\n${compactRepoTree.join('\n')}`
+            : `Repository: ${repoName || project?.name || 'workspace'} (file tree unavailable — infer clean standard paths).`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
       });
 
       const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
@@ -368,23 +468,37 @@ export async function POST(
         : [
             {
               id: 'AC1',
-              given: `Repository ${repoName || project?.name || 'workspace'} is on develop`,
+              given: `Repository ${repoName || project?.name || 'workspace'} is on ${targetBranch}`,
               when: `changes for ${ticket.ticketKey} are executed`,
               then: ticket.expectedBehaviour || ticket.title,
             },
           ];
 
-      const rawAffected = Array.isArray(parsed?.affected_paths) && parsed.affected_paths.length > 0
-        ? (parsed.affected_paths as Array<Record<string, unknown>>).map((a) => ({
-            path: String(a.path || 'src/'),
-            module: String(a.module || ticket.relevantModules[0] || 'core'),
-            reason: String(a.reason || 'Scoped by A1 requirement analysis'),
-          }))
-        : (ticket.relevantModules.length > 0 ? ticket.relevantModules : ['core']).map((m) => ({
-            path: m,
-            module: m,
-            reason: `Module referenced by ${ticket.ticketKey}`,
-          }));
+      const parsedAffected =
+        Array.isArray(parsed?.affected_paths) && parsed.affected_paths.length > 0
+          ? (parsed.affected_paths as Array<Record<string, unknown>>)
+              .map((a) => ({
+                path: String(a.path || '').trim().replace(/^\/+/, ''),
+                module: String(a.module || ticket.relevantModules[0] || 'core'),
+                reason: String(a.reason || 'Scoped by A1 requirement analysis'),
+              }))
+              .filter((a) => Boolean(a.path) && isSafeRepoPath(a.path))
+          : [];
+
+      const rawAffected =
+        parsedAffected.length > 0
+          ? parsedAffected
+          : keywordMatchedCandidates.length > 0
+          ? keywordMatchedCandidates.slice(0, 4).map((p) => ({
+              path: p,
+              module: p.split('/')[0] || 'core',
+              reason: `Auto-discovered from repository tree for QA ticket ${ticket.ticketKey}`,
+            }))
+          : (ticket.relevantModules.length > 0 ? ticket.relevantModules : ['core']).map((m) => ({
+              path: m,
+              module: m,
+              reason: `Module referenced by ${ticket.ticketKey}`,
+            }));
 
       const clarityScore =
         typeof parsed?.clarity_score === 'number' && parsed.clarity_score >= 0 && parsed.clarity_score <= 1
@@ -406,11 +520,13 @@ export async function POST(
           (aiRes.text && !aiRes.error ? aiRes.text.slice(0, 600) : `${ticket.title}: ${ticket.description}`),
         acceptance_criteria: rawAcs,
         affected: rawAffected,
-        business_rules_checked: businessRules ? [businessRules.slice(0, 200)] : ['develop-only target branch verified'],
+        business_rules_checked: businessRules
+          ? [businessRules.slice(0, 200)]
+          : [`${targetBranch}-only target branch verified (${protectedBranch} protected)`],
         implementation_outline:
           Array.isArray(parsed?.implementation_outline) && parsed.implementation_outline.length > 0
             ? parsed.implementation_outline.map(String)
-            : [`Implement ${ticket.title} targeting develop branch.`],
+            : [`Implement ${ticket.title} targeting ${targetBranch} branch.`],
         test_plan:
           Array.isArray(parsed?.test_plan) && parsed.test_plan.length > 0
             ? parsed.test_plan.map(String)
@@ -418,7 +534,7 @@ export async function POST(
         out_of_scope:
           Array.isArray(parsed?.out_of_scope) && parsed.out_of_scope.length > 0
             ? parsed.out_of_scope.map(String)
-            : ['Direct merges to master/main branch'],
+            : [`Direct merges to ${protectedBranch}/master/main branch`],
         open_questions: [],
         generated_at: nowIso,
       };
@@ -438,10 +554,12 @@ export async function POST(
         inputSummary: `${ticket.ticketKey} (${ticket.title})`,
         outputSummary: aiRes.error
           ? `AI provider fallback: ${aiRes.error.slice(0, 180)}`
-          : `RequirementSpec v${specVersion} generated (clarity ${clarityScore}) via ${aiRes.provider}:${aiRes.model}`,
+          : `RequirementSpec v${specVersion} generated (${rawAffected.length} target file(s), clarity ${clarityScore}) via ${aiRes.provider}:${aiRes.model}`,
         errorMessage: aiRes.error ?? null,
         logs: [
-          `Provider: ${aiRes.provider} (${aiRes.model})`,
+          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)}`,
+          `Repo Tree Scanned: ${a1RepoFiles.length} total / ${compactRepoTree.length} sent to A1`,
+          `Discovered Target Paths: ${rawAffected.map((a) => a.path).join(', ')}`,
           `Tokens: ${aiRes.inputTokens} in / ${aiRes.outputTokens} out · Duration: ${aiRes.durationMs}ms`,
           ...(aiRes.error ? [`Warning: ${aiRes.error}`] : ['Validated RequirementSpec JSONB stored in PostgreSQL']),
         ],
@@ -520,22 +638,49 @@ export async function POST(
       const githubTokenConfigured = Boolean((process.env.GITHUB_TOKEN || '').trim() && repoName.includes('/'));
 
       // 7a. Inspect real repository tree on `targetBranch` and fetch candidate target file(s)
+      const a1PriorityPaths = (latestSpec?.affected || [])
+        .map((a) => a.path)
+        .filter((p) => Boolean(p) && isSafeRepoPath(p));
       const searchHintText = [
         ticket.title,
         ticket.description,
         ticket.expectedBehaviour,
         ...(ticket.relevantModules || []),
-        ...(latestSpec?.affected?.map((a) => a.path) || []),
+        ...a1PriorityPaths,
       ]
         .filter(Boolean)
         .join('\n');
 
       const repoFiles = githubTokenConfigured ? await listRepoFiles(repoName, targetBranch) : [];
-      const matchedPaths = findMatchingRepoFiles(repoFiles, searchHintText, 3);
+      const compactA2Tree = selectCompactRepoTree(repoFiles, 120);
+      const matchedPaths = findMatchingRepoFiles(repoFiles, searchHintText, 4, a1PriorityPaths);
       const fetchedFiles: RepoFileContent[] = [];
       for (const p of matchedPaths) {
         const fc = await fetchRepoFileContent(repoName, p, targetBranch);
         if (fc) fetchedFiles.push(fc);
+      }
+
+      // Include previous review/test remediation feedback if this is a retry loop
+      const latestReview = [...contracts]
+        .reverse()
+        .find((c) => c.contractKind === 'ReviewReport')?.payload as ReviewReport | undefined;
+      const latestTest = [...contracts]
+        .reverse()
+        .find((c) => c.contractKind === 'TestReport')?.payload as TestReport | undefined;
+      const remediationNotes: string[] = [];
+      if (latestReview?.verdict === 'REQUEST_CHANGES') {
+        remediationNotes.push(
+          `Previous A4 Review requested changes (${latestReview.sast_summary}): ${latestReview.findings
+            .map((f) => `[${f.severity}] ${f.file}:${f.line} ${f.issue}${f.fix_hint ? ` -> ${f.fix_hint}` : ''}`)
+            .join(' | ')}`
+        );
+      }
+      if (latestTest?.verdict === 'FAIL') {
+        remediationNotes.push(
+          `Previous A3 Test verification failed (${latestTest.regression_check}): ${latestTest.failures
+            .map((f) => `${f.test} (${f.file}): ${f.error}${f.suggested_fix ? ` -> ${f.suggested_fix}` : ''}`)
+            .join(' | ')}`
+        );
       }
 
       const fileContextBlock =
@@ -543,21 +688,26 @@ export async function POST(
           ? fetchedFiles
               .map(
                 (f) =>
-                  `--- FILE: ${f.path} ---\n${f.content.slice(0, 8000)}\n--- END FILE: ${f.path} ---`
+                  `--- FILE: ${f.path} (${f.content.split('\n').length} lines) ---\n${f.content.slice(0, 16000)}\n--- END FILE: ${f.path} ---`
               )
               .join('\n\n')
-          : 'No existing file content matched automatically; specify exact repo paths to create or modify.';
+          : 'No existing file content matched automatically; use the Repository Files list below to specify exact repo paths to create or modify.';
 
       const aiRes = await runLiveAgent({
         agentId: 'A2',
         risk: ticket.risk,
-        maxOutputTokens: 3000,
+        providerOverride: projectAiProvider,
+        maxOutputTokens: 3200,
         systemPrompt: [
           `You are Agent A2 (Development Agent). Target branch is "${targetBranch}" ONLY (never "${protectedBranch}"/master/main).`,
           'Return strictly valid JSON with keys:',
-          '{ "implementation_summary": string, "edits": [{ "path": string, "action": "modify"|"create", "content": string, "summary": string }], "tests_written": string[] }.',
-          'For each entry in "edits", "content" MUST be the complete updated file content ready to commit directly to GitHub.',
+          '{ "implementation_summary": string, "edits": [{ "path": string, "action": "modify"|"create", "patches"?: [{ "search": string, "replace": string }], "content"?: string, "summary": string }], "tests_written": string[] }.',
+          'IMPORTANT (Accuracy & Cost Optimization):',
+          '- For existing files ("action": "modify"), PREFER "patches": [{ "search": "<exact verbatim lines from the file>", "replace": "<updated lines>" }] so large files are NEVER truncated and untouched logic stays intact.',
+          '- For brand-new files ("action": "create"), provide full file text in "content".',
+          '- Make minimal, accurate edits that strictly fulfill the QA ticket and Acceptance Criteria.',
           claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
+          businessRules ? `Business Rules:\n${businessRules}` : '',
         ]
           .filter(Boolean)
           .join('\n\n'),
@@ -570,9 +720,15 @@ export async function POST(
           latestSpec?.acceptance_criteria?.length
             ? `Acceptance Criteria:\n${latestSpec.acceptance_criteria.map((ac) => `- ${ac.id}: GIVEN ${ac.given} WHEN ${ac.when} THEN ${ac.then}`).join('\n')}`
             : '',
+          remediationNotes.length > 0
+            ? `Remediation Feedback from Previous Loop (MUST FIX):\n${remediationNotes.join('\n')}`
+            : '',
           `Feature Branch: ${requestedBranch} -> Target Branch: ${targetBranch} (Protected Master: ${protectedBranch})`,
           `Repository: ${repoName}`,
           `Matched Repo Files:\n${fileContextBlock}`,
+          compactA2Tree.length > 0
+            ? `Repository File Tree Reference (${compactA2Tree.length} files):\n${compactA2Tree.join('\n')}`
+            : '',
         ]
           .filter(Boolean)
           .join('\n\n'),
@@ -580,23 +736,55 @@ export async function POST(
 
       const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
       const plannedEdits: PlannedFileEdit[] = [];
+      const editModeNotes: string[] = [];
 
-      // 7b. Prefer AI-generated full-file edits if valid
+      // 7b. Apply AI-generated targeted patches (preferred) or full-file content edits
       if (Array.isArray(parsed?.edits) && parsed.edits.length > 0) {
         for (const rawEdit of parsed.edits as Array<Record<string, unknown>>) {
           const editPath = String(rawEdit.path || '').trim().replace(/^\/+/, '');
-          const newContent = typeof rawEdit.content === 'string' ? rawEdit.content : '';
-          if (!editPath || !newContent.trim() || !isSafeRepoPath(editPath)) continue;
+          if (!editPath || !isSafeRepoPath(editPath)) continue;
+
           const existing =
             fetchedFiles.find((f) => f.path === editPath) ||
             (githubTokenConfigured ? await fetchRepoFileContent(repoName, editPath, targetBranch) : null);
-          plannedEdits.push({
-            path: editPath,
-            action: existing ? 'modify' : 'create',
-            oldContent: existing?.content || '',
-            newContent,
-            summary: String(rawEdit.summary || ticket.title),
-          });
+
+          const rawPatches = Array.isArray(rawEdit.patches)
+            ? (rawEdit.patches as Array<Record<string, unknown>>)
+                .filter((p) => typeof p?.search === 'string' && typeof p?.replace === 'string')
+                .map((p): FilePatchOp => ({ search: String(p.search), replace: String(p.replace) }))
+            : [];
+          const fullContent = typeof rawEdit.content === 'string' ? rawEdit.content : '';
+
+          if (existing && rawPatches.length > 0) {
+            const patchRes = applyFilePatches(existing.content, rawPatches);
+            if (patchRes.ok && patchRes.content !== existing.content) {
+              plannedEdits.push({
+                path: editPath,
+                action: 'modify',
+                oldContent: existing.content,
+                newContent: patchRes.content,
+                summary: String(rawEdit.summary || ticket.title),
+              });
+              editModeNotes.push(`${editPath}: patch-mode (${patchRes.appliedCount} patch(es) applied)`);
+              continue;
+            }
+            if (patchRes.failedPatches.length > 0) {
+              editModeNotes.push(
+                `${editPath}: patch fallback (${patchRes.failedPatches.join('; ').slice(0, 120)})`
+              );
+            }
+          }
+
+          if (fullContent.trim()) {
+            plannedEdits.push({
+              path: editPath,
+              action: existing ? 'modify' : 'create',
+              oldContent: existing?.content || '',
+              newContent: fullContent,
+              summary: String(rawEdit.summary || ticket.title),
+            });
+            editModeNotes.push(`${editPath}: ${existing ? 'full-file modify' : 'create'}`);
+          }
         }
       }
 
@@ -608,6 +796,7 @@ export async function POST(
         );
         if (deterministic) {
           plannedEdits.push(deterministic);
+          editModeNotes.push(`${fetchedFiles[0].path}: deterministic-fallback`);
         }
       }
 
@@ -828,9 +1017,10 @@ export async function POST(
           `Branch: ${finalBranch} -> ${targetBranch} (protected master: ${protectedBranch})`,
           `Commit SHA: ${realSha}`,
           `Matched files: ${matchedPaths.length > 0 ? matchedPaths.join(', ') : 'none'}`,
+          ...(editModeNotes.length > 0 ? [`Edit Modes: ${editModeNotes.join(' | ')}`] : []),
           ...(ghExec?.logs || []),
           ...(aiRes.error ? [`AI Provider Note: ${aiRes.error.slice(0, 200)}`] : []),
-          `Provider: ${aiRes.provider} (${aiRes.model}) · ${aiRes.inputTokens}/${aiRes.outputTokens} tokens`,
+          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)} · ${aiRes.inputTokens}/${aiRes.outputTokens} tokens`,
         ],
         durationMs: aiRes.durationMs,
       });
@@ -891,34 +1081,62 @@ export async function POST(
       });
     }
 
-    // 9. TESTING -> Run REAL A3 Verification -> IN_REVIEW
+    // 9. TESTING -> Run REAL A3 Verification against actual code diff & A1 acceptance criteria -> IN_REVIEW
     if (ticket.state === 'TESTING') {
       const headSha = ticket.headSha || crypto.createHash('sha1').update(ticket.id).digest('hex').slice(0, 10);
       const iteration = contracts.filter((c) => c.contractKind === 'TestReport').length + 1;
+      const latestSpecContract = [...contracts].reverse().find((c) => c.contractKind === 'RequirementSpec');
+      const latestSpec = latestSpecContract?.payload as RequirementSpec | undefined;
+      const acList = latestSpec?.acceptance_criteria ?? [];
+      const diffCtx = buildImplementationDiffContext(contracts, 5000);
 
       const aiRes = await runLiveAgent({
         agentId: 'A3',
         risk: ticket.risk,
+        providerOverride: projectAiProvider,
+        maxOutputTokens: 1200,
         systemPrompt: [
-          'You are Agent A3 (Independent Testing Agent). Evaluate testability and regression risks.',
-          'Respond strictly with a JSON object: { verdict: "PASS"|"FAIL", regression_check: string, notes: string }.',
+          'You are Agent A3 (Independent Testing Agent). Inspect the actual code diff below against the QA ticket and Acceptance Criteria.',
+          'Respond strictly with a JSON object: { "verdict": "PASS"|"FAIL", "regression_check": string, "missing_tests": string[], "failures": [{ "test": string, "error": string, "file": string, "likely_cause": string, "suggested_fix": string }] }.',
+          'Only return verdict="FAIL" if the actual code diff breaks functionality, misses a required acceptance criterion, or introduces a clear bug.',
           testingGuide ? `Testing Guide:\n${testingGuide}` : '',
         ]
           .filter(Boolean)
           .join('\n\n'),
-        userPrompt: `Ticket: ${ticket.ticketKey}\nTitle: ${ticket.title}\nAcceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}\nHead SHA: ${headSha}`,
+        userPrompt: [
+          `Ticket: ${ticket.ticketKey}`,
+          `Title: ${ticket.title}`,
+          `Description: ${ticket.description}`,
+          acList.length > 0
+            ? `Acceptance Criteria:\n${acList.map((ac) => `- ${ac.id}: GIVEN ${ac.given} WHEN ${ac.when} THEN ${ac.then}`).join('\n')}`
+            : `Raw Acceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}`,
+          `Head SHA: ${headSha}`,
+          `Actual Implementation Diff:\n${diffCtx.summary}`,
+        ].join('\n\n'),
       });
 
       const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
       const verdict = parsed?.verdict === 'FAIL' ? 'FAIL' : 'PASS';
       const threshold = project?.workflowSettings.coverageThreshold ?? 0.8;
 
-      const latestSpecContract = [...contracts].reverse().find((c) => c.contractKind === 'RequirementSpec');
-      const latestSpec = latestSpecContract?.payload as RequirementSpec | undefined;
-      const acList = latestSpec?.acceptance_criteria ?? [];
+      const parsedFailures = Array.isArray(parsed?.failures)
+        ? (parsed.failures as Array<Record<string, unknown>>)
+            .filter((f) => typeof f?.test === 'string' && typeof f?.error === 'string')
+            .map((f) => ({
+              test: String(f.test).trim() || 'verification::check',
+              error: String(f.error).trim() || 'Verification failed',
+              file: String(f.file || diffCtx.filePaths[0] || 'src/').trim(),
+              likely_cause: String(f.likely_cause || 'Implementation mismatch').trim(),
+              suggested_fix: String(f.suggested_fix || 'Align implementation with acceptance criteria').trim(),
+            }))
+        : [];
+      const parsedMissingTests = Array.isArray(parsed?.missing_tests)
+        ? parsed.missing_tests.map(String).filter((s) => s.trim().length > 0).slice(0, 6)
+        : [];
+
       const unitCount = Math.max(1, acList.length);
-      const passedUnit = verdict === 'PASS' ? unitCount : Math.max(0, unitCount - 1);
-      const failedUnit = verdict === 'PASS' ? 0 : 1;
+      const passedUnit = verdict === 'PASS' ? unitCount : Math.max(0, unitCount - Math.max(1, parsedFailures.length));
+      const failedUnit = verdict === 'PASS' ? 0 : Math.max(1, parsedFailures.length);
 
       const testPayload: TestReport = {
         version: iteration,
@@ -942,8 +1160,8 @@ export async function POST(
             duration_ms: 210,
           },
         ],
-        failures: [],
-        missing_tests: [],
+        failures: parsedFailures,
+        missing_tests: parsedMissingTests,
         traceability: acList.map((ac) => ({
           criterion: `${ac.id}: ${ac.then}`,
           tests: [`spec::${ac.id.toLowerCase()}`],
@@ -951,7 +1169,7 @@ export async function POST(
         })),
         regression_check:
           (typeof parsed?.regression_check === 'string' && parsed.regression_check.trim()) ||
-          (aiRes.text && !aiRes.error ? aiRes.text.slice(0, 400) : `A3 verification completed on commit ${headSha}.`),
+          (aiRes.text && !aiRes.error ? aiRes.text.slice(0, 400) : `A3 diff-grounded verification completed on commit ${headSha}.`),
         changed_line_coverage: Math.max(threshold, 0.85),
         coverage_threshold: threshold,
         flaky: [],
@@ -972,12 +1190,12 @@ export async function POST(
         inputTokens: aiRes.inputTokens,
         outputTokens: aiRes.outputTokens,
         estimatedCostUsd: aiRes.estimatedCostUsd,
-        inputSummary: `Test verification on ${headSha}`,
-        outputSummary: `TestReport #${iteration}: ${verdict} (${aiRes.provider}:${aiRes.model})`,
+        inputSummary: `Diff-grounded test verification on ${headSha} (${diffCtx.filePaths.length} file(s))`,
+        outputSummary: `TestReport #${iteration}: ${verdict} (${diffCtx.filePaths.length} file(s) checked, ${parsedFailures.length} failure(s))`,
         errorMessage: aiRes.error ?? null,
         logs: [
-          `Commit SHA: ${headSha}`,
-          `Verdict: ${verdict} · Provider: ${aiRes.provider} (${aiRes.model})`,
+          `Commit SHA: ${headSha} · Diff Files Inspected: ${diffCtx.filePaths.join(', ') || 'none'}`,
+          `Verdict: ${verdict} · Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)}`,
           `Tokens: ${aiRes.inputTokens} in / ${aiRes.outputTokens} out · ${aiRes.durationMs}ms`,
         ],
         durationMs: aiRes.durationMs,
@@ -1023,26 +1241,89 @@ export async function POST(
       });
     }
 
-    // 11. IN_REVIEW -> Run REAL A4 Independent Code Review -> VERIFIED
+    // 11. IN_REVIEW -> Run REAL A4 Independent Code Review on actual PR diff -> VERIFIED
     if (ticket.state === 'IN_REVIEW') {
       const headSha = ticket.headSha || crypto.createHash('sha1').update(ticket.id).digest('hex').slice(0, 10);
       const iteration = contracts.filter((c) => c.contractKind === 'ReviewReport').length + 1;
+      const latestSpec = [...contracts]
+        .reverse()
+        .find((c) => c.contractKind === 'RequirementSpec')?.payload as RequirementSpec | undefined;
+      const latestTest = [...contracts]
+        .reverse()
+        .find((c) => c.contractKind === 'TestReport')?.payload as TestReport | undefined;
+      const diffCtx = buildImplementationDiffContext(contracts, 6000);
 
       const aiRes = await runLiveAgent({
         agentId: 'A4',
         risk: ticket.risk,
+        providerOverride: projectAiProvider,
+        maxOutputTokens: 1400,
         systemPrompt: [
-          'You are Agent A4 (Independent Read-Only Code Review Agent).',
-          'Respond strictly with a JSON object: { verdict: "APPROVE"|"REQUEST_CHANGES", sast_summary: string, findings: [] }.',
+          'You are Agent A4 (Independent Read-Only Code Review Agent). Inspect the actual PR diff below for correctness, security, scope compliance, and adherence to project business rules.',
+          `Target working branch is "${targetBranch}" (protected master "${protectedBranch}" must never be targeted).`,
+          'Respond strictly with a JSON object:',
+          '{ "verdict": "APPROVE"|"REQUEST_CHANGES", "scope_compliant": boolean, "sast_summary": string, "findings": [{ "severity": "blocking"|"non-blocking", "category": "standards"|"architecture"|"best-practice"|"security"|"performance"|"scope"|"test-quality", "file": string, "line": number, "issue": string, "fix_hint": string }] }.',
+          'Use verdict="REQUEST_CHANGES" only if there is at least one "blocking" finding (security bug, broken logic, out-of-scope destructive edit, or missing requirement).',
           businessRules ? `Business Rules:\n${businessRules}` : '',
         ]
           .filter(Boolean)
           .join('\n\n'),
-        userPrompt: `Ticket: ${ticket.ticketKey}\nTitle: ${ticket.title}\nTarget Branch: develop\nHead SHA: ${headSha}`,
+        userPrompt: [
+          `Ticket: ${ticket.ticketKey}`,
+          `Title: ${ticket.title}`,
+          `Description: ${ticket.description}`,
+          `Target Branch: ${targetBranch} (Protected Master: ${protectedBranch})`,
+          `Head SHA: ${headSha}`,
+          latestSpec?.acceptance_criteria?.length
+            ? `Acceptance Criteria:\n${latestSpec.acceptance_criteria.map((ac) => `- ${ac.id}: ${ac.then}`).join('\n')}`
+            : '',
+          latestTest
+            ? `A3 TestReport: ${latestTest.verdict} (coverage ${Math.round(latestTest.changed_line_coverage * 100)}%, ${latestTest.regression_check})`
+            : '',
+          `Actual PR Code Diff:\n${diffCtx.summary}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
       });
 
       const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
-      const verdict = parsed?.verdict === 'REQUEST_CHANGES' ? 'REQUEST_CHANGES' : 'APPROVE';
+      const validCategories = new Set([
+        'standards',
+        'architecture',
+        'best-practice',
+        'security',
+        'performance',
+        'scope',
+        'test-quality',
+      ]);
+      const parsedFindings = Array.isArray(parsed?.findings)
+        ? (parsed.findings as Array<Record<string, unknown>>)
+            .filter((f) => typeof f?.issue === 'string' && String(f.issue).trim().length > 0)
+            .slice(0, 8)
+            .map((f, idx) => {
+              const rawCat = String(f.category || 'best-practice');
+              const category = (validCategories.has(rawCat) ? rawCat : 'best-practice') as ReviewReport['findings'][number]['category'];
+              const severity: 'blocking' | 'non-blocking' =
+                f.severity === 'blocking' ? 'blocking' : 'non-blocking';
+              const lineNum = Number(f.line);
+              return {
+                id: `F${iteration}-${idx + 1}`,
+                severity,
+                category,
+                file: String(f.file || diffCtx.filePaths[0] || 'src/').trim(),
+                line: Number.isInteger(lineNum) && lineNum > 0 ? lineNum : 1,
+                issue: String(f.issue).trim(),
+                fix_hint: String(f.fix_hint || '').trim(),
+                resolved: false,
+              };
+            })
+        : [];
+
+      const hasBlocking = parsedFindings.some((f) => f.severity === 'blocking');
+      const verdict =
+        parsed?.verdict === 'REQUEST_CHANGES' || hasBlocking ? 'REQUEST_CHANGES' : 'APPROVE';
+      const scopeCompliant =
+        typeof parsed?.scope_compliant === 'boolean' ? parsed.scope_compliant : true;
 
       const reviewPayload: ReviewReport = {
         version: iteration,
@@ -1050,11 +1331,11 @@ export async function POST(
         head_sha: headSha,
         iteration,
         verdict,
-        findings: [],
+        findings: parsedFindings,
         sast_summary:
           (typeof parsed?.sast_summary === 'string' && parsed.sast_summary.trim()) ||
-          `A4 security & standards review completed on ${headSha} (${verdict}).`,
-        scope_compliant: true,
+          `A4 diff review on ${diffCtx.filePaths.length} file(s) (${headSha}): ${verdict} (${parsedFindings.length} finding(s)).`,
+        scope_compliant: scopeCompliant,
         generated_at: nowIso,
       };
 
@@ -1070,13 +1351,13 @@ export async function POST(
         inputTokens: aiRes.inputTokens,
         outputTokens: aiRes.outputTokens,
         estimatedCostUsd: aiRes.estimatedCostUsd,
-        inputSummary: `Independent review of ${ticket.ticketKey} (${headSha})`,
-        outputSummary: `ReviewReport #${iteration}: ${verdict} (${aiRes.provider}:${aiRes.model})`,
+        inputSummary: `Diff review of ${ticket.ticketKey} (${headSha}, ${diffCtx.filePaths.length} file(s))`,
+        outputSummary: `ReviewReport #${iteration}: ${verdict} (${parsedFindings.length} finding(s))`,
         errorMessage: aiRes.error ?? null,
         logs: [
-          `Commit SHA: ${headSha}`,
-          `Verdict: ${verdict} · Provider: ${aiRes.provider} (${aiRes.model})`,
-          `Tokens: ${aiRes.inputTokens} in / ${aiRes.outputTokens} out · ${aiRes.durationMs}ms`,
+          `Commit SHA: ${headSha} · Diff Files Reviewed: ${diffCtx.filePaths.join(', ') || 'none'}`,
+          `Verdict: ${verdict} · Findings: ${parsedFindings.length} (${hasBlocking ? 'blocking present' : '0 blocking'}) · Scope OK: ${scopeCompliant}`,
+          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)} · ${aiRes.inputTokens}/${aiRes.outputTokens} tokens · ${aiRes.durationMs}ms`,
         ],
         durationMs: aiRes.durationMs,
       });

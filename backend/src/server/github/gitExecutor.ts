@@ -246,19 +246,80 @@ export async function fetchRepoFileContent(
 function normalizeExtStem(filename: string): string {
   return filename
     .toLowerCase()
-    .replace(/\.(tsx|ts|jsx|js|mjs|cjs)$/, '');
+    .replace(/\.(tsx|ts|jsx|js|mjs|cjs|py|go|java|kt|rb|rs|php|cs|vue|svelte)$/, '');
+}
+
+const BINARY_OR_NOISE_EXT = /\.(png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|mp4|mp3|zip|tar|gz|pdf|map|lock)$/i;
+const SOURCE_DIR_PREFIXES = ['src/', 'app/', 'backend/', 'frontend/', 'lib/', 'api/', 'server/', 'client/', 'packages/', 'services/', 'components/', 'pages/', 'routes/', 'controllers/', 'models/'];
+
+/**
+ * Selects a compact, token-efficient list of source files from a repository tree
+ * so Agent A1 can accurately map plain-English QA tickets to real repo paths without blowing up token cost.
+ */
+export function selectCompactRepoTree(repoFiles: string[], maxEntries = 180): string[] {
+  const cleaned = repoFiles.filter((p) => {
+    if (!isSafeRepoPath(p)) return false;
+    if (BINARY_OR_NOISE_EXT.test(p)) return false;
+    if (
+      p.startsWith('node_modules/') ||
+      p.startsWith('.next/') ||
+      p.startsWith('dist/') ||
+      p.startsWith('build/') ||
+      p.startsWith('coverage/') ||
+      p.startsWith('.git/')
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const prioritized = [...cleaned].sort((a, b) => {
+    const aSrc = SOURCE_DIR_PREFIXES.some((pref) => a.toLowerCase().startsWith(pref)) ? 0 : 1;
+    const bSrc = SOURCE_DIR_PREFIXES.some((pref) => b.toLowerCase().startsWith(pref)) ? 0 : 1;
+    if (aSrc !== bSrc) return aSrc - bSrc;
+    const aDepth = a.split('/').length;
+    const bDepth = b.split('/').length;
+    if (aDepth !== bDepth) return aDepth - bDepth;
+    return a.localeCompare(b);
+  });
+
+  return prioritized.slice(0, maxEntries);
+}
+
+const QA_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'when', 'then', 'into', 'have', 'should',
+  'must', 'need', 'needs', 'make', 'made', 'work', 'working', 'works', 'issue', 'bug', 'fix',
+  'fixed', 'add', 'added', 'adding', 'update', 'updated', 'updating', 'change', 'changes',
+  'remove', 'delete', 'create', 'new', 'user', 'users', 'page', 'screen', 'button', 'click',
+  'clicking', 'after', 'before', 'also', 'only', 'just', 'like', 'some', 'more', 'very',
+  'please', 'check', 'ensure', 'error', 'fails', 'failing', 'not', 'does', 'doesnt', 'cant',
+  'expected', 'actual', 'behaviour', 'behavior', 'ticket', 'task', 'feature', 'small', 'high',
+  'low', 'medium', 'core', 'develop', 'main', 'master', 'branch', 'github', 'jira', 'repo',
+  'code', 'file', 'files', 'data', 'test', 'tests', 'testing', 'show', 'showing', 'display',
+]);
+
+function splitIdentifierWords(segment: string): string[] {
+  return segment
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !QA_STOPWORDS.has(w));
 }
 
 /**
- * Fuzzy-matches repository file paths referenced in a ticket title/description
- * (e.g., "src/app/api/agents in route.js" -> "src/app/api/agents/route.ts").
+ * Matches repository file paths for a ticket using:
+ * 1. Exact paths identified by Agent A1 (priorityPaths)
+ * 2. Direct path / filename / directory segment references in ticket text
+ * 3. Plain-English QA domain keywords matched against file stems & folder names
  */
 export function findMatchingRepoFiles(
   repoFiles: string[],
   ticketText: string,
-  maxMatches = 3
+  maxMatches = 3,
+  priorityPaths: string[] = []
 ): string[] {
-  if (repoFiles.length === 0 || !ticketText.trim()) return [];
+  if (repoFiles.length === 0) return [];
+  if (!ticketText.trim() && priorityPaths.length === 0) return [];
 
   const lowerText = ticketText.toLowerCase();
   const rawTokens = lowerText
@@ -268,6 +329,7 @@ export function findMatchingRepoFiles(
 
   const segmentTokens = new Set<string>();
   const fileLikeTokens = new Set<string>();
+  const domainKeywords = new Set<string>();
 
   for (const tok of rawTokens) {
     if (tok.includes('.')) {
@@ -277,13 +339,20 @@ export function findMatchingRepoFiles(
     }
     for (const seg of tok.split('/')) {
       if (seg.length >= 2) segmentTokens.add(seg);
+      for (const word of splitIdentifierWords(seg)) {
+        domainKeywords.add(word);
+      }
     }
   }
+
+  const normalizedPriority = new Set(
+    priorityPaths.map((p) => p.trim().replace(/^\/+/, '').toLowerCase()).filter(Boolean)
+  );
 
   const scored: Array<{ path: string; score: number }> = [];
 
   for (const repoPath of repoFiles) {
-    if (!isSafeRepoPath(repoPath)) continue;
+    if (!isSafeRepoPath(repoPath) || BINARY_OR_NOISE_EXT.test(repoPath)) continue;
     const lowerPath = repoPath.toLowerCase();
     const parts = lowerPath.split('/');
     const basename = parts[parts.length - 1] || '';
@@ -292,8 +361,13 @@ export function findMatchingRepoFiles(
 
     let score = 0;
 
+    // 0. Exact real path explicitly selected by Agent A1
+    if (normalizedPriority.has(lowerPath)) {
+      score += 2000;
+    }
+
     // 1. Direct full path substring match
-    if (lowerText.includes(lowerPath)) {
+    if (lowerText && lowerText.includes(lowerPath)) {
       score += 1000;
     }
 
@@ -329,12 +403,42 @@ export function findMatchingRepoFiles(
       }
     }
 
-    // Require high confidence: exact path OR (basename + >=1 dir) OR (>=3 specific dir segments)
+    // 4. Plain-English QA domain keyword matching against file stem & folder names
+    const pathStemWords = new Set(splitIdentifierWords(baseStem));
+    const pathDirWords = new Set(dirParts.flatMap((d) => splitIdentifierWords(d)));
+    let stemKeywordHits = 0;
+    let dirKeywordHits = 0;
+
+    for (const kw of domainKeywords) {
+      if (pathStemWords.has(kw)) {
+        stemKeywordHits += 1;
+        score += 55;
+      } else if (baseStem.length >= 4 && kw.length >= 4 && (baseStem.includes(kw) || kw.includes(baseStem))) {
+        stemKeywordHits += 1;
+        score += 35;
+      }
+      if (pathDirWords.has(kw)) {
+        dirKeywordHits += 1;
+        score += 30;
+      }
+    }
+
+    // Penalize test files slightly unless ticket explicitly mentions test/spec
+    if (
+      (lowerPath.includes('.test.') || lowerPath.includes('.spec.') || lowerPath.includes('/tests/')) &&
+      !lowerText.includes('test') &&
+      !lowerText.includes('spec')
+    ) {
+      score = Math.max(0, score - 25);
+    }
+
+    // Require high confidence: A1 priority OR exact path OR (basename + >=1 dir) OR (>=3 dirs) OR strong QA keyword match
     const qualified =
       score >= 1000 ||
       (matchedBasename && matchedDirs >= 1) ||
       (matchedBasename && dirParts.length === 0) ||
-      matchedDirs >= 3;
+      matchedDirs >= 3 ||
+      (stemKeywordHits >= 1 && (stemKeywordHits + dirKeywordHits >= 2 || score >= 55));
 
     if (qualified) {
       scored.push({ path: repoPath, score });
@@ -343,6 +447,92 @@ export function findMatchingRepoFiles(
 
   scored.sort((a, b) => b.score - a.score || a.path.length - b.path.length);
   return scored.slice(0, maxMatches).map((s) => s.path);
+}
+
+export interface FilePatchOp {
+  search: string;
+  replace: string;
+}
+
+export interface ApplyPatchesResult {
+  ok: boolean;
+  content: string;
+  appliedCount: number;
+  failedPatches: string[];
+}
+
+/**
+ * Applies targeted search/replace patches onto an existing file cleanly.
+ * Preserves all untouched lines (preventing truncation on large files) and cuts A2 output token cost.
+ */
+export function applyFilePatches(
+  originalContent: string,
+  patches: FilePatchOp[]
+): ApplyPatchesResult {
+  if (!Array.isArray(patches) || patches.length === 0) {
+    return { ok: false, content: originalContent, appliedCount: 0, failedPatches: ['No patches provided'] };
+  }
+
+  let current = originalContent.replace(/\r\n/g, '\n');
+  let appliedCount = 0;
+  const failedPatches: string[] = [];
+
+  for (let i = 0; i < patches.length; i++) {
+    const rawSearch = typeof patches[i]?.search === 'string' ? patches[i].search.replace(/\r\n/g, '\n') : '';
+    const rawReplace = typeof patches[i]?.replace === 'string' ? patches[i].replace.replace(/\r\n/g, '\n') : '';
+
+    if (!rawSearch.trim()) {
+      failedPatches.push(`Patch #${i + 1}: empty search block`);
+      continue;
+    }
+
+    // 1. Exact substring match
+    const exactIdx = current.indexOf(rawSearch);
+    if (exactIdx !== -1) {
+      current = current.slice(0, exactIdx) + rawReplace + current.slice(exactIdx + rawSearch.length);
+      appliedCount += 1;
+      continue;
+    }
+
+    // 2. Whitespace-trimmed line-block match (handles indentation drift cleanly)
+    const currentLines = current.split('\n');
+    const searchLines = rawSearch.split('\n').map((l) => l.trim());
+    while (searchLines.length > 0 && searchLines[0] === '') searchLines.shift();
+    while (searchLines.length > 0 && searchLines[searchLines.length - 1] === '') searchLines.pop();
+
+    let matchedStart = -1;
+    if (searchLines.length > 0 && searchLines.length <= currentLines.length) {
+      for (let start = 0; start <= currentLines.length - searchLines.length; start++) {
+        let allMatch = true;
+        for (let offset = 0; offset < searchLines.length; offset++) {
+          if (currentLines[start + offset].trim() !== searchLines[offset]) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          matchedStart = start;
+          break;
+        }
+      }
+    }
+
+    if (matchedStart !== -1) {
+      const replacementLines = rawReplace.split('\n');
+      currentLines.splice(matchedStart, searchLines.length, ...replacementLines);
+      current = currentLines.join('\n');
+      appliedCount += 1;
+    } else {
+      failedPatches.push(`Patch #${i + 1}: search block not found ("${rawSearch.trim().slice(0, 60)}")`);
+    }
+  }
+
+  return {
+    ok: appliedCount > 0 && failedPatches.length === 0,
+    content: current,
+    appliedCount,
+    failedPatches,
+  };
 }
 
 function formatCommentLine(filePath: string, commentText: string): string {
