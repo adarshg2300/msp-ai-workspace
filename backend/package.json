@@ -1,0 +1,28 @@
+{
+  "name": "msp-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MSP AI WORKSPACE — Standalone Backend API & Multi-Agent Orchestrator Server",
+  "scripts": {
+    "dev": "vite-node --watch src/index.ts",
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/server.cjs --external:pg --external:pg-native",
+    "start": "node dist/server.cjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate": "node scripts/migrate.mjs",
+    "db:seed": "node scripts/migrate.mjs --seed"
+  },
+  "dependencies": {
+    "pg": "^8.23.1",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.10",
+    "@types/pg": "^8.23.1",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.2",
+    "vite-node": "^2.1.8",
+    "vitest": "^2.1.8"
+  }
+}

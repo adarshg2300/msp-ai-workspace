@@ -9,3 +9,5 @@ test-results/
 *.log
 .env
 .env*.local
+dist/
+*.tsbuildinfo

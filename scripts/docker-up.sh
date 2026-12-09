@@ -65,8 +65,9 @@ if ! docker ps -a --format '{{.Names}}' | grep -qx "$PG_CONTAINER"; then
     -e "POSTGRES_USER=${PG_USER}" \
     -e "POSTGRES_PASSWORD=${PG_PASS}" \
     -v "$PG_VOLUME:/var/lib/postgresql/data" \
-    -v "$PWD/db/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro" \
-    -v "$PWD/db/seed/001_seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro" \
+    -v "$PWD/backend/db/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro" \
+    -v "$PWD/backend/db/migrations/002_configurable_project_branches.sql:/docker-entrypoint-initdb.d/02_branches.sql:ro" \
+    -v "$PWD/backend/db/seed/001_seed.sql:/docker-entrypoint-initdb.d/03_seed.sql:ro" \
     postgres:16-alpine \
     postgres -c shared_buffers=64MB -c effective_cache_size=192MB -c max_connections=50
 else

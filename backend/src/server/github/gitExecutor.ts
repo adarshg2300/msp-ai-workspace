@@ -1,0 +1,981 @@
+export interface RepoFileContent {
+  path: string;
+  sha: string;
+  content: string;
+}
+
+export interface PlannedFileEdit {
+  path: string;
+  action: 'modify' | 'create';
+  oldContent: string;
+  newContent: string;
+  summary: string;
+}
+
+export interface CommittedFileSummary {
+  path: string;
+  status: 'added' | 'modified';
+  added_lines: number;
+  removed_lines: number;
+  diff_preview: string;
+  commitSha: string;
+  commitUrl: string;
+}
+
+export interface RepoBranchInfo {
+  name: string;
+  protected: boolean;
+  sha?: string;
+}
+
+export interface GithubExecutionResult {
+  ok: boolean;
+  repo: string;
+  branch: string;
+  baseBranch: string;
+  headSha: string;
+  prNumber?: number;
+  prUrl?: string;
+  prTitle?: string;
+  prBody?: string;
+  filesCommitted: CommittedFileSummary[];
+  logs: string[];
+  error?: string;
+}
+
+export interface GithubMergeExecutionResult {
+  ok: boolean;
+  mergedSha?: string;
+  prUrl?: string;
+  branchDeleted: boolean;
+  alreadyMerged?: boolean;
+  logs: string[];
+  error?: string;
+}
+
+function getGithubToken(): string {
+  return (process.env.GITHUB_TOKEN || '').trim();
+}
+
+function githubHeaders(token: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json',
+    'User-Agent': 'msp-ai-workspace',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+}
+
+function encodeRepoPath(filePath: string): string {
+  return filePath
+    .replace(/^\/+/, '')
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+const PROTECTED_PATH_PATTERNS = [
+  /^\.env(\.|$)/i,
+  /^\.git\//i,
+  /^package-lock\.json$/i,
+  /^yarn\.lock$/i,
+  /^pnpm-lock\.yaml$/i,
+];
+
+export function isSafeRepoPath(filePath: string): boolean {
+  const clean = filePath.trim().replace(/^\/+/, '');
+  if (!clean || clean.includes('..') || clean.includes('\\')) return false;
+  return !PROTECTED_PATH_PATTERNS.some((re) => re.test(clean));
+}
+
+const DEFAULT_FALLBACK_BRANCHES: RepoBranchInfo[] = [
+  { name: 'main', protected: true },
+  { name: 'master', protected: true },
+  { name: 'develop', protected: false },
+  { name: 'dev', protected: false },
+  { name: 'staging', protected: false },
+];
+
+export async function listRepoBranches(repoFullName: string): Promise<{
+  repo: string;
+  connected: boolean;
+  defaultBranch: string;
+  branches: RepoBranchInfo[];
+  source: 'github' | 'fallback';
+  error?: string;
+}> {
+  const token = getGithubToken();
+  const repo = repoFullName.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '');
+
+  if (!token || !repo.includes('/')) {
+    return {
+      repo,
+      connected: false,
+      defaultBranch: 'main',
+      branches: DEFAULT_FALLBACK_BRANCHES,
+      source: 'fallback',
+    };
+  }
+
+  const headers = githubHeaders(token);
+  try {
+    const [repoRes, branchesRes] = await Promise.all([
+      fetch(`https://api.github.com/repos/${repo}`, { headers, cache: 'no-store' }),
+      fetch(`https://api.github.com/repos/${repo}/branches?per_page=100`, {
+        headers,
+        cache: 'no-store',
+      }),
+    ]);
+
+    if (!branchesRes.ok) {
+      const errText = await branchesRes.text();
+      return {
+        repo,
+        connected: false,
+        defaultBranch: 'main',
+        branches: DEFAULT_FALLBACK_BRANCHES,
+        source: 'fallback',
+        error: `GitHub branches fetch failed (${branchesRes.status}): ${errText.slice(0, 140)}`,
+      };
+    }
+
+    const repoJson = repoRes.ok
+      ? ((await repoRes.json()) as { default_branch?: string })
+      : {};
+    const branchesJson = (await branchesRes.json()) as Array<{
+      name?: string;
+      protected?: boolean;
+      commit?: { sha?: string };
+    }>;
+
+    const branches: RepoBranchInfo[] = branchesJson
+      .filter((b) => typeof b.name === 'string' && b.name.trim().length > 0)
+      .map((b) => ({
+        name: b.name!.trim(),
+        protected: Boolean(
+          b.protected || ['main', 'master'].includes(b.name!.trim().toLowerCase())
+        ),
+        sha: b.commit?.sha?.slice(0, 12),
+      }));
+
+    return {
+      repo,
+      connected: true,
+      defaultBranch: repoJson.default_branch || branches[0]?.name || 'main',
+      branches: branches.length > 0 ? branches : DEFAULT_FALLBACK_BRANCHES,
+      source: 'github',
+    };
+  } catch (err) {
+    return {
+      repo,
+      connected: false,
+      defaultBranch: 'main',
+      branches: DEFAULT_FALLBACK_BRANCHES,
+      source: 'fallback',
+      error: err instanceof Error ? err.message : 'GitHub network error',
+    };
+  }
+}
+
+export async function listRepoFiles(
+  repoFullName: string,
+  ref = 'develop'
+): Promise<string[]> {
+  const token = getGithubToken();
+  const repo = repoFullName.trim();
+  if (!token || !repo.includes('/')) return [];
+
+  const res = await fetch(
+    `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+    {
+      headers: githubHeaders(token),
+      cache: 'no-store',
+    }
+  );
+  if (!res.ok) return [];
+
+  const json = (await res.json()) as {
+    tree?: Array<{ path?: string; type?: string }>;
+  };
+
+  return (json.tree ?? [])
+    .filter((entry) => entry.type === 'blob' && typeof entry.path === 'string')
+    .map((entry) => entry.path as string)
+    .filter((p) => !p.startsWith('node_modules/') && !p.startsWith('.next/'));
+}
+
+export async function fetchRepoFileContent(
+  repoFullName: string,
+  filePath: string,
+  ref = 'develop'
+): Promise<RepoFileContent | null> {
+  const token = getGithubToken();
+  const repo = repoFullName.trim();
+  if (!token || !repo.includes('/') || !isSafeRepoPath(filePath)) return null;
+
+  const res = await fetch(
+    `https://api.github.com/repos/${repo}/contents/${encodeRepoPath(filePath)}?ref=${encodeURIComponent(ref)}`,
+    {
+      headers: githubHeaders(token),
+      cache: 'no-store',
+    }
+  );
+  if (!res.ok) return null;
+
+  const json = (await res.json()) as {
+    path?: string;
+    sha?: string;
+    content?: string;
+    encoding?: string;
+  };
+  if (!json.sha || typeof json.content !== 'string') return null;
+
+  const decoded =
+    json.encoding === 'base64'
+      ? Buffer.from(json.content.replace(/\n/g, ''), 'base64').toString('utf8')
+      : json.content;
+
+  return {
+    path: json.path || filePath,
+    sha: json.sha,
+    content: decoded,
+  };
+}
+
+function normalizeExtStem(filename: string): string {
+  return filename
+    .toLowerCase()
+    .replace(/\.(tsx|ts|jsx|js|mjs|cjs)$/, '');
+}
+
+/**
+ * Fuzzy-matches repository file paths referenced in a ticket title/description
+ * (e.g., "src/app/api/agents in route.js" -> "src/app/api/agents/route.ts").
+ */
+export function findMatchingRepoFiles(
+  repoFiles: string[],
+  ticketText: string,
+  maxMatches = 3
+): string[] {
+  if (repoFiles.length === 0 || !ticketText.trim()) return [];
+
+  const lowerText = ticketText.toLowerCase();
+  const rawTokens = lowerText
+    .split(/[\s,;:()[\]{}"'`]+/)
+    .map((t) => t.replace(/^\/+|\/+$/g, ''))
+    .filter((t) => t.length >= 2);
+
+  const segmentTokens = new Set<string>();
+  const fileLikeTokens = new Set<string>();
+
+  for (const tok of rawTokens) {
+    if (tok.includes('.')) {
+      fileLikeTokens.add(tok);
+      const base = tok.split('/').pop();
+      if (base) fileLikeTokens.add(base);
+    }
+    for (const seg of tok.split('/')) {
+      if (seg.length >= 2) segmentTokens.add(seg);
+    }
+  }
+
+  const scored: Array<{ path: string; score: number }> = [];
+
+  for (const repoPath of repoFiles) {
+    if (!isSafeRepoPath(repoPath)) continue;
+    const lowerPath = repoPath.toLowerCase();
+    const parts = lowerPath.split('/');
+    const basename = parts[parts.length - 1] || '';
+    const baseStem = normalizeExtStem(basename);
+    const dirParts = parts.slice(0, -1);
+
+    let score = 0;
+
+    // 1. Direct full path substring match
+    if (lowerText.includes(lowerPath)) {
+      score += 1000;
+    }
+
+    // 2. Basename exact or JS/TS stem match
+    let matchedBasename = false;
+    if (fileLikeTokens.has(basename)) {
+      score += 120;
+      matchedBasename = true;
+    } else {
+      for (const ft of fileLikeTokens) {
+        const ftBase = ft.split('/').pop() || ft;
+        if (
+          /\.(tsx|ts|jsx|js|mjs|cjs)$/.test(ftBase) &&
+          /\.(tsx|ts|jsx|js|mjs|cjs)$/.test(basename) &&
+          normalizeExtStem(ftBase) === baseStem
+        ) {
+          score += 95;
+          matchedBasename = true;
+          break;
+        }
+      }
+    }
+
+    // 3. Directory segment overlap (deeper segments weighted higher)
+    let matchedDirs = 0;
+    for (let i = 0; i < dirParts.length; i++) {
+      const seg = dirParts[i];
+      if (segmentTokens.has(seg)) {
+        matchedDirs += 1;
+        // Weight deeper (more specific) directories higher than generic "src" or "app"
+        const depthBonus = seg === 'src' || seg === 'app' ? 15 : 25 + i * 10;
+        score += depthBonus;
+      }
+    }
+
+    // Require high confidence: exact path OR (basename + >=1 dir) OR (>=3 specific dir segments)
+    const qualified =
+      score >= 1000 ||
+      (matchedBasename && matchedDirs >= 1) ||
+      (matchedBasename && dirParts.length === 0) ||
+      matchedDirs >= 3;
+
+    if (qualified) {
+      scored.push({ path: repoPath, score });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.path.length - b.path.length);
+  return scored.slice(0, maxMatches).map((s) => s.path);
+}
+
+function formatCommentLine(filePath: string, commentText: string): string {
+  const clean = commentText.replace(/\r?\n/g, ' ').trim();
+  const ext = filePath.split('.').pop()?.toLowerCase() || '';
+  if (['py', 'sh', 'bash', 'yml', 'yaml', 'toml', 'rb'].includes(ext)) {
+    return `# ${clean}`;
+  }
+  if (['sql'].includes(ext)) {
+    return `-- ${clean}`;
+  }
+  if (['css', 'scss'].includes(ext)) {
+    return `/* ${clean} */`;
+  }
+  if (['html', 'xml', 'md'].includes(ext)) {
+    return `<!-- ${clean} -->`;
+  }
+  return `// ${clean}`;
+}
+
+/**
+ * Extracts explicit comment-addition instructions cleanly when AI is unavailable
+ * (e.g., `Add "This is for testing" comment in src/app/api/agents/route.ts`).
+ */
+export function buildDeterministicCommentEdit(
+  ticketText: string,
+  targetFile: RepoFileContent
+): PlannedFileEdit | null {
+  if (!/\bcomment\b/i.test(ticketText)) return null;
+
+  const quotedMatch =
+    ticketText.match(/"([^"\n]{2,200})"/) ||
+    ticketText.match(/'([^'\n]{2,200})'/) ||
+    ticketText.match(/`([^`\n]{2,200})`/);
+
+  if (!quotedMatch) return null;
+
+  const commentText = quotedMatch[1].trim();
+  if (!commentText) return null;
+
+  const commentLine = formatCommentLine(targetFile.path, commentText);
+  if (targetFile.content.includes(commentLine)) {
+    return {
+      path: targetFile.path,
+      action: 'modify',
+      oldContent: targetFile.content,
+      newContent: targetFile.content,
+      summary: `Comment "${commentText}" already present in ${targetFile.path}.`,
+    };
+  }
+
+  const placeAtBottom = /\b(bottom|end of( the)? file|footer)\b/i.test(ticketText);
+  let newContent: string;
+
+  if (placeAtBottom) {
+    const trailing = targetFile.content.endsWith('\n') ? '' : '\n';
+    newContent = `${targetFile.content}${trailing}${commentLine}\n`;
+  } else {
+    const lines = targetFile.content.split('\n');
+    const firstLine = lines[0]?.trim() || '';
+    if (
+      firstLine.startsWith('#!') ||
+      firstLine === "'use client';" ||
+      firstLine === '"use client";' ||
+      firstLine === "'use server';" ||
+      firstLine === '"use server";'
+    ) {
+      lines.splice(1, 0, commentLine);
+      newContent = lines.join('\n');
+    } else {
+      newContent = `${commentLine}\n${targetFile.content}`;
+    }
+  }
+
+  return {
+    path: targetFile.path,
+    action: 'modify',
+    oldContent: targetFile.content,
+    newContent,
+    summary: `Added comment "${commentText}" to ${targetFile.path}.`,
+  };
+}
+
+export function computeLineDiff(
+  oldContent: string,
+  newContent: string
+): { added: number; removed: number; preview: string } {
+  const oldLines = oldContent ? oldContent.split('\n') : [];
+  const newLines = newContent ? newContent.split('\n') : [];
+
+  const oldSet = new Set(oldLines);
+  const newSet = new Set(newLines);
+
+  const removedLines = oldLines.filter((l) => !newSet.has(l));
+  const addedLines = newLines.filter((l) => !oldSet.has(l));
+
+  const previewLines: string[] = [];
+  for (const l of removedLines.slice(0, 12)) {
+    previewLines.push(`- ${l}`);
+  }
+  for (const l of addedLines.slice(0, 20)) {
+    previewLines.push(`+ ${l}`);
+  }
+
+  return {
+    added: addedLines.length,
+    removed: removedLines.length,
+    preview: previewLines.join('\n') || '// No line delta',
+  };
+}
+
+/**
+ * Creates a NEW feature branch off the project's configured target working branch (`baseBranch`),
+ * commits all planned file edits via GitHub REST API, and opens (or updates) a Pull Request
+ * targeting `baseBranch` ONLY (never `protectedBranch` / `master` / `main`), with complete
+ * PR title and rich structured description.
+ */
+export async function executeGithubBranchCommitAndPr(params: {
+  repoFullName: string;
+  branchName: string;
+  baseBranch?: string;
+  protectedBranch?: string;
+  ticketKey: string;
+  ticketTitle: string;
+  ticketDescription: string;
+  expectedBehaviour?: string;
+  acceptanceCriteria?: string[];
+  specSummary?: string;
+  edits: PlannedFileEdit[];
+}): Promise<GithubExecutionResult> {
+  const token = getGithubToken();
+  const repo = params.repoFullName.trim();
+  const baseBranch = (params.baseBranch || 'develop').trim();
+  const protectedBranch = (params.protectedBranch || 'master').trim();
+  let branch = params.branchName.trim();
+  const logs: string[] = [];
+
+  const normalizedBase = baseBranch.toLowerCase();
+  const normalizedProtected = protectedBranch.toLowerCase();
+
+  if (!token) {
+    return {
+      ok: false,
+      repo,
+      branch,
+      baseBranch,
+      headSha: '',
+      filesCommitted: [],
+      logs: ['GITHUB_TOKEN is not configured on backend.'],
+      error: 'GITHUB_TOKEN is not configured.',
+    };
+  }
+
+  if (!repo.includes('/')) {
+    return {
+      ok: false,
+      repo,
+      branch,
+      baseBranch,
+      headSha: '',
+      filesCommitted: [],
+      logs: [`Invalid repository name "${repo}". Expected "owner/repo".`],
+      error: `Invalid repository name "${repo}".`,
+    };
+  }
+
+  if (
+    !baseBranch ||
+    normalizedBase === 'main' ||
+    normalizedBase === 'master' ||
+    normalizedBase === normalizedProtected
+  ) {
+    return {
+      ok: false,
+      repo,
+      branch,
+      baseBranch,
+      headSha: '',
+      filesCommitted: [],
+      logs: [
+        `BLOCKED: Target branch "${baseBranch}" is protected (master/main/${protectedBranch}). Autonomous PRs cannot target protected branches.`,
+      ],
+      error: `Target branch "${baseBranch}" is protected. Select a non-master working branch.`,
+    };
+  }
+
+  if (
+    !branch ||
+    branch.toLowerCase() === 'main' ||
+    branch.toLowerCase() === 'master' ||
+    branch.toLowerCase() === normalizedProtected ||
+    branch.toLowerCase() === normalizedBase
+  ) {
+    return {
+      ok: false,
+      repo,
+      branch,
+      baseBranch,
+      headSha: '',
+      filesCommitted: [],
+      logs: [`Refused to commit directly to protected/base branch "${branch}".`],
+      error: `Direct commits to protected/base branch "${branch}" are forbidden. A new feature branch must be created.`,
+    };
+  }
+
+  const headers = githubHeaders(token);
+
+  // 1. Fetch baseBranch HEAD SHA (bootstrap baseBranch from protectedBranch/main/master if it does not exist yet)
+  let baseSha = '';
+  const baseRes = await fetch(
+    `https://api.github.com/repos/${repo}/git/ref/heads/${encodeRepoPath(baseBranch)}`,
+    { headers, cache: 'no-store' }
+  );
+
+  if (baseRes.ok) {
+    const baseJson = (await baseRes.json()) as { object?: { sha?: string } };
+    baseSha = baseJson.object?.sha || '';
+  } else if (baseRes.status === 404) {
+    const fallbackRefs = Array.from(new Set([protectedBranch, 'main', 'master', 'develop']));
+    for (const refName of fallbackRefs) {
+      if (!refName || refName === baseBranch) continue;
+      const fbRes = await fetch(
+        `https://api.github.com/repos/${repo}/git/ref/heads/${encodeRepoPath(refName)}`,
+        { headers, cache: 'no-store' }
+      );
+      if (fbRes.ok) {
+        const fbJson = (await fbRes.json()) as { object?: { sha?: string } };
+        const fbSha = fbJson.object?.sha || '';
+        if (fbSha) {
+          const createBaseRes = await fetch(`https://api.github.com/repos/${repo}/git/refs`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              ref: `refs/heads/${baseBranch}`,
+              sha: fbSha,
+            }),
+          });
+          if (createBaseRes.ok || createBaseRes.status === 422) {
+            baseSha = fbSha;
+            logs.push(`Bootstrapped target branch ${baseBranch} from ${refName} (${fbSha.slice(0, 12)})`);
+            break;
+          }
+        }
+      }
+    }
+  } else {
+    const errText = await baseRes.text();
+    return {
+      ok: false,
+      repo,
+      branch,
+      baseBranch,
+      headSha: '',
+      filesCommitted: [],
+      logs: [`Failed to read target branch "${baseBranch}" ref (${baseRes.status}): ${errText.slice(0, 180)}`],
+      error: `Could not read target branch "${baseBranch}" on ${repo} (${baseRes.status}).`,
+    };
+  }
+
+  if (!baseSha) {
+    return {
+      ok: false,
+      repo,
+      branch,
+      baseBranch,
+      headSha: '',
+      filesCommitted: [],
+      logs: [`Target branch "${baseBranch}" not found and could not be initialized.`],
+      error: `Target branch "${baseBranch}" SHA missing on ${repo}.`,
+    };
+  }
+  logs.push(`Base ${baseBranch} HEAD: ${baseSha.slice(0, 12)}`);
+
+  // 2. Always ensure a clean NEW feature branch created off `baseBranch`
+  const owner = repo.split('/')[0];
+  let prNumber: number | undefined;
+  let prUrl: string | undefined;
+
+  const createBranchRef = async (candidateBranch: string) =>
+    fetch(`https://api.github.com/repos/${repo}/git/refs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ref: `refs/heads/${candidateBranch}`,
+        sha: baseSha,
+      }),
+    });
+
+  let createRefRes = await createBranchRef(branch);
+  if (createRefRes.ok) {
+    logs.push(`Created NEW GitHub branch ${branch} off ${baseBranch}`);
+  } else if (createRefRes.status === 422) {
+    // Check whether an open PR already exists for this branch -> baseBranch; if not, create a brand-new unique branch
+    const existingPrCheck = await fetch(
+      `https://api.github.com/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&base=${encodeURIComponent(baseBranch)}`,
+      { headers, cache: 'no-store' }
+    );
+    const openPrs = existingPrCheck.ok
+      ? ((await existingPrCheck.json()) as Array<{ number?: number; html_url?: string }>)
+      : [];
+
+    if (openPrs.length > 0 && openPrs[0].number) {
+      prNumber = openPrs[0].number;
+      prUrl = openPrs[0].html_url;
+      logs.push(`Reusing active feature branch ${branch} with open PR #${prNumber} -> ${baseBranch}`);
+    } else {
+      const freshBranch = `${branch}-${Date.now().toString(36).slice(-4)}`;
+      const freshRes = await createBranchRef(freshBranch);
+      if (freshRes.ok) {
+        branch = freshBranch;
+        logs.push(`Created fresh NEW GitHub branch ${branch} off ${baseBranch}`);
+      } else {
+        logs.push(`Reusing existing GitHub branch ${branch}`);
+      }
+    }
+  } else {
+    const errText = await createRefRes.text();
+    return {
+      ok: false,
+      repo,
+      branch,
+      baseBranch,
+      headSha: baseSha,
+      filesCommitted: [],
+      logs: [...logs, `Branch creation failed (${createRefRes.status}): ${errText.slice(0, 200)}`],
+      error: `GitHub branch creation failed (${createRefRes.status}): ${errText.slice(0, 160)}`,
+    };
+  }
+
+  // 3. Commit each file edit directly to the new feature branch
+  const filesCommitted: CommittedFileSummary[] = [];
+  let latestCommitSha = baseSha;
+
+  for (const edit of params.edits) {
+    if (!isSafeRepoPath(edit.path)) {
+      logs.push(`Skipped protected path: ${edit.path}`);
+      continue;
+    }
+
+    const existingOnBranch = await fetchRepoFileContent(repo, edit.path, branch);
+    const oldContent = existingOnBranch?.content ?? edit.oldContent ?? '';
+    if (existingOnBranch && existingOnBranch.content === edit.newContent) {
+      logs.push(`No diff on ${edit.path} (already up to date on ${branch})`);
+      continue;
+    }
+
+    const commitMessage = `${params.ticketKey}: ${edit.summary || params.ticketTitle}`.slice(0, 120);
+    const putRes = await fetch(
+      `https://api.github.com/repos/${repo}/contents/${encodeRepoPath(edit.path)}`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          message: commitMessage,
+          content: Buffer.from(edit.newContent, 'utf8').toString('base64'),
+          branch,
+          ...(existingOnBranch?.sha ? { sha: existingOnBranch.sha } : {}),
+        }),
+      }
+    );
+
+    if (!putRes.ok) {
+      const errText = await putRes.text();
+      return {
+        ok: false,
+        repo,
+        branch,
+        baseBranch,
+        headSha: latestCommitSha,
+        filesCommitted,
+        logs: [...logs, `Commit failed on ${edit.path} (${putRes.status}): ${errText.slice(0, 200)}`],
+        error: `GitHub commit failed on ${edit.path} (${putRes.status}): ${errText.slice(0, 160)}`,
+      };
+    }
+
+    const putJson = (await putRes.json()) as {
+      commit?: { sha?: string; html_url?: string };
+    };
+    const commitSha = putJson.commit?.sha || latestCommitSha;
+    const commitUrl =
+      putJson.commit?.html_url || `https://github.com/${repo}/commit/${commitSha}`;
+    latestCommitSha = commitSha;
+
+    const diff = computeLineDiff(oldContent, edit.newContent);
+    filesCommitted.push({
+      path: edit.path,
+      status: existingOnBranch ? 'modified' : 'added',
+      added_lines: diff.added,
+      removed_lines: diff.removed,
+      diff_preview: diff.preview,
+      commitSha,
+      commitUrl,
+    });
+    logs.push(`Committed ${edit.path} -> ${commitSha.slice(0, 12)} (+${diff.added}/-${diff.removed})`);
+  }
+
+  // 4. Build rich PR Title & Description and open (or update) PR targeting `baseBranch` ONLY
+  const prTitle = `[${params.ticketKey}] ${params.ticketTitle}`.slice(0, 120);
+  const prBody = [
+    `## ${params.ticketKey}: ${params.ticketTitle}`,
+    '',
+    '### Description',
+    params.ticketDescription || params.ticketTitle,
+    '',
+    ...(params.expectedBehaviour?.trim()
+      ? ['### Expected Behaviour', params.expectedBehaviour.trim(), '']
+      : []),
+    ...(params.specSummary?.trim()
+      ? ['### Requirement Specification Summary (Agent A1)', params.specSummary.trim(), '']
+      : []),
+    ...(params.acceptanceCriteria && params.acceptanceCriteria.length > 0
+      ? [
+          '### Acceptance Criteria',
+          ...params.acceptanceCriteria.map((ac) => `- [x] ${ac}`),
+          '',
+        ]
+      : []),
+    '### Branch & Guardrail Info',
+    `- **Feature Branch (New):** \`${branch}\``,
+    `- **Target Branch:** \`${baseBranch}\``,
+    `- **Protected Master Branch:** \`${protectedBranch}\` *(human-only release — never modified directly by AI)*`,
+    '',
+    '### Files Changed',
+    ...(filesCommitted.length > 0
+      ? filesCommitted.map(
+          (f) =>
+            `- \`${f.path}\` (${f.status}, +${f.added_lines}/-${f.removed_lines}) — commit \`${f.commitSha.slice(0, 10)}\``
+        )
+      : ['- _No new file diff committed in this iteration_']),
+    '',
+    '_Generated automatically by MSP AI Workspace (Agent A2)._',
+  ].join('\n');
+
+  if (!prNumber) {
+    const listPrRes = await fetch(
+      `https://api.github.com/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}&base=${encodeURIComponent(baseBranch)}`,
+      { headers, cache: 'no-store' }
+    );
+    if (listPrRes.ok) {
+      const openPrs = (await listPrRes.json()) as Array<{ number?: number; html_url?: string }>;
+      if (openPrs.length > 0 && openPrs[0].number) {
+        prNumber = openPrs[0].number;
+        prUrl = openPrs[0].html_url;
+      }
+    }
+  }
+
+  if (prNumber) {
+    // Ensure PR title and description are always synced & up to date
+    const patchRes = await fetch(`https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ title: prTitle, body: prBody }),
+    });
+    if (patchRes.ok) {
+      logs.push(`Updated PR #${prNumber} title & description targeting ${baseBranch}`);
+    }
+  } else if (latestCommitSha !== baseSha) {
+    const createPrRes = await fetch(`https://api.github.com/repos/${repo}/pulls`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        title: prTitle,
+        head: branch,
+        base: baseBranch,
+        body: prBody,
+        draft: false,
+      }),
+    });
+
+    if (createPrRes.ok) {
+      const prJson = (await createPrRes.json()) as { number?: number; html_url?: string };
+      prNumber = prJson.number;
+      prUrl = prJson.html_url;
+      logs.push(`Opened GitHub PR #${prNumber} (${branch} -> ${baseBranch}): ${prUrl}`);
+    } else {
+      const errText = await createPrRes.text();
+      logs.push(`PR creation warning (${createPrRes.status}): ${errText.slice(0, 180)}`);
+    }
+  }
+
+  return {
+    ok: true,
+    repo,
+    branch,
+    baseBranch,
+    headSha: latestCommitSha,
+    prNumber,
+    prUrl,
+    prTitle,
+    prBody,
+    filesCommitted,
+    logs,
+  };
+}
+
+/**
+ * Merges a verified GitHub Pull Request into the project's configured target branch (`expectedBaseBranch`)
+ * — NEVER into `protectedBranch`, `master`, or `main` — and cleans up the temporary feature branch.
+ */
+export async function mergeGithubPullRequestToDevelop(params: {
+  repoFullName: string;
+  prNumber: number;
+  branchName?: string | null;
+  expectedBaseBranch?: string;
+  protectedBranch?: string;
+  commitTitle: string;
+}): Promise<GithubMergeExecutionResult> {
+  const token = getGithubToken();
+  const repo = params.repoFullName.trim();
+  const expectedBase = (params.expectedBaseBranch || 'develop').trim();
+  const protectedBranch = (params.protectedBranch || 'master').trim();
+  const logs: string[] = [];
+
+  if (!token || !repo.includes('/')) {
+    return {
+      ok: false,
+      branchDeleted: false,
+      logs: ['GitHub token or repository not configured for real PR merge.'],
+      error: 'GitHub credentials missing.',
+    };
+  }
+
+  const headers = githubHeaders(token);
+
+  // 1. Verify PR exists and targets `expectedBase` (never protectedBranch/master/main)
+  const prRes = await fetch(`https://api.github.com/repos/${repo}/pulls/${params.prNumber}`, {
+    headers,
+    cache: 'no-store',
+  });
+  if (!prRes.ok) {
+    const errText = await prRes.text();
+    return {
+      ok: false,
+      branchDeleted: false,
+      logs: [`Could not load GitHub PR #${params.prNumber} (${prRes.status}): ${errText.slice(0, 160)}`],
+      error: `GitHub PR #${params.prNumber} not found (${prRes.status}).`,
+    };
+  }
+
+  const prJson = (await prRes.json()) as {
+    base?: { ref?: string };
+    head?: { ref?: string; sha?: string };
+    merged?: boolean;
+    merge_commit_sha?: string;
+    html_url?: string;
+  };
+
+  const actualBase = (prJson.base?.ref || '').trim();
+  const actualBaseLower = actualBase.toLowerCase();
+  if (
+    actualBase !== expectedBase ||
+    actualBaseLower === 'master' ||
+    actualBaseLower === 'main' ||
+    actualBaseLower === protectedBranch.toLowerCase()
+  ) {
+    return {
+      ok: false,
+      prUrl: prJson.html_url,
+      branchDeleted: false,
+      logs: [
+        `BLOCKED: PR #${params.prNumber} targets "${actualBase}", expected "${expectedBase}" (protected: "${protectedBranch}").`,
+      ],
+      error: `Security invariant violation: autonomous merge only allowed into "${expectedBase}" (never "${protectedBranch}"/master/main).`,
+    };
+  }
+
+  if (prJson.merged) {
+    logs.push(`PR #${params.prNumber} already merged into ${expectedBase} (${prJson.merge_commit_sha?.slice(0, 12)})`);
+    return {
+      ok: true,
+      mergedSha: prJson.merge_commit_sha,
+      prUrl: prJson.html_url,
+      branchDeleted: false,
+      alreadyMerged: true,
+      logs,
+    };
+  }
+
+  // 2. Squash-merge PR into expectedBase
+  const mergeRes = await fetch(
+    `https://api.github.com/repos/${repo}/pulls/${params.prNumber}/merge`,
+    {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        commit_title: params.commitTitle.slice(0, 120),
+        merge_method: 'squash',
+      }),
+    }
+  );
+
+  if (!mergeRes.ok) {
+    const errText = await mergeRes.text();
+    return {
+      ok: false,
+      prUrl: prJson.html_url,
+      branchDeleted: false,
+      logs: [`GitHub PR #${params.prNumber} merge failed (${mergeRes.status}): ${errText.slice(0, 200)}`],
+      error: `GitHub PR merge failed (${mergeRes.status}): ${errText.slice(0, 160)}`,
+    };
+  }
+
+  const mergeJson = (await mergeRes.json()) as { sha?: string; merged?: boolean };
+  const mergedSha = mergeJson.sha || prJson.head?.sha;
+  logs.push(`Merged GitHub PR #${params.prNumber} into ${expectedBase} -> ${mergedSha?.slice(0, 12)}`);
+
+  // 3. Best-effort cleanup of merged feature branch
+  let branchDeleted = false;
+  const branchToDelete = params.branchName || prJson.head?.ref;
+  if (
+    branchToDelete &&
+    branchToDelete !== expectedBase &&
+    branchToDelete !== protectedBranch &&
+    branchToDelete !== 'develop' &&
+    branchToDelete !== 'main' &&
+    branchToDelete !== 'master'
+  ) {
+    const delRes = await fetch(
+      `https://api.github.com/repos/${repo}/git/refs/heads/${encodeRepoPath(branchToDelete)}`,
+      { method: 'DELETE', headers }
+    );
+    if (delRes.ok || delRes.status === 204) {
+      branchDeleted = true;
+      logs.push(`Deleted merged feature branch ${branchToDelete}`);
+    }
+  }
+
+  return {
+    ok: true,
+    mergedSha,
+    prUrl: prJson.html_url,
+    branchDeleted,
+    logs,
+  };
+}

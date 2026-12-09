@@ -41,8 +41,9 @@ kubectl -n msp-ai-workspace rollout status statefulset/msp-postgres --timeout=18
 kubectl -n msp-ai-workspace rollout status deployment/msp-backend --timeout=180s
 
 echo "🐘 5/5 Applying PostgreSQL schema & seed inside msp-postgres-0..."
-kubectl -n msp-ai-workspace exec -i msp-postgres-0 -- psql -U msp_admin -d msp_workspace < db/migrations/001_initial_schema.sql >/dev/null
-kubectl -n msp-ai-workspace exec -i msp-postgres-0 -- psql -U msp_admin -d msp_workspace < db/seed/001_seed.sql >/dev/null
+kubectl -n msp-ai-workspace exec -i msp-postgres-0 -- psql -U msp_admin -d msp_workspace < backend/db/migrations/001_initial_schema.sql >/dev/null
+kubectl -n msp-ai-workspace exec -i msp-postgres-0 -- psql -U msp_admin -d msp_workspace < backend/db/migrations/002_configurable_project_branches.sql >/dev/null
+kubectl -n msp-ai-workspace exec -i msp-postgres-0 -- psql -U msp_admin -d msp_workspace < backend/db/seed/001_seed.sql >/dev/null
 
 echo ""
 echo "✅ Kubernetes deployment is 100% READY!"

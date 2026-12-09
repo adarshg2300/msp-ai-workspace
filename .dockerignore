@@ -1,13 +1,19 @@
 # Dependencies & build caches
 node_modules
+**/node_modules
 .next
+**/.next
+dist
+**/dist
 out
 tsconfig.tsbuildinfo
+**/*.tsbuildinfo
 
 # Local dev tooling & heavy browser binaries (never ship in container!)
 .tools
 .playwright-browsers
 test-results
+**/test-results
 playwright-report
 
 # Secrets & local env
