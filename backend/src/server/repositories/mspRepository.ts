@@ -896,18 +896,51 @@ export async function updateProjectIntegration(
 
 export async function deleteProject(
   tenantId: string,
-  projectId: string
-): Promise<{ deleted: boolean }> {
+  projectIdOrKey: string
+): Promise<{ deleted: boolean; id?: string; projectKey?: string; name?: string }> {
+  const needle = projectIdOrKey.trim();
+  if (!needle) return { deleted: false };
+
   if (!isDatabaseConfigured()) {
     const mem = getMemoryStore();
-    const before = mem.projects.length;
-    mem.projects = mem.projects.filter((p) => !(p.tenantId === tenantId && p.id === projectId));
-    return { deleted: mem.projects.length < before };
+    const target = mem.projects.find(
+      (p) =>
+        p.tenantId === tenantId &&
+        (p.id === needle || p.projectKey.toUpperCase() === needle.toUpperCase())
+    );
+    if (!target) return { deleted: false };
+
+    mem.projects = mem.projects.filter((p) => p.id !== target.id);
+    const removedTicketIds = new Set(
+      mem.tickets
+        .filter((t) => t.tenantId === tenantId && t.projectId === target.id)
+        .map((t) => t.id)
+    );
+    mem.tickets = mem.tickets.filter((t) => !removedTicketIds.has(t.id));
+    mem.approvals = mem.approvals.filter((a) => !removedTicketIds.has(a.ticketId));
+    mem.agentRuns = mem.agentRuns.filter((r) => !removedTicketIds.has(r.ticketId));
+    mem.contracts = mem.contracts.filter((c) => !removedTicketIds.has(c.ticketId));
+    mem.transitions = mem.transitions.filter((tr) => !removedTicketIds.has(tr.ticketId));
+    mem.events.unshift({
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      ticketId: null,
+      ticketKey: null,
+      agentId: 'Orchestrator',
+      level: 'INFO',
+      summary: `Project "${target.name}" (${target.projectKey}) deleted.`,
+      technicalLog: null,
+      createdAt: new Date().toISOString(),
+    });
+    return { deleted: true, id: target.id, projectKey: target.projectKey, name: target.name };
   }
 
   const res = await dbQuery(
-    `DELETE FROM projects WHERE tenant_id = $1 AND id = $2 RETURNING id, project_key, name`,
-    [tenantId, projectId]
+    `DELETE FROM projects
+     WHERE tenant_id = $1
+       AND (id = $2 OR UPPER(project_key) = UPPER($2))
+     RETURNING id, project_key, name`,
+    [tenantId, needle]
   );
   if (res.rows.length > 0) {
     const r = res.rows[0];
@@ -916,8 +949,14 @@ export async function deleteProject(
        VALUES ($1, 'Orchestrator', 'INFO', $2)`,
       [tenantId, `Project "${String(r.name)}" (${String(r.project_key)}) removed from Production.`]
     ).catch(() => {});
+    return {
+      deleted: true,
+      id: String(r.id),
+      projectKey: String(r.project_key),
+      name: String(r.name),
+    };
   }
-  return { deleted: res.rows.length > 0 };
+  return { deleted: false };
 }
 
 export async function listTickets(
@@ -1138,9 +1177,23 @@ export async function createTicket(
   const category: TicketCategory = input.category ?? 'Bug fix';
   const outOfScope = OUT_OF_SCOPE_CATEGORIES.includes(category);
   const id = `tkt-${crypto.randomUUID().slice(0, 8)}`;
+  const projectId = input.projectId || matchedProject?.id;
+  if (!projectId) {
+    return {
+      ok: false,
+      code: 'NO_PROJECT_CONFIGURED',
+      message: 'No project configured yet. Add a GitHub project on /projects first.',
+      status: 400,
+    };
+  }
+  const keyPrefix = (matchedProject?.projectKey || 'TASK').toUpperCase().replace(/[^A-Z0-9]/g, '') || 'TASK';
   const ticketKey =
-    input.ticketKey?.trim().toUpperCase() || `MSP-${Math.floor(1100 + Math.random() * 8800)}`;
-  const projectId = input.projectId || matchedProject?.id || 'proj-msp-core';
+    input.ticketKey?.trim().toUpperCase() || `${keyPrefix}-${Math.floor(1100 + Math.random() * 8800)}`;
+  const resolvedRepoName =
+    input.repositoryName?.trim() ||
+    matchedProject?.integrationConfig.githubRepo?.trim() ||
+    matchedProject?.repositories[0]?.fullName?.trim() ||
+    '';
   const now = new Date().toISOString();
 
   if (!isDatabaseConfigured()) {
@@ -1149,7 +1202,7 @@ export async function createTicket(
       id,
       tenantId,
       projectId,
-      repositoryName: input.repositoryName?.trim() || 'your-org/msp-core-api',
+      repositoryName: resolvedRepoName,
       ticketKey,
       title: input.title.trim(),
       description: input.description.trim(),
@@ -1219,7 +1272,7 @@ export async function createTicket(
         id,
         tenantId,
         projectId,
-        input.repositoryName?.trim() || '',
+        resolvedRepoName,
         ticketKey,
         input.title.trim(),
         input.description.trim(),

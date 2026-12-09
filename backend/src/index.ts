@@ -10,7 +10,7 @@ import { GET as getAudit } from '@/routes/audit';
 import { GET as getBudget } from '@/routes/budget';
 import { POST as postContractsValidate } from '@/routes/contractsValidate';
 import { GET as getOpenApi } from '@/routes/openapi';
-import { GET as getProjects, POST as postProject } from '@/routes/projects';
+import { GET as getProjects, POST as postProject, DELETE as deleteProjectRoute } from '@/routes/projects';
 import { GET as getTickets, POST as postTicket } from '@/routes/tickets';
 import { GET as getTicketById } from '@/routes/ticketById';
 import { POST as postTicketTransition } from '@/routes/ticketTransition';
@@ -141,6 +141,12 @@ export async function routeRequest(request: Request): Promise<Response> {
   // Projects
   if (pathname === '/api/projects' && method === 'GET') return getProjects(request);
   if (pathname === '/api/projects' && method === 'POST') return postProject(request);
+  const projectByIdMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+  if (projectByIdMatch && method === 'DELETE') {
+    return deleteProjectRoute(request, {
+      params: { id: decodeURIComponent(projectByIdMatch[1]) },
+    });
+  }
 
   // Tickets
   if (pathname === '/api/tickets' && method === 'GET') return getTickets(request);

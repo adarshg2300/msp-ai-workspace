@@ -66,7 +66,12 @@ export async function DELETE(
     if (!res.deleted) {
       return errorJson('NOT_FOUND', `Project "${context.params.id}" not found.`, 404);
     }
-    return okJson({ deleted: true, id: context.params.id });
+    return okJson({
+      deleted: true,
+      id: res.id ?? context.params.id,
+      projectKey: res.projectKey,
+      name: res.name,
+    });
   } catch (err) {
     return errorJson(
       'DELETE_PROJECT_FAILED',

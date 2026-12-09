@@ -192,6 +192,7 @@ interface WorkspaceContextValue {
   }>;
   // Projects, Integrations, Settings, Budget
   createDemoProject: (project: Omit<Project, 'id' | 'tenantId'>) => { ok: boolean; message: string };
+  deleteProject: (projectId: string) => Promise<{ ok: boolean; message: string }>;
   updateProjectBranches: (
     projectId: string,
     branches: { workingBranch: string; protectedBranch: string }
@@ -1642,6 +1643,68 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [notify]
   );
 
+  const deleteProject = useCallback(
+    async (projectId: string): Promise<{ ok: boolean; message: string }> => {
+      const target = stateRef.current.projects.find((p) => p.id === projectId);
+      const label = target ? `${target.name} (${target.key})` : projectId;
+
+      if (stateRef.current.appMode === 'prod') {
+        setProdActionLoading(true);
+        try {
+          const res = await fetch(`/api/prod/projects/${encodeURIComponent(projectId)}`, {
+            method: 'DELETE',
+          });
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok || !json?.ok) {
+            const msg = json?.error?.message || `Failed to delete project "${label}".`;
+            notify('ERROR', 'Delete Project Failed', msg);
+            return { ok: false, message: msg };
+          }
+          await refreshProdStatus();
+          const msg = `Deleted project "${label}" and its synced tickets. You can now add another GitHub project.`;
+          notify('SUCCESS', 'Project Deleted', msg);
+          return { ok: true, message: msg };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Network error deleting project.';
+          notify('ERROR', 'Delete Project Failed', msg);
+          return { ok: false, message: msg };
+        } finally {
+          setProdActionLoading(false);
+        }
+      }
+
+      setState((prev) => {
+        const remainingProjects = prev.projects.filter((p) => p.id !== projectId);
+        const removedTicketIds = new Set(
+          prev.tickets.filter((t) => t.projectId === projectId).map((t) => t.id)
+        );
+        const remainingTickets = prev.tickets.filter((t) => !removedTicketIds.has(t.id));
+        const remainingApprovals = prev.approvals.filter((a) => !removedTicketIds.has(a.ticketId));
+        const activeDeleted =
+          prev.simulation.activeTicketId && removedTicketIds.has(prev.simulation.activeTicketId);
+        const nextActive = activeDeleted
+          ? remainingTickets.find(
+              (t) => t.tenantId === prev.activeTenantId && (t.environment ?? 'demo') === prev.appMode
+            )?.id ?? null
+          : prev.simulation.activeTicketId;
+        return {
+          ...prev,
+          projects: remainingProjects,
+          tickets: remainingTickets,
+          approvals: remainingApprovals,
+          simulation: {
+            ...prev.simulation,
+            activeTicketId: nextActive,
+          },
+        };
+      });
+      const msg = `Deleted project "${label}".`;
+      notify('SUCCESS', 'Project Deleted', msg);
+      return { ok: true, message: msg };
+    },
+    [notify, refreshProdStatus]
+  );
+
   const updateProjectBranches = useCallback(
     async (
       projectId: string,
@@ -2002,6 +2065,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     deleteProdTicket,
     syncJiraTickets,
     createDemoProject,
+    deleteProject,
     updateProjectBranches,
     toggleIntegration,
     updateSettings,

@@ -1,7 +1,7 @@
 import { assertAuthorized } from '@/domain/permissions/rbac';
 import { extractRequestContext, requireApiAuth } from '@/server/auth/apiAuth';
 import { errorJson, okJson } from '@/server/http/response';
-import { createProject, listProjects } from '@/server/repositories/mspRepository';
+import { createProject, deleteProject, listProjects } from '@/server/repositories/mspRepository';
 
 export const dynamic = 'force-dynamic';
 
@@ -60,6 +60,33 @@ export async function POST(request: Request) {
     return errorJson(
       'CREATE_PROJECT_FAILED',
       err instanceof Error ? err.message : 'Failed to create project',
+      500
+    );
+  }
+}
+
+export async function DELETE(
+  request: Request,
+  context: { params: { id: string } }
+) {
+  const auth = requireApiAuth(request);
+  if ('error' in auth) return auth.error;
+
+  const perm = assertAuthorized(auth.ctx.role, 'settings:edit', 'delete project');
+  if (!perm.allowed) {
+    return errorJson('FORBIDDEN', perm.reason, 403);
+  }
+
+  try {
+    const res = await deleteProject(auth.ctx.tenantId, context.params.id);
+    if (!res.deleted) {
+      return errorJson('NOT_FOUND', `Project "${context.params.id}" not found.`, 404);
+    }
+    return okJson({ deleted: true, id: res.id ?? context.params.id, projectKey: res.projectKey, name: res.name });
+  } catch (err) {
+    return errorJson(
+      'DELETE_PROJECT_FAILED',
+      err instanceof Error ? err.message : 'Failed to delete project',
       500
     );
   }

@@ -124,6 +124,21 @@ export async function syncJiraIssuesForTenant(
     autoSyncState.syncing = true;
     try {
       const projects = await listProjects(tenantId);
+      if (projects.length === 0) {
+        autoSyncState.lastSyncedAt = new Date().toISOString();
+        autoSyncState.lastImportedCount = 0;
+        autoSyncState.lastScanned = 0;
+        autoSyncState.lastError = null;
+        return {
+          ok: true,
+          jql: '',
+          scanned: 0,
+          importedCount: 0,
+          skippedCount: 0,
+          importedKeys: [],
+          importedTicketIds: [],
+        };
+      }
       const requestedKey = options?.projectKey?.trim().toUpperCase();
       const matchedProj = requestedKey
         ? projects.find(

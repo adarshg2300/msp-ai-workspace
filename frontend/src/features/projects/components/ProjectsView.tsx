@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
   GitBranch,
   Lock,
   Plus,
+  RefreshCw,
   Trash2,
   Webhook,
   X,
@@ -35,7 +37,8 @@ const READINESS_LABELS: Array<{ key: keyof Project['readiness']; label: string }
 ];
 
 export function ProjectsView() {
-  const { state, tenantProjects, createDemoProject, refreshProdStatus } = useWorkspace();
+  const { state, tenantProjects, createDemoProject, deleteProject, refreshProdStatus } =
+    useWorkspace();
   const isProd = state.appMode === 'prod';
   const defaultOwner = state.prodConfig.githubOrg || '';
   const defaultJiraUrl = state.prodConfig.jiraSiteUrl || '';
@@ -60,6 +63,11 @@ export function ProjectsView() {
   const [newRepo, setNewRepo] = useState('');
   const [newProtectedBranch, setNewProtectedBranch] = useState('master');
   const [newWorkingBranch, setNewWorkingBranch] = useState('develop');
+  const [modalBranches, setModalBranches] = useState<Array<{ name: string; protected: boolean }>>(
+    []
+  );
+  const [loadingModalBranches, setLoadingModalBranches] = useState(false);
+  const [modalBranchNotice, setModalBranchNotice] = useState<string | null>(null);
   const [newJiraUrl, setNewJiraUrl] = useState('');
   const [newGhSecret, setNewGhSecret] = useState('');
   const [newJiraSecret, setNewJiraSecret] = useState('');
@@ -77,6 +85,8 @@ export function ProjectsView() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const selectedProject = tenantProjects.find((p) => p.id === selectedId) ?? tenantProjects[0];
 
@@ -269,19 +279,66 @@ export function ProjectsView() {
     }
   };
 
-  const handleDeleteProdProject = async (project: Project) => {
-    if (!isProd) return;
-    setDeletingId(project.id);
+  const handleConfirmDeleteProject = async () => {
+    if (!confirmDeleteProject) return;
+    setDeleteError(null);
+    setDeletingId(confirmDeleteProject.id);
     try {
-      const res = await fetch(`/api/prod/projects/${encodeURIComponent(project.id)}`, {
-        method: 'DELETE',
-      });
+      const res = await deleteProject(confirmDeleteProject.id);
       if (res.ok) {
-        await refreshProdStatus();
-        if (selectedId === project.id) setSelectedId('');
+        if (selectedId === confirmDeleteProject.id) setSelectedId('');
+        setConfirmDeleteProject(null);
+      } else {
+        setDeleteError(res.message || 'Failed to delete project.');
       }
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const fetchModalRepoBranches = async () => {
+    const raw = newRepo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '');
+    const repoSlug = raw.includes('/') ? raw : defaultOwner && raw ? `${defaultOwner}/${raw}` : raw;
+    if (!repoSlug || !repoSlug.includes('/')) {
+      setModalBranchNotice('Enter a valid GitHub repo in owner/repo format first.');
+      return;
+    }
+    setLoadingModalBranches(true);
+    setModalBranchNotice(null);
+    try {
+      const res = await fetch(`/api/prod/github/branches?repo=${encodeURIComponent(repoSlug)}`, {
+        cache: 'no-store',
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        setModalBranchNotice(json?.error?.message || 'Could not load branches from GitHub.');
+        return;
+      }
+      const list = Array.isArray(json.data?.branches)
+        ? (json.data.branches as Array<{ name: string; protected: boolean }>)
+        : [];
+      setModalBranches(list);
+      const names = list.map((b) => b.name);
+      const detectedMaster =
+        json.data?.defaultBranch ||
+        names.find((n) => n === 'main' || n === 'master') ||
+        'main';
+      setNewProtectedBranch(detectedMaster);
+      const detectedWorking =
+        names.find((n) => n === 'develop') ||
+        names.find((n) => n === 'dev') ||
+        names.find((n) => n !== detectedMaster && !['main', 'master'].includes(n.toLowerCase())) ||
+        'develop';
+      setNewWorkingBranch(detectedWorking);
+      setModalBranchNotice(
+        json.data?.source === 'github'
+          ? `Loaded ${list.length} live branch(es) from ${repoSlug}.`
+          : `Using default branch presets (${json.data?.error || 'GitHub token not connected'}).`
+      );
+    } catch {
+      setModalBranchNotice('Failed to contact backend branch API.');
+    } finally {
+      setLoadingModalBranches(false);
     }
   };
 
@@ -302,6 +359,8 @@ export function ProjectsView() {
           type="button"
           onClick={() => {
             setFormError(null);
+            setModalBranches([]);
+            setModalBranchNotice(null);
             if (!newRepo && isProd && defaultOwner) setNewRepo(`${defaultOwner}/`);
             if (!newJiraUrl && isProd && defaultJiraUrl) setNewJiraUrl(defaultJiraUrl);
             setModalOpen(true);
@@ -328,7 +387,14 @@ export function ProjectsView() {
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
-              onClick={() => setModalOpen(true)}
+              onClick={() => {
+                setFormError(null);
+                setModalBranches([]);
+                setModalBranchNotice(null);
+                if (!newRepo && isProd && defaultOwner) setNewRepo(`${defaultOwner}/`);
+                if (!newJiraUrl && isProd && defaultJiraUrl) setNewJiraUrl(defaultJiraUrl);
+                setModalOpen(true);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-4 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
             >
               <Plus className="h-3.5 w-3.5" /> Add Project
@@ -354,11 +420,18 @@ export function ProjectsView() {
           const active = selectedProject?.id === project.id;
 
           return (
-            <button
+            <div
               key={project.id}
-              type="button"
+              role="button"
+              tabIndex={0}
               onClick={() => setSelectedId(project.id)}
-              className={`flex flex-col rounded-xl border-2 bg-white p-4 text-left shadow-card transition ${
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setSelectedId(project.id);
+                }
+              }}
+              className={`flex cursor-pointer flex-col rounded-xl border-2 bg-white p-4 text-left shadow-card transition ${
                 active ? 'border-amber-400 ring-2 ring-amber-200' : 'border-slate-200 hover:border-slate-300'
               }`}
             >
@@ -366,25 +439,46 @@ export function ProjectsView() {
                 <span className="rounded bg-ink-900 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-400">
                   {project.key}
                 </span>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                    fullyReady
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : 'bg-amber-100 text-amber-900'
-                  }`}
-                >
-                  {isProd
-                    ? fullyReady
-                      ? 'Active'
-                      : 'Setup Pending'
-                    : fullyReady
-                    ? 'Ready (Demo)'
-                    : 'Config Incomplete'}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      fullyReady
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-900'
+                    }`}
+                  >
+                    {isProd
+                      ? fullyReady
+                        ? 'Active'
+                        : 'Setup Pending'
+                      : fullyReady
+                      ? 'Ready (Demo)'
+                      : 'Config Incomplete'}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid={`delete-project-card-${project.key}`}
+                    title={`Delete ${project.name}`}
+                    disabled={deletingId === project.id}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDeleteError(null);
+                      setConfirmDeleteProject(project);
+                    }}
+                    className="inline-flex items-center justify-center rounded-md border border-red-200 bg-red-50 p-1 text-red-600 transition hover:bg-red-100 hover:text-red-800 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
 
               <h2 className="mt-2.5 text-sm font-extrabold text-ink-900">{project.name}</h2>
               <p className="mt-1 line-clamp-2 text-xs text-ink-600">{project.description}</p>
+              {(project.integrationConfig?.githubRepo || project.repositories[0]?.fullName) && (
+                <div className="mt-1.5 truncate font-mono text-[10px] text-blue-700">
+                  {project.integrationConfig?.githubRepo || project.repositories[0]?.fullName}
+                </div>
+              )}
 
               <div className="mt-3 flex flex-wrap gap-1">
                 {project.techStack.slice(0, 4).map((tech) => (
@@ -411,7 +505,7 @@ export function ProjectsView() {
                   />
                 </div>
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
@@ -437,17 +531,19 @@ export function ProjectsView() {
                   label={selectedProject.ticketSystem}
                   isProd={isProd}
                 />
-                {isProd && (
-                  <button
-                    type="button"
-                    disabled={deletingId === selectedProject.id}
-                    onClick={() => handleDeleteProdProject(selectedProject)}
-                    className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    {deletingId === selectedProject.id ? 'Deleting...' : 'Delete'}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  data-testid="delete-selected-project-btn"
+                  disabled={deletingId === selectedProject.id}
+                  onClick={() => {
+                    setDeleteError(null);
+                    setConfirmDeleteProject(selectedProject);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-[11px] font-bold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {deletingId === selectedProject.id ? 'Deleting...' : 'Delete Project'}
+                </button>
               </div>
             </div>
 
@@ -859,18 +955,34 @@ export function ProjectsView() {
                   GitHub Repository (owner/repo) *
                   <InfoTooltip
                     title="GitHub Repository"
-                    description="Your GitHub username/organization and repo name separated by a slash. AI agents branch ai/* from develop and open PRs here."
+                    description="Your GitHub username/organization and repo name separated by a slash (or paste full https://github.com/owner/repo URL). AI agents branch ai/* from your working branch and open PRs here."
                     example="my-org/payments-api"
                   />
                 </label>
-                <input
-                  required
-                  type="text"
-                  value={newRepo}
-                  onChange={(e) => setNewRepo(e.target.value)}
-                  placeholder={defaultOwner ? `${defaultOwner}/my-repo` : 'owner/my-repo'}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
-                />
+                <div className="mt-1 flex gap-2">
+                  <input
+                    required
+                    type="text"
+                    value={newRepo}
+                    onChange={(e) => setNewRepo(e.target.value)}
+                    placeholder={defaultOwner ? `${defaultOwner}/my-repo` : 'owner/my-repo'}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={fetchModalRepoBranches}
+                    disabled={loadingModalBranches || !newRepo.trim()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-[11px] font-bold text-ink-800 hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${loadingModalBranches ? 'animate-spin' : ''}`}
+                    />
+                    {loadingModalBranches ? 'Loading...' : 'Load Branches'}
+                  </button>
+                </div>
+                {modalBranchNotice && (
+                  <p className="mt-1 text-[11px] text-blue-700">{modalBranchNotice}</p>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -885,6 +997,7 @@ export function ProjectsView() {
                   <input
                     required
                     type="text"
+                    list="modal-github-branches"
                     value={newProtectedBranch}
                     onChange={(e) => setNewProtectedBranch(e.target.value)}
                     placeholder="master or main"
@@ -902,13 +1015,33 @@ export function ProjectsView() {
                   <input
                     required
                     type="text"
+                    list="modal-github-branches"
                     value={newWorkingBranch}
                     onChange={(e) => setNewWorkingBranch(e.target.value)}
                     placeholder="develop or dev"
                     className="mt-1 w-full rounded-lg border border-emerald-200 bg-emerald-50/40 px-3 py-2 font-mono"
                   />
                 </div>
+                <datalist id="modal-github-branches">
+                  {modalBranches.map((b) => (
+                    <option key={b.name} value={b.name} />
+                  ))}
+                </datalist>
               </div>
+              {modalBranches.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-surface-50 px-2.5 py-2 text-[10px]">
+                  <span className="font-bold text-ink-600">Repo branches:</span>
+                  {modalBranches.map((b) => (
+                    <span
+                      key={b.name}
+                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-ink-800"
+                    >
+                      {b.name}
+                      {b.protected && <Lock className="h-2.5 w-2.5 text-rose-600" />}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {isProd && (
                 <div>
@@ -1148,6 +1281,81 @@ export function ProjectsView() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Project Confirmation Modal */}
+      {confirmDeleteProject && (
+        <div
+          data-testid="delete-project-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[1px]"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-red-200 bg-white p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-700">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-extrabold text-ink-900">Delete Project?</h2>
+                  <p className="text-xs text-ink-500">
+                    {confirmDeleteProject.name} ({confirmDeleteProject.key})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(deletingId)}
+                onClick={() => setConfirmDeleteProject(null)}
+                className="rounded p-1 text-ink-500 hover:bg-surface-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2 rounded-lg border border-red-100 bg-red-50/60 p-3 text-xs text-red-900">
+              <p>
+                This will permanently remove{' '}
+                <span className="font-bold">{confirmDeleteProject.name}</span>{' '}
+                {confirmDeleteProject.integrationConfig?.githubRepo ? (
+                  <>
+                    (<code className="font-mono">{confirmDeleteProject.integrationConfig.githubRepo}</code>)
+                  </>
+                ) : null}{' '}
+                along with its synced tickets, approvals, and webhook configuration.
+              </p>
+              <p className="text-[11px] text-red-700">
+                Your actual GitHub repository and Jira issues remain untouched — you can connect another GitHub project immediately after deleting.
+              </p>
+            </div>
+
+            {deleteError && (
+              <div className="mt-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+                {deleteError}
+              </div>
+            )}
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(deletingId)}
+                onClick={() => setConfirmDeleteProject(null)}
+                className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-semibold text-ink-700 hover:bg-surface-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-delete-project-btn"
+                disabled={Boolean(deletingId)}
+                onClick={handleConfirmDeleteProject}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {deletingId ? 'Deleting...' : 'Yes, Delete Project'}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -471,4 +471,75 @@ describe('Production Backend REST API (Tickets, Projects, Transitions, Contracts
     expect(merge.payload.base_branch).toBe('dev');
     expect(merge.payload.merge_status).toBe('MERGED');
   });
+
+  it('deletes a project cleanly (cascading tickets) and supports onboarding a different GitHub project', async () => {
+    const { POST: postProdProject } = await import('@/routes/prod/projects');
+    const { DELETE: deleteProdProject } = await import('@/routes/prod/projectById');
+
+    // Delete the default MSP project by key/id
+    const delRes = await deleteProdProject(
+      new Request('http://localhost:4000/api/prod/projects/proj-msp-core', {
+        method: 'DELETE',
+        headers: { 'x-user-role': 'Admin' },
+      }),
+      { params: { id: 'proj-msp-core' } }
+    );
+    expect(delRes.status).toBe(200);
+    const delJson = await delRes.json();
+    expect(delJson.data.deleted).toBe(true);
+    expect(delJson.data.projectKey).toBe('MSP');
+
+    // Confirm project list and tickets are empty
+    const listAfterDel = await (await getProjects(new Request('http://localhost:4000/api/projects'))).json();
+    expect(listAfterDel.data.projects).toHaveLength(0);
+
+    // Creating a ticket when 0 projects exist returns clean 400 instead of falling back to deleted proj-msp-core
+    const noProjTicket = await postTicket(
+      new Request('http://localhost:4000/api/tickets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Orphan ticket',
+          description: 'Should fail cleanly when no project exists.',
+        }),
+      })
+    );
+    expect(noProjTicket.status).toBe(400);
+
+    // Onboard a completely different GitHub repository
+    const newProjRes = await postProdProject(
+      new Request('http://localhost:4000/api/prod/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          projectKey: 'SHOP',
+          name: 'Shop Backend API',
+          repoFullName: 'my-org/shop-backend',
+          integrationConfig: {
+            githubRepo: 'my-org/shop-backend',
+            workingBranch: 'develop',
+            protectedBranch: 'main',
+          },
+        }),
+      })
+    );
+    expect(newProjRes.status).toBe(201);
+    const shopProj = (await newProjRes.json()).data.project;
+
+    const shopTicketRes = await postTicket(
+      new Request('http://localhost:4000/api/tickets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Add checkout tax calculation',
+          description: 'Compute regional GST during checkout.',
+        }),
+      })
+    );
+    expect(shopTicketRes.status).toBe(201);
+    const shopTicket = (await shopTicketRes.json()).data.ticket;
+    expect(shopTicket.projectId).toBe(shopProj.id);
+    expect(shopTicket.repositoryName).toBe('my-org/shop-backend');
+    expect(shopTicket.ticketKey).toMatch(/^SHOP-/);
+  });
 });
