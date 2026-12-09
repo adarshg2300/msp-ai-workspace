@@ -17,6 +17,7 @@ import {
   type DbContractRecord,
   type DbTransitionRecord,
 } from '@/server/repositories/mspRepository';
+import { getVaultSecurityStatus } from '@/server/security/secretVault';
 
 export const dynamic = 'force-dynamic';
 
@@ -29,9 +30,10 @@ export async function GET(request: Request) {
   try {
     const ctx = extractRequestContext(request);
     const database = await checkDatabaseHealth();
+    const security = getVaultSecurityStatus();
     const aiProvider = getActiveAiProvider();
 
-    const aiConfigured =
+    const envAiConfigured =
       (aiProvider === 'gemini' && Boolean(process.env.GEMINI_API_KEY?.trim())) ||
       (aiProvider === 'groq' && Boolean(process.env.GROQ_API_KEY?.trim())) ||
       (aiProvider === 'anthropic' && Boolean(process.env.ANTHROPIC_API_KEY?.trim()));
@@ -46,14 +48,14 @@ export async function GET(request: Request) {
 
     const githubOrg = (process.env.GITHUB_ORG || '').trim();
     const githubRepo = (process.env.GITHUB_REPO || '').trim();
-    const githubConnected = Boolean(githubOrg && githubRepo && process.env.GITHUB_TOKEN?.trim());
-    const githubWebhookConfigured = Boolean(process.env.GITHUB_WEBHOOK_SECRET?.trim());
+    const envGithubConnected = Boolean(githubOrg && githubRepo && process.env.GITHUB_TOKEN?.trim());
+    const envGithubWebhookConfigured = Boolean(process.env.GITHUB_WEBHOOK_SECRET?.trim());
 
     const jiraSiteUrl = (process.env.JIRA_BASE_URL || '').trim();
-    const jiraConnected = Boolean(
+    const envJiraConnected = Boolean(
       jiraSiteUrl && process.env.JIRA_EMAIL?.trim() && process.env.JIRA_API_TOKEN?.trim()
     );
-    const jiraWebhookConfigured = Boolean(process.env.JIRA_WEBHOOK_SECRET?.trim());
+    const envJiraWebhookConfigured = Boolean(process.env.JIRA_WEBHOOK_SECRET?.trim());
 
     const [projects, tickets, events, approvals, agentRuns, transitions, contracts, budget] =
       await Promise.all([
@@ -66,6 +68,33 @@ export async function GET(request: Request) {
         listContractsForTenant(ctx.tenantId, 500),
         getTenantBudget(ctx.tenantId),
       ]);
+
+    const hasProjectAi = projects.some((p) => Boolean(p.integrationConfig?.hasAiApiKey));
+    const hasProjectGithub = projects.some((p) =>
+      Boolean(
+        p.integrationConfig?.githubRepo &&
+          (p.integrationConfig?.hasGithubToken || process.env.GITHUB_TOKEN?.trim())
+      )
+    );
+    const hasProjectGithubWebhook = projects.some((p) =>
+      Boolean(p.integrationConfig?.hasGithubWebhookSecret)
+    );
+    const hasProjectJira = projects.some((p) =>
+      Boolean(
+        p.integrationConfig?.jiraSiteUrl &&
+          p.integrationConfig?.jiraEmail &&
+          (p.integrationConfig?.hasJiraApiToken || process.env.JIRA_API_TOKEN?.trim())
+      )
+    );
+    const hasProjectJiraWebhook = projects.some((p) =>
+      Boolean(p.integrationConfig?.hasJiraWebhookSecret)
+    );
+
+    const aiConfigured = envAiConfigured || hasProjectAi;
+    const githubConnected = envGithubConnected || hasProjectGithub;
+    const githubWebhookConfigured = envGithubWebhookConfigured || hasProjectGithubWebhook;
+    const jiraConnected = envJiraConnected || hasProjectJira;
+    const jiraWebhookConfigured = envJiraWebhookConfigured || hasProjectJiraWebhook;
 
     const transitionsByTicket = new Map<string, DbTransitionRecord[]>();
     for (const tr of transitions) {
@@ -121,6 +150,7 @@ export async function GET(request: Request) {
 
     return okJson({
       database,
+      security,
       liveIntegrations: {
         aiProvider,
         aiModel: selectOptimizedModel(aiProvider, 'A1', 'low'),
@@ -133,7 +163,7 @@ export async function GET(request: Request) {
         jiraSiteUrl,
         jiraConnected,
         jiraWebhookConfigured,
-        jiraAutoSync: getJiraAutoSyncStatus(),
+        jiraAutoSync: getJiraAutoSyncStatus(hasProjectJira),
         records: integrations,
       },
       budget,

@@ -40,9 +40,20 @@ export async function PATCH(
     return okJson({ project: updated });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to update project integrations';
-    const isValidation = msg.toLowerCase().includes('working target branch');
+    const lower = msg.toLowerCase();
+    const isValidation =
+      lower.includes('working target branch') ||
+      lower.includes('must use https') ||
+      lower.includes('private') ||
+      lower.includes('not allowed') ||
+      lower.includes('invalid');
+    const isMissingVaultKey = msg.includes('MSP_ENCRYPTION_KEY');
     return errorJson(
-      isValidation ? 'INVALID_BRANCH_CONFIG' : 'UPDATE_PROJECT_FAILED',
+      isValidation
+        ? 'INVALID_PROJECT_CONFIG'
+        : isMissingVaultKey
+        ? 'VAULT_KEY_MISSING'
+        : 'UPDATE_PROJECT_FAILED',
       msg,
       isValidation ? 400 : 500
     );

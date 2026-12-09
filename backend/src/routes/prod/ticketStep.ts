@@ -29,6 +29,7 @@ import {
   isSafeRepoPath,
   listRepoFiles,
   mergeGithubPullRequestToDevelop,
+  normalizeGithubRepoSlug,
   selectCompactRepoTree,
   type FilePatchOp,
   type PlannedFileEdit,
@@ -38,6 +39,7 @@ import { requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { errorJson, okJson } from '@/server/http/response';
 import {
   createApprovalRecord,
+  getProjectDecryptedSecrets,
   getTenantBudget,
   getTicketDetail,
   listProjects,
@@ -48,6 +50,7 @@ import {
   updateTicketExecutionFields,
   type DbContractRecord,
 } from '@/server/repositories/mspRepository';
+import { redactSecretsInText } from '@/server/security/secretVault';
 
 function slugify(text: string): string {
   return text
@@ -113,12 +116,13 @@ function buildImplementationDiffContext(
 
 async function fetchRealGithubBranchSha(
   repoFullName: string,
-  branchName = 'develop'
+  branchName = 'develop',
+  githubTokenOverride?: string
 ): Promise<string | null> {
-  const token = (process.env.GITHUB_TOKEN || '').trim();
-  const cleanRepo = repoFullName.trim();
+  const token = (githubTokenOverride || process.env.GITHUB_TOKEN || '').trim();
+  const cleanRepo = normalizeGithubRepoSlug(repoFullName);
   const cleanBranch = branchName.trim() || 'develop';
-  if (!token || !cleanRepo || !cleanRepo.includes('/')) return null;
+  if (!token || !cleanRepo) return null;
   try {
     const encoded = cleanBranch
       .split('/')
@@ -147,6 +151,8 @@ async function runLiveAgent(params: {
   userPrompt: string;
   maxOutputTokens?: number;
   providerOverride?: AiProviderKind | 'inherit';
+  modelOverride?: string;
+  apiKeyOverride?: string;
 }): Promise<{
   provider: string;
   model: string;
@@ -159,7 +165,7 @@ async function runLiveAgent(params: {
 }> {
   const start = Date.now();
   const provider = getActiveAiProvider(params.providerOverride);
-  const model = selectOptimizedModel(provider, params.agentId, params.risk);
+  const model = selectOptimizedModel(provider, params.agentId, params.risk, params.modelOverride);
   try {
     const res = await runCostOptimizedCompletion({
       agentId: params.agentId,
@@ -168,12 +174,15 @@ async function runLiveAgent(params: {
       userPrompt: params.userPrompt,
       maxOutputTokens: params.maxOutputTokens ?? 1200,
       providerOverride: params.providerOverride,
+      modelOverride: params.modelOverride,
+      apiKeyOverride: params.apiKeyOverride,
     });
     return {
       ...res,
       durationMs: Math.max(1, Date.now() - start),
     };
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'AI provider call failed';
     return {
       provider,
       model,
@@ -182,7 +191,7 @@ async function runLiveAgent(params: {
       outputTokens: 0,
       estimatedCostUsd: 0,
       durationMs: Math.max(1, Date.now() - start),
-      error: err instanceof Error ? err.message : 'AI provider call failed',
+      error: redactSecretsInText(rawMsg, [params.apiKeyOverride]),
     };
   }
 }
@@ -254,7 +263,16 @@ export async function POST(
     }
 
     const project = projects.find((p) => p.id === ticket.projectId) ?? projects[0];
+    const projectSecrets = project
+      ? await getProjectDecryptedSecrets(tenantId, project.id).catch(() => null)
+      : null;
     const projectAiProvider = project?.integrationConfig?.aiProvider ?? 'inherit';
+    const projectAiModel = project?.integrationConfig?.aiModel?.trim() || undefined;
+    const projectAiApiKey = projectSecrets?.aiApiKey?.trim() || undefined;
+    const projectGithubToken = (projectSecrets?.githubToken || process.env.GITHUB_TOKEN || '').trim();
+    const knownSecrets = [projectGithubToken, projectAiApiKey, projectSecrets?.jiraApiToken].filter(
+      (s): s is string => Boolean(s && s.length >= 6)
+    );
     const projectWorkingBranch =
       project?.integrationConfig?.workingBranch?.trim() ||
       project?.repositories[0]?.defaultBranch?.trim() ||
@@ -400,11 +418,9 @@ export async function POST(
         return okJson({ ticket: esc.ticket, message: reason });
       }
 
-      const githubTokenConfiguredForA1 = Boolean(
-        (process.env.GITHUB_TOKEN || '').trim() && repoName.includes('/')
-      );
+      const githubTokenConfiguredForA1 = Boolean(projectGithubToken && repoName.includes('/'));
       const a1RepoFiles = githubTokenConfiguredForA1
-        ? await listRepoFiles(repoName, targetBranch)
+        ? await listRepoFiles(repoName, targetBranch, projectGithubToken)
         : [];
       const compactRepoTree = selectCompactRepoTree(a1RepoFiles, 180);
       const keywordMatchedCandidates = findMatchingRepoFiles(
@@ -419,6 +435,8 @@ export async function POST(
         agentId: 'A1',
         risk: ticket.risk,
         providerOverride: projectAiProvider,
+        modelOverride: projectAiModel,
+        apiKeyOverride: projectAiApiKey,
         maxOutputTokens: 1400,
         systemPrompt: [
           'You are Agent A1 (Requirement Analysis Agent) in an autonomous software delivery pipeline.',
@@ -539,12 +557,13 @@ export async function POST(
         generated_at: nowIso,
       };
 
+      const safeA1Error = aiRes.error ? redactSecretsInText(aiRes.error, knownSecrets) : null;
       const run = await recordAgentRun(tenantId, {
         ticketId: ticket.id,
         ticketKey: ticket.ticketKey,
         agentId: 'A1',
         stage: 'ANALYZING',
-        status: aiRes.error ? 'Failed' : 'Completed',
+        status: safeA1Error ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
         turnsUsed: 1,
         maxTurns: 40,
@@ -552,16 +571,16 @@ export async function POST(
         outputTokens: aiRes.outputTokens,
         estimatedCostUsd: aiRes.estimatedCostUsd,
         inputSummary: `${ticket.ticketKey} (${ticket.title})`,
-        outputSummary: aiRes.error
-          ? `AI provider fallback: ${aiRes.error.slice(0, 180)}`
+        outputSummary: safeA1Error
+          ? `AI provider fallback: ${safeA1Error.slice(0, 180)}`
           : `RequirementSpec v${specVersion} generated (${rawAffected.length} target file(s), clarity ${clarityScore}) via ${aiRes.provider}:${aiRes.model}`,
-        errorMessage: aiRes.error ?? null,
+        errorMessage: safeA1Error,
         logs: [
           `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)}`,
           `Repo Tree Scanned: ${a1RepoFiles.length} total / ${compactRepoTree.length} sent to A1`,
           `Discovered Target Paths: ${rawAffected.map((a) => a.path).join(', ')}`,
           `Tokens: ${aiRes.inputTokens} in / ${aiRes.outputTokens} out · Duration: ${aiRes.durationMs}ms`,
-          ...(aiRes.error ? [`Warning: ${aiRes.error}`] : ['Validated RequirementSpec JSONB stored in PostgreSQL']),
+          ...(safeA1Error ? [`Warning: ${safeA1Error}`] : ['Validated RequirementSpec JSONB stored in PostgreSQL']),
         ],
         durationMs: aiRes.durationMs,
       });
@@ -635,7 +654,7 @@ export async function POST(
       const latestSpecContract = [...contracts].reverse().find((c) => c.contractKind === 'RequirementSpec');
       const latestSpec = latestSpecContract?.payload as RequirementSpec | undefined;
 
-      const githubTokenConfigured = Boolean((process.env.GITHUB_TOKEN || '').trim() && repoName.includes('/'));
+      const githubTokenConfigured = Boolean(projectGithubToken && repoName.includes('/'));
 
       // 7a. Inspect real repository tree on `targetBranch` and fetch candidate target file(s)
       const a1PriorityPaths = (latestSpec?.affected || [])
@@ -651,12 +670,14 @@ export async function POST(
         .filter(Boolean)
         .join('\n');
 
-      const repoFiles = githubTokenConfigured ? await listRepoFiles(repoName, targetBranch) : [];
+      const repoFiles = githubTokenConfigured
+        ? await listRepoFiles(repoName, targetBranch, projectGithubToken)
+        : [];
       const compactA2Tree = selectCompactRepoTree(repoFiles, 120);
       const matchedPaths = findMatchingRepoFiles(repoFiles, searchHintText, 4, a1PriorityPaths);
       const fetchedFiles: RepoFileContent[] = [];
       for (const p of matchedPaths) {
-        const fc = await fetchRepoFileContent(repoName, p, targetBranch);
+        const fc = await fetchRepoFileContent(repoName, p, targetBranch, projectGithubToken);
         if (fc) fetchedFiles.push(fc);
       }
 
@@ -697,6 +718,8 @@ export async function POST(
         agentId: 'A2',
         risk: ticket.risk,
         providerOverride: projectAiProvider,
+        modelOverride: projectAiModel,
+        apiKeyOverride: projectAiApiKey,
         maxOutputTokens: 3200,
         systemPrompt: [
           `You are Agent A2 (Development Agent). Target branch is "${targetBranch}" ONLY (never "${protectedBranch}"/master/main).`,
@@ -746,7 +769,9 @@ export async function POST(
 
           const existing =
             fetchedFiles.find((f) => f.path === editPath) ||
-            (githubTokenConfigured ? await fetchRepoFileContent(repoName, editPath, targetBranch) : null);
+            (githubTokenConfigured
+              ? await fetchRepoFileContent(repoName, editPath, targetBranch, projectGithubToken)
+              : null);
 
           const rawPatches = Array.isArray(rawEdit.patches)
             ? (rawEdit.patches as Array<Record<string, unknown>>)
@@ -810,16 +835,19 @@ export async function POST(
         const safeSlug = slugify(ticket.title);
         const modPath = `docs/ai-changes/${ticket.ticketKey}.md`;
         const existingNote = githubTokenConfigured
-          ? await fetchRepoFileContent(repoName, modPath, targetBranch)
+          ? await fetchRepoFileContent(repoName, modPath, targetBranch, projectGithubToken)
           : null;
 
+        const safeNoteAiErr = aiRes.error
+          ? redactSecretsInText(aiRes.error, knownSecrets).slice(0, 140)
+          : '';
         const noteContent = [
           `# ${ticket.ticketKey}: ${ticket.title}`,
           '',
           `- **Feature Branch:** \`${requestedBranch}\` → **Target Branch:** \`${targetBranch}\``,
           `- **Protected Master Branch:** \`${protectedBranch}\``,
           `- **Generated At:** ${nowIso}`,
-          `- **AI Engine:** ${aiRes.error ? `Fallback (${aiRes.error.slice(0, 140)})` : `${aiRes.provider}:${aiRes.model}`}`,
+          `- **AI Engine:** ${safeNoteAiErr ? `Fallback (${safeNoteAiErr})` : `${aiRes.provider}:${aiRes.model}`}`,
           '',
           '## Description',
           ticket.description,
@@ -857,6 +885,7 @@ export async function POST(
               branchName: requestedBranch,
               baseBranch: targetBranch,
               protectedBranch,
+              githubToken: projectGithubToken,
               ticketKey: ticket.ticketKey,
               ticketTitle: ticket.title,
               ticketDescription: ticket.description,
@@ -870,7 +899,7 @@ export async function POST(
       const finalBranch = ghExec?.branch || requestedBranch;
       const realSha =
         ghExec?.headSha ||
-        (await fetchRealGithubBranchSha(repoName, targetBranch)) ||
+        (await fetchRealGithubBranchSha(repoName, targetBranch, projectGithubToken)) ||
         crypto.createHash('sha1').update(`${ticket.id}:${Date.now()}`).digest('hex').slice(0, 10);
 
       const filesChanged =
@@ -992,12 +1021,14 @@ export async function POST(
       };
 
       const committedToGithub = Boolean(ghExec?.ok && ghExec.filesCommitted.length > 0);
+      const safeGhError = ghExec?.error ? redactSecretsInText(ghExec.error, knownSecrets) : null;
+      const safeA2AiError = aiRes.error ? redactSecretsInText(aiRes.error, knownSecrets) : null;
       const run = await recordAgentRun(tenantId, {
         ticketId: ticket.id,
         ticketKey: ticket.ticketKey,
         agentId: 'A2',
         stage: 'DEVELOPING',
-        status: committedToGithub ? 'Completed' : aiRes.error || ghExec?.error ? 'Failed' : 'Completed',
+        status: committedToGithub ? 'Completed' : safeA2AiError || safeGhError ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
         turnsUsed: 1,
         maxTurns: 120,
@@ -1007,19 +1038,19 @@ export async function POST(
         inputSummary: `Spec for ${ticket.ticketKey} on branch ${finalBranch} -> ${targetBranch}`,
         outputSummary: committedToGithub
           ? `Committed ${ghExec!.filesCommitted.map((f) => f.path).join(', ')} (${realSha.slice(0, 12)})${ghExec!.prNumber ? ` · PR #${ghExec!.prNumber} -> ${targetBranch}` : ''}`
-          : ghExec?.error
-          ? `GitHub execution error: ${ghExec.error.slice(0, 180)}`
-          : aiRes.error
-          ? `A2 provider warning: ${aiRes.error.slice(0, 180)}`
+          : safeGhError
+          ? `GitHub execution error: ${safeGhError.slice(0, 180)}`
+          : safeA2AiError
+          ? `A2 provider warning: ${safeA2AiError.slice(0, 180)}`
           : `ImplementationReport v${implVersion} recorded on SHA ${realSha.slice(0, 12)} -> ${targetBranch}`,
-        errorMessage: ghExec?.error ?? (committedToGithub ? null : aiRes.error ?? null),
+        errorMessage: safeGhError ?? (committedToGithub ? null : safeA2AiError),
         logs: [
           `Branch: ${finalBranch} -> ${targetBranch} (protected master: ${protectedBranch})`,
           `Commit SHA: ${realSha}`,
           `Matched files: ${matchedPaths.length > 0 ? matchedPaths.join(', ') : 'none'}`,
           ...(editModeNotes.length > 0 ? [`Edit Modes: ${editModeNotes.join(' | ')}`] : []),
-          ...(ghExec?.logs || []),
-          ...(aiRes.error ? [`AI Provider Note: ${aiRes.error.slice(0, 200)}`] : []),
+          ...(ghExec?.logs || []).map((l) => redactSecretsInText(l, knownSecrets)),
+          ...(safeA2AiError ? [`AI Provider Note: ${safeA2AiError.slice(0, 200)}`] : []),
           `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)} · ${aiRes.inputTokens}/${aiRes.outputTokens} tokens`,
         ],
         durationMs: aiRes.durationMs,
@@ -1094,6 +1125,8 @@ export async function POST(
         agentId: 'A3',
         risk: ticket.risk,
         providerOverride: projectAiProvider,
+        modelOverride: projectAiModel,
+        apiKeyOverride: projectAiApiKey,
         maxOutputTokens: 1200,
         systemPrompt: [
           'You are Agent A3 (Independent Testing Agent). Inspect the actual code diff below against the QA ticket and Acceptance Criteria.',
@@ -1178,12 +1211,13 @@ export async function POST(
         generated_at: nowIso,
       };
 
+      const safeA3Error = aiRes.error ? redactSecretsInText(aiRes.error, knownSecrets) : null;
       const run = await recordAgentRun(tenantId, {
         ticketId: ticket.id,
         ticketKey: ticket.ticketKey,
         agentId: 'A3',
         stage: 'TESTING',
-        status: aiRes.error ? 'Failed' : 'Completed',
+        status: safeA3Error ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
         turnsUsed: 1,
         maxTurns: 80,
@@ -1192,7 +1226,7 @@ export async function POST(
         estimatedCostUsd: aiRes.estimatedCostUsd,
         inputSummary: `Diff-grounded test verification on ${headSha} (${diffCtx.filePaths.length} file(s))`,
         outputSummary: `TestReport #${iteration}: ${verdict} (${diffCtx.filePaths.length} file(s) checked, ${parsedFailures.length} failure(s))`,
-        errorMessage: aiRes.error ?? null,
+        errorMessage: safeA3Error,
         logs: [
           `Commit SHA: ${headSha} · Diff Files Inspected: ${diffCtx.filePaths.join(', ') || 'none'}`,
           `Verdict: ${verdict} · Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)}`,
@@ -1257,6 +1291,8 @@ export async function POST(
         agentId: 'A4',
         risk: ticket.risk,
         providerOverride: projectAiProvider,
+        modelOverride: projectAiModel,
+        apiKeyOverride: projectAiApiKey,
         maxOutputTokens: 1400,
         systemPrompt: [
           'You are Agent A4 (Independent Read-Only Code Review Agent). Inspect the actual PR diff below for correctness, security, scope compliance, and adherence to project business rules.',
@@ -1339,12 +1375,13 @@ export async function POST(
         generated_at: nowIso,
       };
 
+      const safeA4Error = aiRes.error ? redactSecretsInText(aiRes.error, knownSecrets) : null;
       const run = await recordAgentRun(tenantId, {
         ticketId: ticket.id,
         ticketKey: ticket.ticketKey,
         agentId: 'A4',
         stage: 'IN_REVIEW',
-        status: aiRes.error ? 'Failed' : 'Completed',
+        status: safeA4Error ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
         turnsUsed: 1,
         maxTurns: 60,
@@ -1353,7 +1390,7 @@ export async function POST(
         estimatedCostUsd: aiRes.estimatedCostUsd,
         inputSummary: `Diff review of ${ticket.ticketKey} (${headSha}, ${diffCtx.filePaths.length} file(s))`,
         outputSummary: `ReviewReport #${iteration}: ${verdict} (${parsedFindings.length} finding(s))`,
-        errorMessage: aiRes.error ?? null,
+        errorMessage: safeA4Error,
         logs: [
           `Commit SHA: ${headSha} · Diff Files Reviewed: ${diffCtx.filePaths.join(', ') || 'none'}`,
           `Verdict: ${verdict} · Findings: ${parsedFindings.length} (${hasBlocking ? 'blocking present' : '0 blocking'}) · Scope OK: ${scopeCompliant}`,
@@ -1479,7 +1516,7 @@ export async function POST(
 
       const githubReadyForMerge = Boolean(
         gateEval.allPassed &&
-          (process.env.GITHUB_TOKEN || '').trim() &&
+          projectGithubToken &&
           repoName.includes('/') &&
           ticket.pullRequestNumber
       );
@@ -1491,16 +1528,20 @@ export async function POST(
             branchName: ticket.branch,
             expectedBaseBranch: targetBranch,
             protectedBranch,
+            githubToken: projectGithubToken,
             commitTitle: `${ticket.ticketKey}: ${ticket.title} (merged to ${targetBranch})`,
           })
         : null;
 
       const finalMerged = gateEval.allPassed && (!ghMerge || ghMerge.ok);
       const effectiveMergedSha = ghMerge?.mergedSha || headSha;
-      const effectiveBlockReason = !gateEval.allPassed
+      const rawBlockReason = !gateEval.allPassed
         ? gateEval.blockReason
         : ghMerge && !ghMerge.ok
         ? ghMerge.error || 'GitHub PR merge failed'
+        : undefined;
+      const effectiveBlockReason = rawBlockReason
+        ? redactSecretsInText(rawBlockReason, knownSecrets)
         : undefined;
 
       const mergeVersion = contracts.filter((c) => c.contractKind === 'MergeResult').length + 1;
@@ -1542,7 +1583,7 @@ export async function POST(
         errorMessage: effectiveBlockReason ?? null,
         logs: [
           ...gateEval.checks.map((g) => `${g.passed ? 'PASS' : 'FAIL'} ${g.label}: ${g.detail}`),
-          ...(ghMerge?.logs || []),
+          ...(ghMerge?.logs || []).map((l) => redactSecretsInText(l, knownSecrets)),
         ],
         durationMs: 12,
       });

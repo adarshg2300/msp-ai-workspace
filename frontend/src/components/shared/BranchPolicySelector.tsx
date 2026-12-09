@@ -13,6 +13,7 @@ import {
 import type { Project } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { cn } from '@/lib/utils/format';
+import { normalizeGithubRepoSlug } from '@/lib/utils/github';
 
 interface RepoBranchOption {
   name: string;
@@ -35,7 +36,8 @@ export function BranchPolicySelector({
   project: Project;
   compact?: boolean;
 }) {
-  const { updateProjectBranches } = useWorkspace();
+  const { state, updateProjectBranches } = useWorkspace();
+  const defaultOwner = state.prodConfig.githubOrg || '';
 
   const currentWorking =
     project.integrationConfig?.workingBranch?.trim() ||
@@ -43,13 +45,15 @@ export function BranchPolicySelector({
     'develop';
   const currentProtected =
     project.integrationConfig?.protectedBranch?.trim() || 'master';
-  const repoFullName =
+  const rawRepoName =
     project.integrationConfig?.githubRepo?.trim() ||
     project.repositories[0]?.fullName?.trim() ||
     '';
+  const repoFullName = normalizeGithubRepoSlug(rawRepoName, defaultOwner) || rawRepoName;
 
   const [branches, setBranches] = useState<RepoBranchOption[]>(FALLBACK_BRANCHES);
   const [branchSource, setBranchSource] = useState<'github' | 'fallback'>('fallback');
+  const [branchNotice, setBranchNotice] = useState<string | null>(null);
   const [loadingBranches, setLoadingBranches] = useState(false);
   const [protectedBranch, setProtectedBranch] = useState(currentProtected);
   const [workingBranch, setWorkingBranch] = useState(currentWorking);
@@ -70,23 +74,35 @@ export function BranchPolicySelector({
   const fetchRepoBranches = useCallback(async () => {
     if (!repoFullName) return;
     setLoadingBranches(true);
+    setBranchNotice(null);
     try {
-      const res = await fetch(
-        `/api/prod/github/branches?repo=${encodeURIComponent(repoFullName)}`,
-        { cache: 'no-store' }
-      );
+      const qs = new URLSearchParams({ repo: repoFullName });
+      if (project.id) qs.set('projectId', project.id);
+      const res = await fetch(`/api/prod/github/branches?${qs.toString()}`, {
+        cache: 'no-store',
+      });
       if (!res.ok) return;
       const json = await res.json();
       if (json?.ok && Array.isArray(json.data?.branches) && json.data.branches.length > 0) {
         setBranches(json.data.branches as RepoBranchOption[]);
-        setBranchSource(json.data.source === 'github' ? 'github' : 'fallback');
+        const live = json.data.source === 'github';
+        setBranchSource(live ? 'github' : 'fallback');
+        if (live) {
+          setBranchNotice(
+            json.data.warning
+              ? `Loaded ${json.data.branches.length} live branch(es) from ${json.data.repo || repoFullName} — ${json.data.warning}`
+              : `Loaded ${json.data.branches.length} live branch(es) from ${json.data.repo || repoFullName}.`
+          );
+        } else if (json.data.error) {
+          setBranchNotice(`Using default branch presets (${json.data.error}).`);
+        }
       }
     } catch {
       // keep fallback list cleanly
     } finally {
       setLoadingBranches(false);
     }
-  }, [repoFullName]);
+  }, [repoFullName, project.id]);
 
   useEffect(() => {
     if (expanded && repoFullName) {
@@ -216,6 +232,17 @@ export function BranchPolicySelector({
                 : 'Load GitHub Branches'}
             </button>
           </div>
+
+          {branchNotice && (
+            <p
+              className={cn(
+                'mb-3 text-[11px] font-medium',
+                branchSource === 'github' ? 'text-emerald-700' : 'text-amber-700'
+              )}
+            >
+              {branchNotice}
+            </p>
+          )}
 
           <div className="grid gap-3 md:grid-cols-2">
             {/* Protected Master Branch Picker */}

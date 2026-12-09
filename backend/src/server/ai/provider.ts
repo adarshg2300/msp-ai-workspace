@@ -1,4 +1,5 @@
 import type { AgentId, RiskLevel } from '@/domain/models/types';
+import { redactSecretsInText } from '@/server/security/secretVault';
 
 export type AiProviderKind = 'none' | 'gemini' | 'groq' | 'anthropic';
 
@@ -9,6 +10,8 @@ export interface AiCompletionRequest {
   userPrompt: string;
   maxOutputTokens?: number;
   providerOverride?: AiProviderKind | 'inherit';
+  modelOverride?: string;
+  apiKeyOverride?: string;
 }
 
 export interface AiCompletionResponse {
@@ -35,8 +38,18 @@ export function getActiveAiProvider(override?: AiProviderKind | 'inherit'): AiPr
  * Cost-optimized model router:
  * - Free tiers first (Gemini Flash / Groq Llama)
  * - For Anthropic: uses Haiku for summaries/A5, Sonnet for A2/A3, Opus only for high-risk A1/A4
+ * - Supports per-project custom model override
  */
-export function selectOptimizedModel(provider: AiProviderKind, agentId: AgentId, risk: RiskLevel): string {
+export function selectOptimizedModel(
+  provider: AiProviderKind,
+  agentId: AgentId,
+  risk: RiskLevel,
+  modelOverride?: string
+): string {
+  const custom = (modelOverride || '').trim();
+  if (custom && provider !== 'none') {
+    return custom;
+  }
   if (provider === 'gemini') {
     return process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   }
@@ -57,8 +70,9 @@ export async function runCostOptimizedCompletion(
   req: AiCompletionRequest
 ): Promise<AiCompletionResponse> {
   const provider = getActiveAiProvider(req.providerOverride);
-  const model = selectOptimizedModel(provider, req.agentId, req.risk);
+  const model = selectOptimizedModel(provider, req.agentId, req.risk, req.modelOverride);
   const maxTokens = Math.min(req.maxOutputTokens ?? 1200, 4096);
+  const overrideKey = (req.apiKeyOverride || '').trim();
 
   if (provider === 'none') {
     return {
@@ -72,14 +86,21 @@ export async function runCostOptimizedCompletion(
   }
 
   if (provider === 'gemini') {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey) throw new Error('GEMINI_API_KEY is required when AI_PROVIDER=gemini');
+    const apiKey = overrideKey || process.env.GEMINI_API_KEY?.trim() || '';
+    if (!apiKey) {
+      throw new Error(
+        'Gemini API key is required when AI_PROVIDER=gemini (configure per-project AI key or GEMINI_API_KEY env).'
+      );
+    }
 
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: req.systemPrompt }] },
           contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
@@ -88,15 +109,16 @@ export async function runCostOptimizedCompletion(
       }
     );
     if (!res.ok) {
-      const errBody = await res.text();
-      // Automatic fallback if Gemini is geo-restricted (e.g., Render Singapore) and Groq is configured
-      if (process.env.GROQ_API_KEY?.trim()) {
+      const errBody = redactSecretsInText(await res.text(), [apiKey]);
+      // Automatic fallback if Gemini is geo-restricted and global Groq key is configured
+      const fallbackGroqKey = !overrideKey ? process.env.GROQ_API_KEY?.trim() : '';
+      if (fallbackGroqKey) {
         const groqModel = selectOptimizedModel('groq', req.agentId, req.risk);
         const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${process.env.GROQ_API_KEY.trim()}`,
+            Authorization: `Bearer ${fallbackGroqKey}`,
           },
           body: JSON.stringify({
             model: groqModel,
@@ -123,7 +145,7 @@ export async function runCostOptimizedCompletion(
           };
         }
       }
-      throw new Error(`Gemini API error (${res.status}): ${errBody}`);
+      throw new Error(`Gemini API error (${res.status}): ${errBody.slice(0, 300)}`);
     }
     const json = (await res.json()) as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
@@ -143,8 +165,12 @@ export async function runCostOptimizedCompletion(
   }
 
   if (provider === 'groq') {
-    const apiKey = process.env.GROQ_API_KEY?.trim();
-    if (!apiKey) throw new Error('GROQ_API_KEY is required when AI_PROVIDER=groq');
+    const apiKey = overrideKey || process.env.GROQ_API_KEY?.trim() || '';
+    if (!apiKey) {
+      throw new Error(
+        'Groq API key is required when AI_PROVIDER=groq (configure per-project AI key or GROQ_API_KEY env).'
+      );
+    }
 
     const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
@@ -163,7 +189,8 @@ export async function runCostOptimizedCompletion(
       }),
     });
     if (!res.ok) {
-      throw new Error(`Groq API error (${res.status}): ${await res.text()}`);
+      const errBody = redactSecretsInText(await res.text(), [apiKey]);
+      throw new Error(`Groq API error (${res.status}): ${errBody.slice(0, 300)}`);
     }
     const json = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -180,8 +207,12 @@ export async function runCostOptimizedCompletion(
   }
 
   // Anthropic with prompt caching enabled to reduce repeated context cost by up to 90%
-  const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
-  if (!apiKey) throw new Error('ANTHROPIC_API_KEY is required when AI_PROVIDER=anthropic');
+  const apiKey = overrideKey || process.env.ANTHROPIC_API_KEY?.trim() || '';
+  if (!apiKey) {
+    throw new Error(
+      'Anthropic API key is required when AI_PROVIDER=anthropic (configure per-project AI key or ANTHROPIC_API_KEY env).'
+    );
+  }
 
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -205,7 +236,8 @@ export async function runCostOptimizedCompletion(
     }),
   });
   if (!res.ok) {
-    throw new Error(`Anthropic API error (${res.status}): ${await res.text()}`);
+    const errBody = redactSecretsInText(await res.text(), [apiKey]);
+    throw new Error(`Anthropic API error (${res.status}): ${errBody.slice(0, 300)}`);
   }
   const json = (await res.json()) as {
     content?: Array<{ text?: string }>;
@@ -224,4 +256,54 @@ export async function runCostOptimizedCompletion(
     outputTokens,
     estimatedCostUsd,
   };
+}
+
+/**
+ * Verifies AI provider credentials with a minimal low-token request.
+ */
+export async function verifyAiCredentials(params: {
+  provider: AiProviderKind | 'inherit';
+  model?: string;
+  apiKey?: string;
+}): Promise<{ ok: boolean; provider: AiProviderKind; model: string; message: string }> {
+  const active = getActiveAiProvider(params.provider);
+  const model = selectOptimizedModel(active, 'A1', 'low', params.model);
+
+  if (active === 'none') {
+    return {
+      ok: true,
+      provider: 'none',
+      model,
+      message: 'Deterministic $0.00 local mode active (no external API key required).',
+    };
+  }
+
+  try {
+    const res = await runCostOptimizedCompletion({
+      agentId: 'A1',
+      risk: 'low',
+      providerOverride: active,
+      modelOverride: params.model,
+      apiKeyOverride: params.apiKey,
+      systemPrompt: 'Respond with OK.',
+      userPrompt: 'Ping',
+      maxOutputTokens: 16,
+    });
+    return {
+      ok: true,
+      provider: res.provider,
+      model: res.model,
+      message: `Connected to ${res.provider.toUpperCase()} (${res.model}) successfully.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      provider: active,
+      model,
+      message: redactSecretsInText(
+        err instanceof Error ? err.message : 'AI provider verification failed.',
+        [params.apiKey]
+      ),
+    };
+  }
 }

@@ -55,6 +55,8 @@ services:
       BACKEND_PORT: 4000
       DATABASE_URL: postgresql://${POSTGRES_USER:-msp_admin}:${POSTGRES_PASSWORD:-msp_local_dev_pass}@postgres:5432/${POSTGRES_DB:-msp_workspace}
       MSP_API_KEY: ${MSP_API_KEY:-msp-local-dev-api-key}
+      MSP_ENCRYPTION_KEY: ${MSP_ENCRYPTION_KEY:-}
+      MSP_ENCRYPTION_KEY_PREVIOUS: ${MSP_ENCRYPTION_KEY_PREVIOUS:-}
       JIRA_WEBHOOK_SECRET: ${JIRA_WEBHOOK_SECRET:-msp-demo-jira-secret}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-msp-demo-github-secret}
       AI_PROVIDER: ${AI_PROVIDER:-none}

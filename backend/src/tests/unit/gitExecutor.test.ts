@@ -4,7 +4,9 @@ import {
   buildDeterministicCommentEdit,
   executeGithubBranchCommitAndPr,
   findMatchingRepoFiles,
+  listRepoBranches,
   mergeGithubPullRequestToDevelop,
+  normalizeGithubRepoSlug,
   selectCompactRepoTree,
 } from '@/server/github/gitExecutor';
 
@@ -341,5 +343,91 @@ describe('GitHub Real Execution Service (gitExecutor)', () => {
     expect(bad.ok).toBe(false);
     expect(bad.failedPatches.length).toBe(1);
     expect(bad.content).toBe(largeFile);
+  });
+
+  it('normalizes messy GitHub URLs, SSH strings, trailing slashes, and pre-filled owner prefixes cleanly', () => {
+    expect(normalizeGithubRepoSlug('owner/repo')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('owner/repo/')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('/owner/repo.git/')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('https://github.com/owner/repo')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('https://github.com/owner/repo/')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('https://www.github.com/owner/repo/tree/develop')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('https://github.com/owner/repo/branches?tab=all#top')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('github.com/owner/repo.git')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('git@github.com:owner/repo.git')).toBe('owner/repo');
+    expect(normalizeGithubRepoSlug('adarshg2300/https://github.com/other/app/', 'adarshg2300')).toBe('other/app');
+    expect(normalizeGithubRepoSlug('adarshg2300/other/app', 'adarshg2300')).toBe('other/app');
+    expect(normalizeGithubRepoSlug('adarshg2300/adarshg2300/app', 'adarshg2300')).toBe('adarshg2300/app');
+    expect(normalizeGithubRepoSlug('my-repo', 'adarshg2300')).toBe('adarshg2300/my-repo');
+    // Incomplete or invalid slugs return empty string
+    expect(normalizeGithubRepoSlug('adarshg2300/', 'adarshg2300')).toBe('');
+    expect(normalizeGithubRepoSlug('https://github.com/only-owner/')).toBe('');
+    expect(normalizeGithubRepoSlug('   ')).toBe('');
+  });
+
+  it('loads branches from normalized URLs and falls back to public GitHub API when PAT lacks repo access', async () => {
+    const prevToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = 'github_pat_scoped_to_other_repo';
+
+    const requestedUrls: Array<{ url: string; hasAuth: boolean }> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const hasAuth = Boolean(headers.Authorization);
+      requestedUrls.push({ url, hasAuth });
+
+      // Simulate fine-grained PAT returning 404 for another public repo
+      if (hasAuth) {
+        return new Response(
+          JSON.stringify({ message: 'Not Found', documentation_url: 'https://docs.github.com/rest', status: '404' }),
+          { status: 404 }
+        );
+      }
+
+      if (url === 'https://api.github.com/repos/other/public-app') {
+        return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+      }
+      if (url === 'https://api.github.com/repos/other/public-app/branches?per_page=100') {
+        return new Response(
+          JSON.stringify([
+            { name: 'main', protected: true, commit: { sha: '1111111111111111' } },
+            { name: 'develop', protected: false, commit: { sha: '2222222222222222' } },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    });
+
+    try {
+      const res = await listRepoBranches(
+        'adarshg2300/https://github.com/other/public-app/tree/develop/',
+        'adarshg2300'
+      );
+      expect(res.source).toBe('github');
+      expect(res.connected).toBe(true);
+      expect(res.repo).toBe('other/public-app');
+      expect(res.defaultBranch).toBe('main');
+      expect(res.branches.map((b) => b.name)).toEqual(['main', 'develop']);
+      expect(res.warning).toMatch(/public GitHub API/i);
+      expect(
+        requestedUrls.every(
+          (r) =>
+            r.url === 'https://api.github.com/repos/other/public-app' ||
+            r.url === 'https://api.github.com/repos/other/public-app/branches?per_page=100'
+        )
+      ).toBe(true);
+
+      // Incomplete slug fails fast without hitting GitHub API
+      const prevCount = requestedUrls.length;
+      const invalidRes = await listRepoBranches('adarshg2300/', 'adarshg2300');
+      expect(invalidRes.source).toBe('fallback');
+      expect(invalidRes.error).toMatch(/Invalid GitHub repository/i);
+      expect(requestedUrls.length).toBe(prevCount);
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+    }
   });
 });

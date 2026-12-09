@@ -3,12 +3,12 @@
   "info": {
     "title": "MSP AI WORKSPACE — Complete REST & Webhook API",
     "version": "1.0.0",
-    "description": "## Overview\nComplete REST, Live Production Orchestration, and Webhook API for **MSP AI WORKSPACE** — a multi-agent AI software delivery platform controlled by a deterministic orchestrator.\n\n### Five Independent Agents (A1–A5)\n- **A1 — Requirement Analysis Agent:** Scores ticket clarity, asks clarification questions (`NEEDS_INFO`), classifies risk, and outputs `RequirementSpec`.\n- **A2 — Development Agent:** Creates `ai/<TICKET>-<slug>` branch from `develop`, implements code + unit tests within diff budget, opens draft PR, and outputs `ImplementationReport`.\n- **A3 — Testing Agent:** Runs unit, integration, API, E2E, and regression suites **before** code review and outputs `TestReport`.\n- **A4 — Code Review Agent:** Read-only architecture, security, standards, and test-quality review **after** A3 passes; outputs `ReviewReport`.\n- **A5 — Merge Agent:** Verifies all 9 pre-merge gates (including exact commit SHA parity), squash-merges into `develop` only, and outputs `MergeResult`.\n\n### Hard Safety & Governance Rules\n1. **Autonomous AI Can Never Merge Into `master` / `main`:** Enforced across API validation, DB CHECK constraints, webhook branch guards, and A5 merge gates.\n2. **Combined 3-Loop Escalation Cap:** Shared return counter across testing & review loops automatically escalates tickets to `ESCALATED` at 3/3.\n3. **Budget Hard-Stop & Kill Switch:** Monthly spend cap (`BUDGET_HARD_STOP=true`) and global kill switch immediately halt autonomous agent steps (`409 Conflict`).\n\n### Authentication & Multi-Tenant RBAC Headers\n- **API Key:** Pass `x-api-key: <MSP_API_KEY>` (local dev default: `msp-local-dev-api-key`) OR `Authorization: Bearer <MSP_API_KEY>`.\n- **Same-Origin UI:** `/api/prod/*` and `/api/approvals/{id}/decide` allow either API key or same-origin browser UI requests (`Sec-Fetch-Site: same-origin`).\n- **Tenant & RBAC Headers:** `x-tenant-id` (default `tenant-msp-default`), `x-user-role` (`Admin`, `Tech Lead`, `Developer`, `QA`, `Viewer`), `x-actor-name` (audit log attribution).\n\n### Standard Response Envelope\n- **Success:** `{ \"ok\": true, \"timestamp\": \"<ISO-8601>\", \"data\": { ... } }`\n- **Error:** `{ \"ok\": false, \"timestamp\": \"<ISO-8601>\", \"error\": { \"code\": \"...\", \"message\": \"...\", \"details\": ... } }`"
+    "description": "## Overview\nComplete REST, Live Production Orchestration, and Webhook API for **MSP AI WORKSPACE** — a multi-agent AI software delivery platform controlled by a deterministic orchestrator.\n\n### Five Independent Agents (A1–A5)\n- **A1 — Requirement Analysis Agent:** Scores ticket clarity, asks clarification questions (`NEEDS_INFO`), classifies risk, and outputs `RequirementSpec`.\n- **A2 — Development Agent:** Creates `ai/<TICKET>-<slug>` branch from `develop`, implements code + unit tests within diff budget, opens draft PR, and outputs `ImplementationReport`.\n- **A3 — Testing Agent:** Runs unit, integration, API, E2E, and regression suites **before** code review and outputs `TestReport`.\n- **A4 — Code Review Agent:** Read-only architecture, security, standards, and test-quality review **after** A3 passes; outputs `ReviewReport`.\n- **A5 — Merge Agent:** Verifies all 9 pre-merge gates (including exact commit SHA parity), squash-merges into `develop` only, and outputs `MergeResult`.\n\n### Hard Safety & Governance Rules\n1. **Autonomous AI Can Never Merge Into `master` / `main`:** Enforced across API validation, DB CHECK constraints, webhook branch guards, and A5 merge gates.\n2. **Combined 3-Loop Escalation Cap:** Shared return counter across testing & review loops automatically escalates tickets to `ESCALATED` at 3/3.\n3. **Budget Hard-Stop & Kill Switch:** Monthly spend cap (`BUDGET_HARD_STOP=true`) and global kill switch immediately halt autonomous agent steps (`409 Conflict`).\n\n### Authentication & Multi-Tenant RBAC Headers\n- **API Key:** Pass `x-api-key: <MSP_API_KEY>` (configure `MSP_API_KEY` in `.env` or generate via `/integrations` Security Vault) OR `Authorization: Bearer <MSP_API_KEY>`.\n- **Same-Origin UI:** `/api/prod/*` and `/api/approvals/{id}/decide` allow either API key or same-origin browser UI requests (`Sec-Fetch-Site: same-origin`).\n- **Tenant & RBAC Headers:** `x-tenant-id` (default `tenant-msp-default`), `x-user-role` (`Admin`, `Tech Lead`, `Developer`, `QA`, `Viewer`), `x-actor-name` (audit log attribution).\n\n### Standard Response Envelope\n- **Success:** `{ \"ok\": true, \"timestamp\": \"<ISO-8601>\", \"data\": { ... } }`\n- **Error:** `{ \"ok\": false, \"timestamp\": \"<ISO-8601>\", \"error\": { \"code\": \"...\", \"message\": \"...\", \"details\": ... } }`"
   },
   "servers": [
     {
       "url": "https://msp-ai-workspace.onrender.com",
-      "description": "Production (Render)"
+      "description": "Current Server"
     },
     {
       "url": "http://localhost:3000",
@@ -55,7 +55,7 @@
         "type": "apiKey",
         "in": "header",
         "name": "x-api-key",
-        "description": "API key matching MSP_API_KEY (default local dev: msp-local-dev-api-key)"
+        "description": "API key matching MSP_API_KEY configured in environment (generate a CSPRNG secret in Security Vault)"
       },
       "BearerAuth": {
         "type": "http",
@@ -182,13 +182,10 @@
           },
           "fullName": {
             "type": "string",
-            "example": "adarshg2300/msp-ai-workspace"
+            "example": "acme-org/msp-ai-workspace"
           },
           "defaultBranch": {
             "type": "string",
-            "enum": [
-              "develop"
-            ],
             "example": "develop"
           },
           "protectedBranches": {
@@ -245,23 +242,112 @@
         "properties": {
           "githubRepo": {
             "type": "string",
-            "example": "adarshg2300/msp-ai-workspace"
+            "example": "acme-org/msp-ai-workspace"
+          },
+          "githubToken": {
+            "type": "string",
+            "writeOnly": true,
+            "description": "Per-project GitHub PAT (encrypted AES-256-GCM at rest; never returned in reads)."
+          },
+          "hasGithubToken": {
+            "type": "boolean",
+            "readOnly": true
+          },
+          "githubTokenMask": {
+            "type": "string",
+            "readOnly": true,
+            "example": "••••9f1a"
           },
           "githubWebhookSecret": {
             "type": "string",
-            "description": "Per-project optional GitHub webhook HMAC secret"
+            "writeOnly": true,
+            "description": "Per-project GitHub webhook HMAC secret (CSPRNG auto-generated on create if omitted)."
+          },
+          "hasGithubWebhookSecret": {
+            "type": "boolean",
+            "readOnly": true
+          },
+          "githubWebhookSecretMask": {
+            "type": "string",
+            "readOnly": true,
+            "example": "••••a1b2"
           },
           "jiraSiteUrl": {
             "type": "string",
-            "example": "https://guptaag0018.atlassian.net"
+            "example": "https://your-org.atlassian.net"
           },
           "jiraProjectKey": {
             "type": "string",
             "example": "MSP"
           },
+          "jiraEmail": {
+            "type": "string",
+            "example": "ci-bot@example.com"
+          },
+          "jiraApiToken": {
+            "type": "string",
+            "writeOnly": true,
+            "description": "Per-project Jira Cloud API token (encrypted AES-256-GCM at rest; write-only)."
+          },
+          "hasJiraApiToken": {
+            "type": "boolean",
+            "readOnly": true
+          },
+          "jiraApiTokenMask": {
+            "type": "string",
+            "readOnly": true,
+            "example": "••••8c4d"
+          },
           "jiraWebhookSecret": {
             "type": "string",
-            "description": "Per-project optional Jira webhook HMAC secret"
+            "writeOnly": true,
+            "description": "Per-project Jira webhook HMAC secret (CSPRNG auto-generated on create if omitted)."
+          },
+          "hasJiraWebhookSecret": {
+            "type": "boolean",
+            "readOnly": true
+          },
+          "jiraWebhookSecretMask": {
+            "type": "string",
+            "readOnly": true,
+            "example": "••••e3f4"
+          },
+          "aiProvider": {
+            "type": "string",
+            "enum": [
+              "inherit",
+              "gemini",
+              "groq",
+              "anthropic",
+              "none"
+            ],
+            "default": "inherit"
+          },
+          "aiModel": {
+            "type": "string",
+            "example": "gemini-2.5-flash"
+          },
+          "aiApiKey": {
+            "type": "string",
+            "writeOnly": true,
+            "description": "Per-project AI provider key override (encrypted AES-256-GCM at rest; write-only)."
+          },
+          "hasAiApiKey": {
+            "type": "boolean",
+            "readOnly": true
+          },
+          "aiApiKeyMask": {
+            "type": "string",
+            "readOnly": true,
+            "example": "••••4k9z"
+          },
+          "workingBranch": {
+            "type": "string",
+            "example": "develop"
+          },
+          "protectedBranch": {
+            "type": "string",
+            "example": "master"
           }
         }
       },
@@ -417,7 +503,7 @@
           },
           "repositoryName": {
             "type": "string",
-            "example": "adarshg2300/msp-ai-workspace"
+            "example": "acme-org/msp-ai-workspace"
           },
           "ticketKey": {
             "type": "string",
@@ -1395,7 +1481,7 @@
               },
               "url": {
                 "type": "string",
-                "example": "https://github.com/adarshg2300/msp-ai-workspace/pull/42"
+                "example": "https://github.com/acme-org/msp-ai-workspace/pull/42"
               },
               "base_branch": {
                 "type": "string",
@@ -2096,7 +2182,7 @@
           },
           "repoFullName": {
             "type": "string",
-            "example": "adarshg2300/msp-ai-workspace",
+            "example": "acme-org/msp-ai-workspace",
             "description": "GitHub org/repo slug."
           },
           "readiness": {
@@ -2189,7 +2275,7 @@
           },
           "repositoryName": {
             "type": "string",
-            "example": "adarshg2300/msp-ai-workspace"
+            "example": "acme-org/msp-ai-workspace"
           },
           "targetBranch": {
             "type": "string",
@@ -2442,7 +2528,7 @@
             "properties": {
               "login": {
                 "type": "string",
-                "example": "adarshg2300"
+                "example": "acme-org"
               }
             }
           },
@@ -2451,7 +2537,7 @@
             "properties": {
               "full_name": {
                 "type": "string",
-                "example": "adarshg2300/msp-ai-workspace"
+                "example": "acme-org/msp-ai-workspace"
               }
             }
           },
@@ -3161,7 +3247,7 @@
               },
               "githubOrg": {
                 "type": "string",
-                "example": "adarshg2300"
+                "example": "acme-org"
               },
               "githubRepo": {
                 "type": "string",
@@ -3175,7 +3261,7 @@
               },
               "jiraSiteUrl": {
                 "type": "string",
-                "example": "https://guptaag0018.atlassian.net"
+                "example": "https://your-org.atlassian.net"
               },
               "jiraConnected": {
                 "type": "boolean"
@@ -3349,7 +3435,7 @@
           "jiraIssueUrl": {
             "type": "string",
             "nullable": true,
-            "example": "https://guptaag0018.atlassian.net/browse/MSP-45"
+            "example": "https://your-org.atlassian.net/browse/MSP-45"
           },
           "jiraSyncNotice": {
             "type": "string",
@@ -3461,7 +3547,7 @@
           },
           "repository": {
             "type": "string",
-            "example": "adarshg2300/msp-ai-workspace"
+            "example": "acme-org/msp-ai-workspace"
           },
           "headSha": {
             "type": "string",
@@ -4034,7 +4120,7 @@
                   "TypeScript"
                 ],
                 "ticketSystem": "Jira",
-                "repoFullName": "adarshg2300/msp-ai-workspace"
+                "repoFullName": "acme-org/msp-ai-workspace"
               }
             }
           }
@@ -5415,6 +5501,315 @@
         }
       }
     },
+    "/api/prod/github/branches": {
+      "get": {
+        "tags": [
+          "Production Live Mode"
+        ],
+        "summary": "Inspect GitHub repository branches (using saved project PAT if projectId is supplied)",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantIdHeader"
+          },
+          {
+            "$ref": "#/components/parameters/UserRoleHeader"
+          },
+          {
+            "$ref": "#/components/parameters/ActorNameHeader"
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "example": "acme-org/msp-ai-workspace"
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Optional project ID to inspect private repo branches using the encrypted project PAT."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Branch list returned."
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Production Live Mode"
+        ],
+        "summary": "Inspect GitHub repository branches using a transient or saved PAT without exposing it in URL query logs",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantIdHeader"
+          },
+          {
+            "$ref": "#/components/parameters/UserRoleHeader"
+          },
+          {
+            "$ref": "#/components/parameters/ActorNameHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string",
+                    "example": "acme-org/msp-ai-workspace"
+                  },
+                  "projectId": {
+                    "type": "string"
+                  },
+                  "githubToken": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Branch list returned."
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "ok": false,
+                  "timestamp": "2026-12-08T09:00:00.000Z",
+                  "error": {
+                    "code": "UNAUTHORIZED",
+                    "message": "Missing or invalid X-API-Key / Authorization Bearer token."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/prod/secrets/generate": {
+      "post": {
+        "tags": [
+          "Production Live Mode"
+        ],
+        "summary": "Generate a CSPRNG random secret key (webhook HMAC, MSP_API_KEY, or MSP_ENCRYPTION_KEY)",
+        "description": "Generates a cryptographically random 24- or 32-byte key on demand using Node CSPRNG. Master/API keys are never stored by the server.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantIdHeader"
+          },
+          {
+            "$ref": "#/components/parameters/UserRoleHeader"
+          },
+          {
+            "$ref": "#/components/parameters/ActorNameHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "gh",
+                      "jira",
+                      "api",
+                      "enc"
+                    ],
+                    "default": "api"
+                  },
+                  "projectKey": {
+                    "type": "string",
+                    "example": "PAY"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "CSPRNG random secret generated."
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "ok": false,
+                  "timestamp": "2026-12-08T09:00:00.000Z",
+                  "error": {
+                    "code": "UNAUTHORIZED",
+                    "message": "Missing or invalid X-API-Key / Authorization Bearer token."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/prod/integrations/test": {
+      "post": {
+        "tags": [
+          "Production Live Mode"
+        ],
+        "summary": "Verify GitHub, Jira, or AI provider credentials live before or after saving",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantIdHeader"
+          },
+          {
+            "$ref": "#/components/parameters/UserRoleHeader"
+          },
+          {
+            "$ref": "#/components/parameters/ActorNameHeader"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "github",
+                      "jira",
+                      "ai"
+                    ]
+                  },
+                  "projectId": {
+                    "type": "string",
+                    "description": "Optional saved project ID to test encrypted stored credentials without re-entering tokens."
+                  },
+                  "githubRepo": {
+                    "type": "string"
+                  },
+                  "githubToken": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "jiraSiteUrl": {
+                    "type": "string"
+                  },
+                  "jiraEmail": {
+                    "type": "string"
+                  },
+                  "jiraApiToken": {
+                    "type": "string",
+                    "writeOnly": true
+                  },
+                  "jiraProjectKey": {
+                    "type": "string"
+                  },
+                  "aiProvider": {
+                    "type": "string",
+                    "enum": [
+                      "inherit",
+                      "gemini",
+                      "groq",
+                      "anthropic",
+                      "none"
+                    ]
+                  },
+                  "aiModel": {
+                    "type": "string"
+                  },
+                  "aiApiKey": {
+                    "type": "string",
+                    "writeOnly": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verification result (`ok`, sanitized `message`, and diagnostic metadata)."
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "ok": false,
+                  "timestamp": "2026-12-08T09:00:00.000Z",
+                  "error": {
+                    "code": "UNAUTHORIZED",
+                    "message": "Missing or invalid X-API-Key / Authorization Bearer token."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/prod/projects": {
       "get": {
         "tags": [
@@ -5650,8 +6045,8 @@
               },
               "example": {
                 "integrationConfig": {
-                  "githubRepo": "adarshg2300/msp-ai-workspace",
-                  "jiraSiteUrl": "https://guptaag0018.atlassian.net",
+                  "githubRepo": "acme-org/msp-ai-workspace",
+                  "jiraSiteUrl": "https://your-org.atlassian.net",
                   "jiraProjectKey": "MSP"
                 }
               }
@@ -5865,6 +6260,223 @@
                   "error": {
                     "code": "NOT_FOUND",
                     "message": "Project \"proj-123\" not found."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/prod/projects/{id}/secrets/reveal": {
+      "post": {
+        "tags": [
+          "Production Live Mode"
+        ],
+        "summary": "Reveal a project webhook HMAC secret on demand (audits access)",
+        "description": "Reveals only GitHub or Jira webhook signing secrets (`kind`: `\"github\"` | `\"jira\"`). GitHub PATs, Jira API tokens, and AI API keys are strictly write-only and cannot be revealed.",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantIdHeader"
+          },
+          {
+            "$ref": "#/components/parameters/UserRoleHeader"
+          },
+          {
+            "$ref": "#/components/parameters/ActorNameHeader"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Project ID or projectKey."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "github",
+                      "jira"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Decrypted webhook HMAC secret returned with audit log recorded."
+          },
+          "400": {
+            "description": "Invalid secret kind",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "ok": false,
+                  "timestamp": "2026-12-08T09:00:00.000Z",
+                  "error": {
+                    "code": "INVALID_SECRET_KIND",
+                    "message": "Only webhook secrets (\"github\" | \"jira\") can be revealed."
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "ok": false,
+                  "timestamp": "2026-12-08T09:00:00.000Z",
+                  "error": {
+                    "code": "UNAUTHORIZED",
+                    "message": "Missing or invalid X-API-Key / Authorization Bearer token."
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "ok": false,
+                  "timestamp": "2026-12-08T09:00:00.000Z",
+                  "error": {
+                    "code": "NOT_FOUND",
+                    "message": "Project not found."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/prod/projects/{id}/secrets/rotate": {
+      "post": {
+        "tags": [
+          "Production Live Mode"
+        ],
+        "summary": "Rotate a project webhook HMAC secret to a fresh CSPRNG random secret",
+        "security": [
+          {
+            "ApiKeyAuth": []
+          },
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TenantIdHeader"
+          },
+          {
+            "$ref": "#/components/parameters/UserRoleHeader"
+          },
+          {
+            "$ref": "#/components/parameters/ActorNameHeader"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Project ID or projectKey."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "github",
+                      "jira"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Rotated webhook secret and updated sanitized project returned."
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "ok": false,
+                  "timestamp": "2026-12-08T09:00:00.000Z",
+                  "error": {
+                    "code": "UNAUTHORIZED",
+                    "message": "Missing or invalid X-API-Key / Authorization Bearer token."
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "ok": false,
+                  "timestamp": "2026-12-08T09:00:00.000Z",
+                  "error": {
+                    "code": "NOT_FOUND",
+                    "message": "Project not found."
                   }
                 }
               }
@@ -6634,10 +7246,10 @@
                   "value": {
                     "action": "opened",
                     "repository": {
-                      "full_name": "adarshg2300/msp-ai-workspace"
+                      "full_name": "acme-org/msp-ai-workspace"
                     },
                     "sender": {
-                      "login": "adarshg2300"
+                      "login": "acme-org"
                     },
                     "pull_request": {
                       "number": 42,
@@ -6657,10 +7269,10 @@
                   "value": {
                     "action": "opened",
                     "repository": {
-                      "full_name": "adarshg2300/msp-ai-workspace"
+                      "full_name": "acme-org/msp-ai-workspace"
                     },
                     "sender": {
-                      "login": "adarshg2300"
+                      "login": "acme-org"
                     },
                     "pull_request": {
                       "number": 43,
@@ -6714,7 +7326,7 @@
                     "deliveryId": "72d3162e-cc78-11e3-81ab-4c9367dc0958",
                     "event": "pull_request",
                     "projectKey": "MSP",
-                    "repository": "adarshg2300/msp-ai-workspace",
+                    "repository": "acme-org/msp-ai-workspace",
                     "headSha": "a1b2c3d4e5f6",
                     "conclusion": "opened"
                   }

@@ -159,7 +159,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
         '3. **Budget Hard-Stop & Kill Switch:** Monthly spend cap (`BUDGET_HARD_STOP=true`) and global kill switch immediately halt autonomous agent steps (`409 Conflict`).',
         '',
         '### Authentication & Multi-Tenant RBAC Headers',
-        '- **API Key:** Pass `x-api-key: <MSP_API_KEY>` (local dev default: `msp-local-dev-api-key`) OR `Authorization: Bearer <MSP_API_KEY>`.',
+        '- **API Key:** Pass `x-api-key: <MSP_API_KEY>` (configure `MSP_API_KEY` in `.env` or generate via `/integrations` Security Vault) OR `Authorization: Bearer <MSP_API_KEY>`.',
         '- **Same-Origin UI:** `/api/prod/*` and `/api/approvals/{id}/decide` allow either API key or same-origin browser UI requests (`Sec-Fetch-Site: same-origin`).',
         '- **Tenant & RBAC Headers:** `x-tenant-id` (default `tenant-msp-default`), `x-user-role` (`Admin`, `Tech Lead`, `Developer`, `QA`, `Viewer`), `x-actor-name` (audit log attribution).',
         '',
@@ -210,7 +210,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
           type: 'apiKey',
           in: 'header',
           name: 'x-api-key',
-          description: 'API key matching MSP_API_KEY (default local dev: msp-local-dev-api-key)',
+          description: 'API key matching MSP_API_KEY configured in environment (generate a CSPRNG secret in Security Vault)',
         },
         BearerAuth: {
           type: 'http',
@@ -290,8 +290,8 @@ export function buildOpenApiSpec(currentOrigin?: string) {
             id: { type: 'string', example: 'repo-msp-1' },
             projectId: { type: 'string', example: 'proj-msp-core' },
             name: { type: 'string', example: 'msp-ai-workspace' },
-            fullName: { type: 'string', example: 'adarshg2300/msp-ai-workspace' },
-            defaultBranch: { type: 'string', enum: ['develop'], example: 'develop' },
+            fullName: { type: 'string', example: 'acme-org/msp-ai-workspace' },
+            defaultBranch: { type: 'string', example: 'develop' },
             protectedBranches: { type: 'array', items: { type: 'string' }, example: ['master', 'main'] },
             connectionState: { type: 'string', example: 'Connected' },
             lastSyncedAt: { type: 'string', format: 'date-time' },
@@ -311,11 +311,29 @@ export function buildOpenApiSpec(currentOrigin?: string) {
         ProjectIntegrationConfig: {
           type: 'object',
           properties: {
-            githubRepo: { type: 'string', example: 'adarshg2300/msp-ai-workspace' },
-            githubWebhookSecret: { type: 'string', description: 'Per-project optional GitHub webhook HMAC secret' },
-            jiraSiteUrl: { type: 'string', example: 'https://guptaag0018.atlassian.net' },
+            githubRepo: { type: 'string', example: 'acme-org/msp-ai-workspace' },
+            githubToken: { type: 'string', writeOnly: true, description: 'Per-project GitHub PAT (encrypted AES-256-GCM at rest; never returned in reads).' },
+            hasGithubToken: { type: 'boolean', readOnly: true },
+            githubTokenMask: { type: 'string', readOnly: true, example: '••••9f1a' },
+            githubWebhookSecret: { type: 'string', writeOnly: true, description: 'Per-project GitHub webhook HMAC secret (CSPRNG auto-generated on create if omitted).' },
+            hasGithubWebhookSecret: { type: 'boolean', readOnly: true },
+            githubWebhookSecretMask: { type: 'string', readOnly: true, example: '••••a1b2' },
+            jiraSiteUrl: { type: 'string', example: 'https://your-org.atlassian.net' },
             jiraProjectKey: { type: 'string', example: 'MSP' },
-            jiraWebhookSecret: { type: 'string', description: 'Per-project optional Jira webhook HMAC secret' },
+            jiraEmail: { type: 'string', example: 'ci-bot@example.com' },
+            jiraApiToken: { type: 'string', writeOnly: true, description: 'Per-project Jira Cloud API token (encrypted AES-256-GCM at rest; write-only).' },
+            hasJiraApiToken: { type: 'boolean', readOnly: true },
+            jiraApiTokenMask: { type: 'string', readOnly: true, example: '••••8c4d' },
+            jiraWebhookSecret: { type: 'string', writeOnly: true, description: 'Per-project Jira webhook HMAC secret (CSPRNG auto-generated on create if omitted).' },
+            hasJiraWebhookSecret: { type: 'boolean', readOnly: true },
+            jiraWebhookSecretMask: { type: 'string', readOnly: true, example: '••••e3f4' },
+            aiProvider: { type: 'string', enum: ['inherit', 'gemini', 'groq', 'anthropic', 'none'], default: 'inherit' },
+            aiModel: { type: 'string', example: 'gemini-2.5-flash' },
+            aiApiKey: { type: 'string', writeOnly: true, description: 'Per-project AI provider key override (encrypted AES-256-GCM at rest; write-only).' },
+            hasAiApiKey: { type: 'boolean', readOnly: true },
+            aiApiKeyMask: { type: 'string', readOnly: true, example: '••••4k9z' },
+            workingBranch: { type: 'string', example: 'develop' },
+            protectedBranch: { type: 'string', example: 'master' },
           },
         },
         ProjectContextDocs: {
@@ -360,7 +378,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
             id: { type: 'string', example: 'tkt-9f8e7d6c' },
             tenantId: { type: 'string', example: 'tenant-msp-default' },
             projectId: { type: 'string', example: 'proj-msp-core' },
-            repositoryName: { type: 'string', example: 'adarshg2300/msp-ai-workspace' },
+            repositoryName: { type: 'string', example: 'acme-org/msp-ai-workspace' },
             ticketKey: { type: 'string', example: 'MSP-2001' },
             title: { type: 'string', example: 'Optimize invoice query index' },
             description: { type: 'string', example: 'Add composite index on tenant_id and created_at.' },
@@ -619,7 +637,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
               properties: {
                 number: { type: 'integer', minimum: 1, example: 42 },
                 title: { type: 'string', example: 'feat(MSP-2001): optimize invoice query index' },
-                url: { type: 'string', example: 'https://github.com/adarshg2300/msp-ai-workspace/pull/42' },
+                url: { type: 'string', example: 'https://github.com/acme-org/msp-ai-workspace/pull/42' },
                 base_branch: { type: 'string', enum: ['develop'], example: 'develop' },
                 draft: { type: 'boolean', example: true },
                 labels: { type: 'array', items: { type: 'string' }, example: ['ai-generated', 'msp'] },
@@ -853,7 +871,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
             description: { type: 'string', example: 'Billing & invoice microservice' },
             techStack: { type: 'array', items: { type: 'string' }, example: ['Next.js', 'PostgreSQL', 'TypeScript'] },
             ticketSystem: { type: 'string', enum: ['Jira', 'Azure DevOps', 'Linear'], default: 'Jira' },
-            repoFullName: { type: 'string', example: 'adarshg2300/msp-ai-workspace', description: 'GitHub org/repo slug.' },
+            repoFullName: { type: 'string', example: 'acme-org/msp-ai-workspace', description: 'GitHub org/repo slug.' },
             readiness: { type: 'object', additionalProperties: { type: 'boolean' } },
             workflowSettings: { $ref: '#/components/schemas/ProjectWorkflowSettings' },
             integrationConfig: { $ref: '#/components/schemas/ProjectIntegrationConfig' },
@@ -878,7 +896,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
             category: { type: 'string', enum: [...TICKET_CATEGORIES], default: 'Small feature' },
             priority: { type: 'string', enum: [...PRIORITY_LEVELS], default: 'Medium' },
             risk: { type: 'string', enum: [...RISK_LEVELS], default: 'low' },
-            repositoryName: { type: 'string', example: 'adarshg2300/msp-ai-workspace' },
+            repositoryName: { type: 'string', example: 'acme-org/msp-ai-workspace' },
             targetBranch: {
               type: 'string',
               enum: ['develop'],
@@ -985,11 +1003,11 @@ export function buildOpenApiSpec(currentOrigin?: string) {
             ref: { type: 'string', example: 'refs/heads/develop' },
             sender: {
               type: 'object',
-              properties: { login: { type: 'string', example: 'adarshg2300' } },
+              properties: { login: { type: 'string', example: 'acme-org' } },
             },
             repository: {
               type: 'object',
-              properties: { full_name: { type: 'string', example: 'adarshg2300/msp-ai-workspace' } },
+              properties: { full_name: { type: 'string', example: 'acme-org/msp-ai-workspace' } },
             },
             pull_request: {
               type: 'object',
@@ -1266,11 +1284,11 @@ export function buildOpenApiSpec(currentOrigin?: string) {
                     A5: { type: 'string' },
                   },
                 },
-                githubOrg: { type: 'string', example: 'adarshg2300' },
+                githubOrg: { type: 'string', example: 'acme-org' },
                 githubRepo: { type: 'string', example: 'msp-ai-workspace' },
                 githubConnected: { type: 'boolean' },
                 githubWebhookConfigured: { type: 'boolean' },
-                jiraSiteUrl: { type: 'string', example: 'https://guptaag0018.atlassian.net' },
+                jiraSiteUrl: { type: 'string', example: 'https://your-org.atlassian.net' },
                 jiraConnected: { type: 'boolean' },
                 jiraWebhookConfigured: { type: 'boolean' },
                 records: {
@@ -1330,7 +1348,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
           required: ['ticket'],
           properties: {
             ticket: { $ref: '#/components/schemas/TicketRecord' },
-            jiraIssueUrl: { type: 'string', nullable: true, example: 'https://guptaag0018.atlassian.net/browse/MSP-45' },
+            jiraIssueUrl: { type: 'string', nullable: true, example: 'https://your-org.atlassian.net/browse/MSP-45' },
             jiraSyncNotice: { type: 'string', nullable: true },
           },
         },
@@ -1370,7 +1388,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
             deliveryId: { type: 'string', example: '72d3162e-cc78-11e3-81ab-4c9367dc0958' },
             event: { type: 'string', example: 'pull_request' },
             projectKey: { type: 'string', nullable: true, example: 'MSP' },
-            repository: { type: 'string', example: 'adarshg2300/msp-ai-workspace' },
+            repository: { type: 'string', example: 'acme-org/msp-ai-workspace' },
             headSha: { type: 'string', nullable: true, example: 'a1b2c3d4e5f6' },
             conclusion: { type: 'string', example: 'opened' },
             sender: { type: 'string' },
@@ -1608,7 +1626,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
                   description: 'Billing & invoice microservice',
                   techStack: ['Next.js', 'PostgreSQL', 'TypeScript'],
                   ticketSystem: 'Jira',
-                  repoFullName: 'adarshg2300/msp-ai-workspace',
+                  repoFullName: 'acme-org/msp-ai-workspace',
                 },
               },
             },
@@ -2008,6 +2026,108 @@ export function buildOpenApiSpec(currentOrigin?: string) {
           },
         },
       },
+      '/api/prod/github/branches': {
+        get: {
+          tags: ['Production Live Mode'],
+          summary: 'Inspect GitHub repository branches (using saved project PAT if projectId is supplied)',
+          security: authSecurity,
+          parameters: [
+            ...commonContextHeaders,
+            { name: 'repo', in: 'query', schema: { type: 'string' }, example: 'acme-org/msp-ai-workspace' },
+            { name: 'projectId', in: 'query', schema: { type: 'string' }, description: 'Optional project ID to inspect private repo branches using the encrypted project PAT.' },
+          ],
+          responses: {
+            '200': { description: 'Branch list returned.' },
+          },
+        },
+        post: {
+          tags: ['Production Live Mode'],
+          summary: 'Inspect GitHub repository branches using a transient or saved PAT without exposing it in URL query logs',
+          security: authSecurity,
+          parameters: commonContextHeaders,
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    repo: { type: 'string', example: 'acme-org/msp-ai-workspace' },
+                    projectId: { type: 'string' },
+                    githubToken: { type: 'string', writeOnly: true },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'Branch list returned.' },
+            '401': errResponse('Unauthorized', 'UNAUTHORIZED', 'Missing or invalid X-API-Key / Authorization Bearer token.'),
+          },
+        },
+      },
+      '/api/prod/secrets/generate': {
+        post: {
+          tags: ['Production Live Mode'],
+          summary: 'Generate a CSPRNG random secret key (webhook HMAC, MSP_API_KEY, or MSP_ENCRYPTION_KEY)',
+          description: 'Generates a cryptographically random 24- or 32-byte key on demand using Node CSPRNG. Master/API keys are never stored by the server.',
+          security: authSecurity,
+          parameters: commonContextHeaders,
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    kind: { type: 'string', enum: ['gh', 'jira', 'api', 'enc'], default: 'api' },
+                    projectKey: { type: 'string', example: 'PAY' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'CSPRNG random secret generated.' },
+            '401': errResponse('Unauthorized', 'UNAUTHORIZED', 'Missing or invalid X-API-Key / Authorization Bearer token.'),
+          },
+        },
+      },
+      '/api/prod/integrations/test': {
+        post: {
+          tags: ['Production Live Mode'],
+          summary: 'Verify GitHub, Jira, or AI provider credentials live before or after saving',
+          security: authSecurity,
+          parameters: commonContextHeaders,
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['kind'],
+                  properties: {
+                    kind: { type: 'string', enum: ['github', 'jira', 'ai'] },
+                    projectId: { type: 'string', description: 'Optional saved project ID to test encrypted stored credentials without re-entering tokens.' },
+                    githubRepo: { type: 'string' },
+                    githubToken: { type: 'string', writeOnly: true },
+                    jiraSiteUrl: { type: 'string' },
+                    jiraEmail: { type: 'string' },
+                    jiraApiToken: { type: 'string', writeOnly: true },
+                    jiraProjectKey: { type: 'string' },
+                    aiProvider: { type: 'string', enum: ['inherit', 'gemini', 'groq', 'anthropic', 'none'] },
+                    aiModel: { type: 'string' },
+                    aiApiKey: { type: 'string', writeOnly: true },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'Verification result (`ok`, sanitized `message`, and diagnostic metadata).' },
+            '401': errResponse('Unauthorized', 'UNAUTHORIZED', 'Missing or invalid X-API-Key / Authorization Bearer token.'),
+          },
+        },
+      },
       '/api/prod/projects': {
         get: {
           tags: ['Production Live Mode'],
@@ -2072,8 +2192,8 @@ export function buildOpenApiSpec(currentOrigin?: string) {
                 schema: { $ref: '#/components/schemas/UpdateProjectIntegrationRequest' },
                 example: {
                   integrationConfig: {
-                    githubRepo: 'adarshg2300/msp-ai-workspace',
-                    jiraSiteUrl: 'https://guptaag0018.atlassian.net',
+                    githubRepo: 'acme-org/msp-ai-workspace',
+                    jiraSiteUrl: 'https://your-org.atlassian.net',
                     jiraProjectKey: 'MSP',
                   },
                 },
@@ -2111,6 +2231,64 @@ export function buildOpenApiSpec(currentOrigin?: string) {
             '401': errResponse('Unauthorized', 'UNAUTHORIZED', 'Missing or invalid X-API-Key / Authorization Bearer token.'),
             '403': errResponse('Forbidden', 'FORBIDDEN', 'Role lacks settings:edit permission.'),
             '404': errResponse('Project not found', 'NOT_FOUND', 'Project "proj-123" not found.'),
+          },
+        },
+      },
+      '/api/prod/projects/{id}/secrets/reveal': {
+        post: {
+          tags: ['Production Live Mode'],
+          summary: 'Reveal a project webhook HMAC secret on demand (audits access)',
+          description: 'Reveals only GitHub or Jira webhook signing secrets (`kind`: `"github"` | `"jira"`). GitHub PATs, Jira API tokens, and AI API keys are strictly write-only and cannot be revealed.',
+          security: authSecurity,
+          parameters: [
+            ...commonContextHeaders,
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Project ID or projectKey.' },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['kind'],
+                  properties: { kind: { type: 'string', enum: ['github', 'jira'] } },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'Decrypted webhook HMAC secret returned with audit log recorded.' },
+            '400': errResponse('Invalid secret kind', 'INVALID_SECRET_KIND', 'Only webhook secrets ("github" | "jira") can be revealed.'),
+            '401': errResponse('Unauthorized', 'UNAUTHORIZED', 'Missing or invalid X-API-Key / Authorization Bearer token.'),
+            '404': errResponse('Project not found', 'NOT_FOUND', 'Project not found.'),
+          },
+        },
+      },
+      '/api/prod/projects/{id}/secrets/rotate': {
+        post: {
+          tags: ['Production Live Mode'],
+          summary: 'Rotate a project webhook HMAC secret to a fresh CSPRNG random secret',
+          security: authSecurity,
+          parameters: [
+            ...commonContextHeaders,
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Project ID or projectKey.' },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['kind'],
+                  properties: { kind: { type: 'string', enum: ['github', 'jira'] } },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'Rotated webhook secret and updated sanitized project returned.' },
+            '401': errResponse('Unauthorized', 'UNAUTHORIZED', 'Missing or invalid X-API-Key / Authorization Bearer token.'),
+            '404': errResponse('Project not found', 'NOT_FOUND', 'Project not found.'),
           },
         },
       },
@@ -2340,8 +2518,8 @@ export function buildOpenApiSpec(currentOrigin?: string) {
                     summary: 'Valid PR targeting develop',
                     value: {
                       action: 'opened',
-                      repository: { full_name: 'adarshg2300/msp-ai-workspace' },
-                      sender: { login: 'adarshg2300' },
+                      repository: { full_name: 'acme-org/msp-ai-workspace' },
+                      sender: { login: 'acme-org' },
                       pull_request: {
                         number: 42,
                         title: 'feat(MSP-2001): add composite invoice index',
@@ -2354,8 +2532,8 @@ export function buildOpenApiSpec(currentOrigin?: string) {
                     summary: 'Forbidden PR targeting master (returns 403)',
                     value: {
                       action: 'opened',
-                      repository: { full_name: 'adarshg2300/msp-ai-workspace' },
-                      sender: { login: 'adarshg2300' },
+                      repository: { full_name: 'acme-org/msp-ai-workspace' },
+                      sender: { login: 'acme-org' },
                       pull_request: {
                         number: 43,
                         title: 'direct push to master',
@@ -2376,7 +2554,7 @@ export function buildOpenApiSpec(currentOrigin?: string) {
                 deliveryId: '72d3162e-cc78-11e3-81ab-4c9367dc0958',
                 event: 'pull_request',
                 projectKey: 'MSP',
-                repository: 'adarshg2300/msp-ai-workspace',
+                repository: 'acme-org/msp-ai-workspace',
                 headSha: 'a1b2c3d4e5f6',
                 conclusion: 'opened',
               }),

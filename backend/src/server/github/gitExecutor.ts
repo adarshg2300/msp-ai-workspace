@@ -1,3 +1,5 @@
+import { redactSecretsInText } from '@/server/security/secretVault';
+
 export interface RepoFileContent {
   path: string;
   sha: string;
@@ -53,8 +55,8 @@ export interface GithubMergeExecutionResult {
   error?: string;
 }
 
-function getGithubToken(): string {
-  return (process.env.GITHUB_TOKEN || '').trim();
+function getGithubToken(overrideToken?: string): string {
+  return (overrideToken || process.env.GITHUB_TOKEN || '').trim();
 }
 
 function githubHeaders(token: string): Record<string, string> {
@@ -65,6 +67,125 @@ function githubHeaders(token: string): Record<string, string> {
     'User-Agent': 'msp-ai-workspace',
     'X-GitHub-Api-Version': '2022-11-28',
   };
+}
+
+function githubPublicHeaders(): Record<string, string> {
+  return {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'msp-ai-workspace',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+}
+
+const GITHUB_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const GITHUB_URL_SUBPATHS = new Set([
+  'tree',
+  'blob',
+  'branches',
+  'commits',
+  'commit',
+  'pulls',
+  'pull',
+  'issues',
+  'actions',
+  'releases',
+  'settings',
+  'wiki',
+  'graphs',
+  'network',
+  'security',
+  'pulse',
+  'compare',
+]);
+
+/**
+ * Normalizes any GitHub repository input (owner/repo, full HTTPS URL, URL with /tree/... or
+ * trailing slash, SSH git@github.com:owner/repo.git, or accidental pre-filled owner + pasted URL)
+ * into canonical `owner/repo` format. Returns `""` when invalid or incomplete.
+ */
+export function normalizeGithubRepoSlug(input: string, defaultOwner = ''): string {
+  const trimmed = (input || '').trim();
+  if (!trimmed) return '';
+
+  const cleanDefaultOwner = (defaultOwner || '').trim().replace(/^\/+|\/+$/g, '');
+
+  // 1. Extract owner/repo from any GitHub HTTPS/SSH URL anywhere in the string
+  const ghMatch = trimmed.match(
+    /(?:https?:\/\/|ssh:\/\/(?:git@)?|git@)?(?:www\.)?github\.com[:/]([^\s?#]+)/i
+  );
+  if (ghMatch && ghMatch[1]) {
+    const parts = ghMatch[1]
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length < 2) return '';
+    const owner = parts[0];
+    const repo = parts[1].replace(/\.git$/i, '');
+    if (!owner || !repo || !GITHUB_SEGMENT_RE.test(owner) || !GITHUB_SEGMENT_RE.test(repo)) {
+      return '';
+    }
+    return `${owner}/${repo}`;
+  }
+
+  // 2. Plain owner/repo or repo-only input (strip query/hash)
+  const withoutQuery = trimmed.split(/[?#]/)[0].trim();
+  if (!withoutQuery) return '';
+
+  const hasTrailingSlash = withoutQuery.endsWith('/');
+  const rawParts = withoutQuery
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (rawParts.length === 0) return '';
+
+  // Single segment like "my-org/" is incomplete (user hasn't typed repo yet)
+  if (rawParts.length === 1) {
+    if (hasTrailingSlash || !cleanDefaultOwner) return '';
+    const repo = rawParts[0].replace(/\.git$/i, '');
+    if (!GITHUB_SEGMENT_RE.test(cleanDefaultOwner) || !GITHUB_SEGMENT_RE.test(repo)) {
+      return '';
+    }
+    return `${cleanDefaultOwner}/${repo}`;
+  }
+
+  let owner = rawParts[0];
+  let repo = rawParts[1];
+  if (rawParts.length >= 3) {
+    const firstLower = rawParts[0].toLowerCase();
+    const secondLower = rawParts[1].toLowerCase();
+    const thirdLower = rawParts[2].toLowerCase();
+    const isSubpath = GITHUB_URL_SUBPATHS.has(thirdLower);
+    if (
+      !isSubpath &&
+      ((cleanDefaultOwner && firstLower === cleanDefaultOwner.toLowerCase()) ||
+        firstLower === secondLower)
+    ) {
+      owner = rawParts[1];
+      repo = rawParts[2];
+    }
+  }
+
+  repo = repo.replace(/\.git$/i, '');
+  if (!owner || !repo || !GITHUB_SEGMENT_RE.test(owner) || !GITHUB_SEGMENT_RE.test(repo)) {
+    return '';
+  }
+
+  return `${owner}/${repo}`;
+}
+
+function parseGithubErrorMessage(bodyText: string): string {
+  const trimmed = (bodyText || '').trim();
+  if (!trimmed) return 'Unknown error';
+  try {
+    const parsed = JSON.parse(trimmed) as { message?: string };
+    if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      return parsed.message.trim();
+    }
+  } catch {
+    // plain text error
+  }
+  return trimmed.slice(0, 140);
 }
 
 function encodeRepoPath(filePath: string): string {
@@ -97,46 +218,112 @@ const DEFAULT_FALLBACK_BRANCHES: RepoBranchInfo[] = [
   { name: 'staging', protected: false },
 ];
 
-export async function listRepoBranches(repoFullName: string): Promise<{
+export async function listRepoBranches(
+  repoFullName: string,
+  defaultOwner = '',
+  githubTokenOverride = ''
+): Promise<{
   repo: string;
   connected: boolean;
   defaultBranch: string;
   branches: RepoBranchInfo[];
   source: 'github' | 'fallback';
+  warning?: string;
   error?: string;
 }> {
-  const token = getGithubToken();
-  const repo = repoFullName.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '');
+  const token = getGithubToken(githubTokenOverride);
+  const repo = normalizeGithubRepoSlug(repoFullName, defaultOwner);
 
-  if (!token || !repo.includes('/')) {
+  if (!repo) {
     return {
-      repo,
+      repo: repoFullName.trim(),
       connected: false,
       defaultBranch: 'main',
       branches: DEFAULT_FALLBACK_BRANCHES,
       source: 'fallback',
+      error: `Invalid GitHub repository "${repoFullName.trim() || '(empty)'}". Enter owner/repo or a full https://github.com/owner/repo URL.`,
     };
   }
 
-  const headers = githubHeaders(token);
-  try {
-    const [repoRes, branchesRes] = await Promise.all([
-      fetch(`https://api.github.com/repos/${repo}`, { headers, cache: 'no-store' }),
-      fetch(`https://api.github.com/repos/${repo}/branches?per_page=100`, {
-        headers,
-        cache: 'no-store',
-      }),
+  const [owner, repoName] = repo.split('/');
+  const repoPath = `${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`;
+  const repoUrl = `https://api.github.com/repos/${repoPath}`;
+  const branchesUrl = `https://api.github.com/repos/${repoPath}/branches?per_page=100`;
+
+  const fetchPair = async (hdrs: Record<string, string>) =>
+    Promise.all([
+      fetch(repoUrl, { headers: hdrs, cache: 'no-store' }),
+      fetch(branchesUrl, { headers: hdrs, cache: 'no-store' }),
     ]);
 
+  try {
+    let repoRes: Response;
+    let branchesRes: Response;
+    let warning: string | undefined;
+
+    if (token) {
+      [repoRes, branchesRes] = await fetchPair(githubHeaders(token));
+
+      // If configured PAT fails with 401/403/404 (e.g. fine-grained PAT scoped to another repo,
+      // or expired token), retry unauthenticated so public repos still load live branches.
+      if (!branchesRes.ok && [401, 403, 404].includes(branchesRes.status)) {
+        const authStatus = branchesRes.status;
+        const authErrMsg = redactSecretsInText(
+          parseGithubErrorMessage(await branchesRes.text()),
+          [token]
+        );
+        const [pubRepoRes, pubBranchesRes] = await fetchPair(githubPublicHeaders());
+
+        if (pubBranchesRes.ok) {
+          repoRes = pubRepoRes;
+          branchesRes = pubBranchesRes;
+          warning =
+            authStatus === 401
+              ? 'Loaded via public GitHub API (configured GitHub token returned 401 — refresh token before running AI PRs).'
+              : `Loaded via public GitHub API (configured GitHub token lacks access to ${repo} — grant access in your PAT before running AI PRs).`;
+        } else {
+          const errorDetail =
+            authStatus === 404
+              ? `Repository "${repo}" not found on GitHub, or GitHub token does not have access to this private repo. Verify owner/repo and PAT repository permissions.`
+              : authStatus === 401
+              ? `GitHub token unauthorized (401): ${authErrMsg}. Check your project GitHub Access Token.`
+              : `GitHub branches fetch failed (${authStatus}): ${authErrMsg}`;
+          return {
+            repo,
+            connected: false,
+            defaultBranch: 'main',
+            branches: DEFAULT_FALLBACK_BRANCHES,
+            source: 'fallback',
+            error: errorDetail,
+          };
+        }
+      }
+    } else {
+      [repoRes, branchesRes] = await fetchPair(githubPublicHeaders());
+      if (branchesRes.ok) {
+        warning =
+          'Loaded via public GitHub API (add a GitHub Access Token for private repos and AI PR execution).';
+      }
+    }
+
     if (!branchesRes.ok) {
-      const errText = await branchesRes.text();
+      const errMsg = redactSecretsInText(
+        parseGithubErrorMessage(await branchesRes.text()),
+        [token]
+      );
+      const errorDetail =
+        branchesRes.status === 404
+          ? token
+            ? `Repository "${repo}" not found on GitHub, or GitHub token lacks access to this private repo.`
+            : `Repository "${repo}" not found on public GitHub (or it is private — add a GitHub Access Token to access private repositories).`
+          : `GitHub branches fetch failed (${branchesRes.status}): ${errMsg}`;
       return {
         repo,
         connected: false,
         defaultBranch: 'main',
         branches: DEFAULT_FALLBACK_BRANCHES,
         source: 'fallback',
-        error: `GitHub branches fetch failed (${branchesRes.status}): ${errText.slice(0, 140)}`,
+        error: errorDetail,
       };
     }
 
@@ -159,12 +346,20 @@ export async function listRepoBranches(repoFullName: string): Promise<{
         sha: b.commit?.sha?.slice(0, 12),
       }));
 
+    const resolvedDefault = repoJson.default_branch || branches[0]?.name || 'main';
+    const finalBranches =
+      branches.length > 0 ? branches : [{ name: resolvedDefault, protected: true }];
+
     return {
       repo,
       connected: true,
-      defaultBranch: repoJson.default_branch || branches[0]?.name || 'main',
-      branches: branches.length > 0 ? branches : DEFAULT_FALLBACK_BRANCHES,
+      defaultBranch: resolvedDefault,
+      branches: finalBranches,
       source: 'github',
+      warning:
+        branches.length === 0
+          ? warning || 'Repository has no commits yet; showing its default branch.'
+          : warning,
     };
   } catch (err) {
     return {
@@ -173,18 +368,135 @@ export async function listRepoBranches(repoFullName: string): Promise<{
       defaultBranch: 'main',
       branches: DEFAULT_FALLBACK_BRANCHES,
       source: 'fallback',
-      error: err instanceof Error ? err.message : 'GitHub network error',
+      error: redactSecretsInText(
+        err instanceof Error ? err.message : 'GitHub network error',
+        [token]
+      ),
+    };
+  }
+}
+
+export async function verifyGithubCredentials(params: {
+  githubToken?: string;
+  repoFullName?: string;
+  defaultOwner?: string;
+}): Promise<{
+  ok: boolean;
+  message: string;
+  username?: string;
+  repo?: string;
+  hasPushAccess?: boolean;
+  scopes?: string[];
+}> {
+  const token = getGithubToken(params.githubToken);
+  if (!token) {
+    return {
+      ok: false,
+      message: 'No GitHub Access Token provided or configured on backend.',
+    };
+  }
+
+  try {
+    const userRes = await fetch('https://api.github.com/user', {
+      headers: githubHeaders(token),
+      cache: 'no-store',
+    });
+
+    const scopesHeader = userRes.headers.get('x-oauth-scopes') || '';
+    const scopes = scopesHeader
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    // Fine-grained PATs may not always expose /user read permission, so allow 200 or check repo directly
+    let username: string | undefined;
+    if (userRes.ok) {
+      const userJson = (await userRes.json()) as { login?: string };
+      username = userJson.login;
+    } else if (userRes.status === 401) {
+      const errMsg = redactSecretsInText(parseGithubErrorMessage(await userRes.text()), [token]);
+      return {
+        ok: false,
+        message: `GitHub token rejected (401 Unauthorized): ${errMsg}`,
+      };
+    }
+
+    const repo = params.repoFullName
+      ? normalizeGithubRepoSlug(params.repoFullName, params.defaultOwner || '')
+      : '';
+
+    if (repo) {
+      const [owner, repoName] = repo.split('/');
+      const repoRes = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repoName)}`,
+        { headers: githubHeaders(token), cache: 'no-store' }
+      );
+      if (!repoRes.ok) {
+        const errMsg = redactSecretsInText(parseGithubErrorMessage(await repoRes.text()), [token]);
+        return {
+          ok: false,
+          username,
+          repo,
+          message:
+            repoRes.status === 404
+              ? `Token valid${username ? ` (@${username})` : ''}, but repo "${repo}" was not found or PAT lacks access to it.`
+              : `Repo check failed (${repoRes.status}): ${errMsg}`,
+        };
+      }
+      const repoJson = (await repoRes.json()) as {
+        full_name?: string;
+        private?: boolean;
+        permissions?: { push?: boolean; pull?: boolean; admin?: boolean };
+      };
+      const hasPush = repoJson.permissions?.push;
+      const permNote =
+        hasPush === true
+          ? 'write/push access verified'
+          : hasPush === false
+          ? 'WARNING: read-only access (grant Contents & Pull Requests Write permission to open PRs)'
+          : 'repository access verified';
+      return {
+        ok: hasPush !== false,
+        username,
+        repo: repoJson.full_name || repo,
+        hasPushAccess: hasPush,
+        scopes,
+        message: `Connected${username ? ` as @${username}` : ''} · ${repoJson.full_name || repo} (${repoJson.private ? 'private' : 'public'}, ${permNote}).`,
+      };
+    }
+
+    if (username) {
+      return {
+        ok: true,
+        username,
+        scopes,
+        message: `GitHub token verified for @${username}${scopes.length > 0 ? ` (scopes: ${scopes.join(', ')})` : ''}.`,
+      };
+    }
+
+    return {
+      ok: false,
+      message: 'Token could not read /user; enter owner/repo as well to verify fine-grained PAT repository access.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: redactSecretsInText(
+        err instanceof Error ? err.message : 'GitHub verification request failed.',
+        [token]
+      ),
     };
   }
 }
 
 export async function listRepoFiles(
   repoFullName: string,
-  ref = 'develop'
+  ref = 'develop',
+  githubTokenOverride = ''
 ): Promise<string[]> {
-  const token = getGithubToken();
-  const repo = repoFullName.trim();
-  if (!token || !repo.includes('/')) return [];
+  const token = getGithubToken(githubTokenOverride);
+  const repo = normalizeGithubRepoSlug(repoFullName);
+  if (!token || !repo) return [];
 
   const res = await fetch(
     `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
@@ -208,11 +520,12 @@ export async function listRepoFiles(
 export async function fetchRepoFileContent(
   repoFullName: string,
   filePath: string,
-  ref = 'develop'
+  ref = 'develop',
+  githubTokenOverride = ''
 ): Promise<RepoFileContent | null> {
-  const token = getGithubToken();
-  const repo = repoFullName.trim();
-  if (!token || !repo.includes('/') || !isSafeRepoPath(filePath)) return null;
+  const token = getGithubToken(githubTokenOverride);
+  const repo = normalizeGithubRepoSlug(repoFullName);
+  if (!token || !repo || !isSafeRepoPath(filePath)) return null;
 
   const res = await fetch(
     `https://api.github.com/repos/${repo}/contents/${encodeRepoPath(filePath)}?ref=${encodeURIComponent(ref)}`,
@@ -655,6 +968,7 @@ export async function executeGithubBranchCommitAndPr(params: {
   branchName: string;
   baseBranch?: string;
   protectedBranch?: string;
+  githubToken?: string;
   ticketKey: string;
   ticketTitle: string;
   ticketDescription: string;
@@ -663,8 +977,8 @@ export async function executeGithubBranchCommitAndPr(params: {
   specSummary?: string;
   edits: PlannedFileEdit[];
 }): Promise<GithubExecutionResult> {
-  const token = getGithubToken();
-  const repo = params.repoFullName.trim();
+  const token = getGithubToken(params.githubToken);
+  const repo = normalizeGithubRepoSlug(params.repoFullName) || params.repoFullName.trim();
   const baseBranch = (params.baseBranch || 'develop').trim();
   const protectedBranch = (params.protectedBranch || 'master').trim();
   let branch = params.branchName.trim();
@@ -681,8 +995,8 @@ export async function executeGithubBranchCommitAndPr(params: {
       baseBranch,
       headSha: '',
       filesCommitted: [],
-      logs: ['GITHUB_TOKEN is not configured on backend.'],
-      error: 'GITHUB_TOKEN is not configured.',
+      logs: ['GitHub Access Token is not configured for this project or backend environment.'],
+      error: 'GitHub Access Token is not configured.',
     };
   }
 
@@ -779,7 +1093,7 @@ export async function executeGithubBranchCommitAndPr(params: {
       }
     }
   } else {
-    const errText = await baseRes.text();
+    const errText = redactSecretsInText(await baseRes.text(), [token]);
     return {
       ok: false,
       repo,
@@ -849,7 +1163,7 @@ export async function executeGithubBranchCommitAndPr(params: {
       }
     }
   } else {
-    const errText = await createRefRes.text();
+    const errText = redactSecretsInText(await createRefRes.text(), [token]);
     return {
       ok: false,
       repo,
@@ -872,7 +1186,7 @@ export async function executeGithubBranchCommitAndPr(params: {
       continue;
     }
 
-    const existingOnBranch = await fetchRepoFileContent(repo, edit.path, branch);
+    const existingOnBranch = await fetchRepoFileContent(repo, edit.path, branch, token);
     const oldContent = existingOnBranch?.content ?? edit.oldContent ?? '';
     if (existingOnBranch && existingOnBranch.content === edit.newContent) {
       logs.push(`No diff on ${edit.path} (already up to date on ${branch})`);
@@ -895,7 +1209,7 @@ export async function executeGithubBranchCommitAndPr(params: {
     );
 
     if (!putRes.ok) {
-      const errText = await putRes.text();
+      const errText = redactSecretsInText(await putRes.text(), [token]);
       return {
         ok: false,
         repo,
@@ -1009,7 +1323,7 @@ export async function executeGithubBranchCommitAndPr(params: {
       prUrl = prJson.html_url;
       logs.push(`Opened GitHub PR #${prNumber} (${branch} -> ${baseBranch}): ${prUrl}`);
     } else {
-      const errText = await createPrRes.text();
+      const errText = redactSecretsInText(await createPrRes.text(), [token]);
       logs.push(`PR creation warning (${createPrRes.status}): ${errText.slice(0, 180)}`);
     }
   }
@@ -1039,10 +1353,11 @@ export async function mergeGithubPullRequestToDevelop(params: {
   branchName?: string | null;
   expectedBaseBranch?: string;
   protectedBranch?: string;
+  githubToken?: string;
   commitTitle: string;
 }): Promise<GithubMergeExecutionResult> {
-  const token = getGithubToken();
-  const repo = params.repoFullName.trim();
+  const token = getGithubToken(params.githubToken);
+  const repo = normalizeGithubRepoSlug(params.repoFullName) || params.repoFullName.trim();
   const expectedBase = (params.expectedBaseBranch || 'develop').trim();
   const protectedBranch = (params.protectedBranch || 'master').trim();
   const logs: string[] = [];
@@ -1064,7 +1379,7 @@ export async function mergeGithubPullRequestToDevelop(params: {
     cache: 'no-store',
   });
   if (!prRes.ok) {
-    const errText = await prRes.text();
+    const errText = redactSecretsInText(await prRes.text(), [token]);
     return {
       ok: false,
       branchDeleted: false,
@@ -1126,7 +1441,7 @@ export async function mergeGithubPullRequestToDevelop(params: {
   );
 
   if (!mergeRes.ok) {
-    const errText = await mergeRes.text();
+    const errText = redactSecretsInText(await mergeRes.text(), [token]);
     return {
       ok: false,
       prUrl: prJson.html_url,

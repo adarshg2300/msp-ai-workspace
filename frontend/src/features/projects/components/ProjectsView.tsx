@@ -9,11 +9,17 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Dices,
+  Eye,
+  EyeOff,
   FolderGit2,
   GitBranch,
+  KeyRound,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Trash2,
   Webhook,
   X,
@@ -22,8 +28,13 @@ import {
 import type { IntegrationConnectionState, Project } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
+import { normalizeGithubRepoSlug } from '@/lib/utils/github';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
 import { BranchPolicySelector } from '@/components/shared/BranchPolicySelector';
+import {
+  ProjectCredentialsFields,
+  type ProjectCredentialsDraft,
+} from '@/components/shared/ProjectCredentialsFields';
 
 const READINESS_LABELS: Array<{ key: keyof Project['readiness']; label: string }> = [
   { key: 'rootClaudeMd', label: 'Root CLAUDE.md' },
@@ -57,7 +68,7 @@ export function ProjectsView() {
     context: false,
   });
 
-  // Full multi-project form inputs (including per-project integrations & branch policy!)
+  // Full multi-project form inputs (including per-project encrypted keys, tokens & branch policy)
   const [newName, setNewName] = useState('');
   const [newKey, setNewKey] = useState('');
   const [newRepo, setNewRepo] = useState('');
@@ -67,11 +78,12 @@ export function ProjectsView() {
     []
   );
   const [loadingModalBranches, setLoadingModalBranches] = useState(false);
-  const [modalBranchNotice, setModalBranchNotice] = useState<string | null>(null);
-  const [newJiraUrl, setNewJiraUrl] = useState('');
-  const [newGhSecret, setNewGhSecret] = useState('');
-  const [newJiraSecret, setNewJiraSecret] = useState('');
-  const [newAiProvider, setNewAiProvider] = useState<'inherit' | 'gemini' | 'groq' | 'anthropic'>('inherit');
+  const [modalBranchNotice, setModalBranchNotice] = useState<{
+    tone: 'ok' | 'warn' | 'error';
+    text: string;
+  } | null>(null);
+  const [newCreds, setNewCreds] = useState<ProjectCredentialsDraft>({ aiProvider: 'inherit' });
+  const [credsOpen, setCredsOpen] = useState(true);
   const [newStack, setNewStack] = useState('TypeScript, Next.js, PostgreSQL');
   const [newTicketSys, setNewTicketSys] = useState<'Jira' | 'Azure DevOps' | 'Linear'>('Jira');
   const [newOverview, setNewOverview] = useState('');
@@ -87,6 +99,19 @@ export function ProjectsView() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  // Per-project secret management (on-demand webhook reveal/rotate + edit credentials modal)
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({});
+  const [secretBusyKey, setSecretBusyKey] = useState<string | null>(null);
+  const [createdBannerSecrets, setCreatedBannerSecrets] = useState<{
+    projectKey: string;
+    githubWebhookSecret: string;
+    jiraWebhookSecret: string;
+  } | null>(null);
+  const [editCredsProject, setEditCredsProject] = useState<Project | null>(null);
+  const [editCredsDraft, setEditCredsDraft] = useState<ProjectCredentialsDraft>({});
+  const [editCredsSaving, setEditCredsSaving] = useState(false);
+  const [editCredsError, setEditCredsError] = useState<string | null>(null);
 
   const selectedProject = tenantProjects.find((p) => p.id === selectedId) ?? tenantProjects[0];
 
@@ -115,10 +140,10 @@ export function ProjectsView() {
     setNewRepo('');
     setNewProtectedBranch('master');
     setNewWorkingBranch('develop');
-    setNewJiraUrl('');
-    setNewGhSecret('');
-    setNewJiraSecret('');
-    setNewAiProvider('inherit');
+    setModalBranches([]);
+    setModalBranchNotice(null);
+    setNewCreds({ aiProvider: 'inherit' });
+    setCredsOpen(true);
     setNewOverview('');
     setNewBusinessRules('');
     setNewTestCmd('npm run typecheck && npm test');
@@ -152,8 +177,13 @@ export function ProjectsView() {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    const rawRepo = newRepo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '');
-    const fullRepoName = rawRepo.includes('/') ? rawRepo : `${defaultOwner}/${rawRepo}`;
+    const fullRepoName = normalizeGithubRepoSlug(newRepo, defaultOwner);
+    if (!fullRepoName) {
+      setFormError(
+        'Enter a valid GitHub repository in owner/repo format (or paste a https://github.com/owner/repo URL).'
+      );
+      return;
+    }
     const shortRepoName = fullRepoName.split('/').pop() || fullRepoName;
 
     const overviewText =
@@ -193,11 +223,20 @@ export function ProjectsView() {
 
     const integrationConfig = {
       githubRepo: fullRepoName,
-      githubWebhookSecret: newGhSecret.trim() || undefined,
-      jiraSiteUrl: newJiraUrl.trim() || undefined,
-      jiraProjectKey: cleanKey,
-      jiraWebhookSecret: newJiraSecret.trim() || undefined,
-      aiProvider: newAiProvider,
+      ...(isProd && newCreds.githubToken?.trim()
+        ? { githubToken: newCreds.githubToken.trim() }
+        : {}),
+      githubWebhookSecret: newCreds.githubWebhookSecret?.trim() || undefined,
+      jiraSiteUrl: newCreds.jiraSiteUrl?.trim() || undefined,
+      jiraProjectKey: newCreds.jiraProjectKey?.trim() || cleanKey,
+      jiraEmail: newCreds.jiraEmail?.trim() || undefined,
+      ...(isProd && newCreds.jiraApiToken?.trim()
+        ? { jiraApiToken: newCreds.jiraApiToken.trim() }
+        : {}),
+      jiraWebhookSecret: newCreds.jiraWebhookSecret?.trim() || undefined,
+      aiProvider: newCreds.aiProvider || 'inherit',
+      aiModel: newCreds.aiModel?.trim() || undefined,
+      ...(isProd && newCreds.aiApiKey?.trim() ? { aiApiKey: newCreds.aiApiKey.trim() } : {}),
       workingBranch,
       protectedBranch,
     };
@@ -230,6 +269,16 @@ export function ProjectsView() {
         if (json.data?.project?.id) {
           setSelectedId(json.data.project.id);
         }
+        if (
+          json.data?.createdSecrets?.githubWebhookSecret ||
+          json.data?.createdSecrets?.jiraWebhookSecret
+        ) {
+          setCreatedBannerSecrets({
+            projectKey: json.data.project?.projectKey || cleanKey,
+            githubWebhookSecret: json.data.createdSecrets.githubWebhookSecret || '',
+            jiraWebhookSecret: json.data.createdSecrets.jiraWebhookSecret || '',
+          });
+        }
         resetForm();
         setModalOpen(false);
       } catch (err) {
@@ -261,11 +310,13 @@ export function ProjectsView() {
       ],
       integrationConfig: {
         githubRepo: fullRepoName,
-        githubWebhookSecret: newGhSecret.trim() || '',
-        jiraSiteUrl: newJiraUrl.trim() || '',
-        jiraProjectKey: cleanKey,
-        jiraWebhookSecret: newJiraSecret.trim() || '',
-        aiProvider: newAiProvider,
+        githubWebhookSecret: newCreds.githubWebhookSecret?.trim() || '',
+        jiraSiteUrl: newCreds.jiraSiteUrl?.trim() || '',
+        jiraProjectKey: newCreds.jiraProjectKey?.trim() || cleanKey,
+        jiraEmail: newCreds.jiraEmail?.trim() || '',
+        jiraWebhookSecret: newCreds.jiraWebhookSecret?.trim() || '',
+        aiProvider: newCreds.aiProvider || 'inherit',
+        aiModel: newCreds.aiModel?.trim() || '',
         workingBranch,
         protectedBranch,
       },
@@ -297,21 +348,36 @@ export function ProjectsView() {
   };
 
   const fetchModalRepoBranches = async () => {
-    const raw = newRepo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '');
-    const repoSlug = raw.includes('/') ? raw : defaultOwner && raw ? `${defaultOwner}/${raw}` : raw;
-    if (!repoSlug || !repoSlug.includes('/')) {
-      setModalBranchNotice('Enter a valid GitHub repo in owner/repo format first.');
+    const repoSlug = normalizeGithubRepoSlug(newRepo, defaultOwner);
+    if (!repoSlug) {
+      setModalBranchNotice({
+        tone: 'error',
+        text: 'Enter a valid GitHub repo in owner/repo format (or paste a https://github.com/owner/repo URL) first.',
+      });
       return;
+    }
+    if (repoSlug !== newRepo.trim()) {
+      setNewRepo(repoSlug);
     }
     setLoadingModalBranches(true);
     setModalBranchNotice(null);
     try {
-      const res = await fetch(`/api/prod/github/branches?repo=${encodeURIComponent(repoSlug)}`, {
-        cache: 'no-store',
-      });
+      const transientToken = isProd ? newCreds.githubToken?.trim() : undefined;
+      const res = transientToken
+        ? await fetch('/api/prod/github/branches', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ repo: repoSlug, githubToken: transientToken }),
+          })
+        : await fetch(`/api/prod/github/branches?repo=${encodeURIComponent(repoSlug)}`, {
+            cache: 'no-store',
+          });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.ok) {
-        setModalBranchNotice(json?.error?.message || 'Could not load branches from GitHub.');
+        setModalBranchNotice({
+          tone: 'error',
+          text: json?.error?.message || 'Could not load branches from GitHub.',
+        });
         return;
       }
       const list = Array.isArray(json.data?.branches)
@@ -330,15 +396,169 @@ export function ProjectsView() {
         names.find((n) => n !== detectedMaster && !['main', 'master'].includes(n.toLowerCase())) ||
         'develop';
       setNewWorkingBranch(detectedWorking);
-      setModalBranchNotice(
-        json.data?.source === 'github'
-          ? `Loaded ${list.length} live branch(es) from ${repoSlug}.`
-          : `Using default branch presets (${json.data?.error || 'GitHub token not connected'}).`
-      );
+      if (json.data?.source === 'github') {
+        const warningText = json.data?.warning ? ` — ${json.data.warning}` : '';
+        setModalBranchNotice({
+          tone: json.data?.warning ? 'warn' : 'ok',
+          text: `Loaded ${list.length} live branch(es) from ${json.data?.repo || repoSlug}.${warningText}`,
+        });
+      } else {
+        setModalBranchNotice({
+          tone: 'warn',
+          text: `Using default branch presets (${json.data?.error || 'GitHub token not connected'}).`,
+        });
+      }
     } catch {
-      setModalBranchNotice('Failed to contact backend branch API.');
+      setModalBranchNotice({
+        tone: 'error',
+        text: 'Failed to contact backend branch API.',
+      });
     } finally {
       setLoadingModalBranches(false);
+    }
+  };
+
+  const handleRevealWebhookSecret = async (projectId: string, kind: 'github' | 'jira') => {
+    const key = `${projectId}:${kind}`;
+    if (revealedSecrets[key]) {
+      setRevealedSecrets((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      return;
+    }
+    setSecretBusyKey(`reveal:${key}`);
+    try {
+      const res = await fetch(`/api/prod/projects/${encodeURIComponent(projectId)}/secrets/reveal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json?.ok && typeof json.data?.secret === 'string') {
+        setRevealedSecrets((prev) => ({ ...prev, [key]: json.data.secret }));
+      }
+    } finally {
+      setSecretBusyKey(null);
+    }
+  };
+
+  const handleCopyWebhookSecret = async (
+    copyKeyId: string,
+    projectId: string,
+    kind: 'github' | 'jira',
+    demoSecret?: string
+  ) => {
+    const key = `${projectId}:${kind}`;
+    if (revealedSecrets[key]) {
+      copyValue(copyKeyId, revealedSecrets[key]);
+      return;
+    }
+    if (!isProd && demoSecret) {
+      copyValue(copyKeyId, demoSecret);
+      return;
+    }
+    setSecretBusyKey(`copy:${key}`);
+    try {
+      const res = await fetch(`/api/prod/projects/${encodeURIComponent(projectId)}/secrets/reveal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json?.ok && typeof json.data?.secret === 'string') {
+        setRevealedSecrets((prev) => ({ ...prev, [key]: json.data.secret }));
+        copyValue(copyKeyId, json.data.secret);
+      }
+    } finally {
+      setSecretBusyKey(null);
+    }
+  };
+
+  const handleRotateWebhookSecret = async (projectId: string, kind: 'github' | 'jira') => {
+    const key = `${projectId}:${kind}`;
+    setSecretBusyKey(`rotate:${key}`);
+    try {
+      const res = await fetch(`/api/prod/projects/${encodeURIComponent(projectId)}/secrets/rotate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json?.ok && typeof json.data?.secret === 'string') {
+        setRevealedSecrets((prev) => ({ ...prev, [key]: json.data.secret }));
+        await refreshProdStatus();
+      }
+    } finally {
+      setSecretBusyKey(null);
+    }
+  };
+
+  const openEditCredsModal = (proj: Project) => {
+    const cfg = proj.integrationConfig;
+    setEditCredsProject(proj);
+    setEditCredsError(null);
+    setEditCredsDraft({
+      githubRepo: cfg?.githubRepo || proj.repositories[0]?.fullName || '',
+      jiraSiteUrl: cfg?.jiraSiteUrl || '',
+      jiraProjectKey: cfg?.jiraProjectKey || proj.key,
+      jiraEmail: cfg?.jiraEmail || '',
+      aiProvider: cfg?.aiProvider || 'inherit',
+      aiModel: cfg?.aiModel || '',
+    });
+  };
+
+  const handleSaveEditCreds = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editCredsProject) return;
+    setEditCredsError(null);
+    setEditCredsSaving(true);
+    try {
+      const payload = {
+        githubRepo: editCredsDraft.githubRepo?.trim() || '',
+        jiraSiteUrl: editCredsDraft.jiraSiteUrl?.trim() || '',
+        jiraProjectKey: editCredsDraft.jiraProjectKey?.trim() || editCredsProject.key,
+        jiraEmail: editCredsDraft.jiraEmail?.trim() || '',
+        aiProvider: editCredsDraft.aiProvider || 'inherit',
+        aiModel: editCredsDraft.aiModel?.trim() || '',
+        ...(editCredsDraft.githubToken?.trim()
+          ? { githubToken: editCredsDraft.githubToken.trim() }
+          : {}),
+        ...(editCredsDraft.clearGithubToken ? { clearGithubToken: true } : {}),
+        ...(editCredsDraft.githubWebhookSecret?.trim()
+          ? { githubWebhookSecret: editCredsDraft.githubWebhookSecret.trim() }
+          : {}),
+        ...(editCredsDraft.jiraApiToken?.trim()
+          ? { jiraApiToken: editCredsDraft.jiraApiToken.trim() }
+          : {}),
+        ...(editCredsDraft.clearJiraApiToken ? { clearJiraApiToken: true } : {}),
+        ...(editCredsDraft.jiraWebhookSecret?.trim()
+          ? { jiraWebhookSecret: editCredsDraft.jiraWebhookSecret.trim() }
+          : {}),
+        ...(editCredsDraft.aiApiKey?.trim() ? { aiApiKey: editCredsDraft.aiApiKey.trim() } : {}),
+        ...(editCredsDraft.clearAiApiKey ? { clearAiApiKey: true } : {}),
+      };
+
+      const res = await fetch(
+        `/api/prod/projects/${encodeURIComponent(editCredsProject.id)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ integrationConfig: payload }),
+        }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        setEditCredsError(json?.error?.message || `Failed to save project keys (HTTP ${res.status}).`);
+        return;
+      }
+      await refreshProdStatus();
+      setEditCredsProject(null);
+    } catch (err) {
+      setEditCredsError(err instanceof Error ? err.message : 'Network error updating keys.');
+    } finally {
+      setEditCredsSaving(false);
     }
   };
 
@@ -361,8 +581,9 @@ export function ProjectsView() {
             setFormError(null);
             setModalBranches([]);
             setModalBranchNotice(null);
-            if (!newRepo && isProd && defaultOwner) setNewRepo(`${defaultOwner}/`);
-            if (!newJiraUrl && isProd && defaultJiraUrl) setNewJiraUrl(defaultJiraUrl);
+            if (!newCreds.jiraSiteUrl && isProd && defaultJiraUrl) {
+              setNewCreds((prev) => ({ ...prev, jiraSiteUrl: defaultJiraUrl }));
+            }
             setModalOpen(true);
           }}
           className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-neutral-800"
@@ -391,8 +612,9 @@ export function ProjectsView() {
                 setFormError(null);
                 setModalBranches([]);
                 setModalBranchNotice(null);
-                if (!newRepo && isProd && defaultOwner) setNewRepo(`${defaultOwner}/`);
-                if (!newJiraUrl && isProd && defaultJiraUrl) setNewJiraUrl(defaultJiraUrl);
+                if (!newCreds.jiraSiteUrl && isProd && defaultJiraUrl) {
+                  setNewCreds((prev) => ({ ...prev, jiraSiteUrl: defaultJiraUrl }));
+                }
                 setModalOpen(true);
               }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-4 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
@@ -525,12 +747,23 @@ export function ProjectsView() {
                 </div>
                 <p className="mt-1 text-xs text-ink-600">{selectedProject.description}</p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <ConnectionPill
                   state={selectedProject.ticketSystemState}
                   label={selectedProject.ticketSystem}
                   isProd={isProd}
                 />
+                {isProd && (
+                  <button
+                    type="button"
+                    data-testid="edit-project-keys-btn"
+                    onClick={() => openEditCredsModal(selectedProject)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-bold text-ink-800 hover:bg-surface-50"
+                  >
+                    <Pencil className="h-3.5 w-3.5 text-blue-600" />
+                    Edit Keys &amp; Credentials
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="delete-selected-project-btn"
@@ -546,6 +779,98 @@ export function ProjectsView() {
                 </button>
               </div>
             </div>
+
+            {isProd && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-3 text-[11px]">
+                <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-surface-50 px-2 py-0.5 font-mono font-semibold text-ink-700">
+                  <Lock className="h-3 w-3 text-emerald-600" />
+                  GitHub PAT:{' '}
+                  {selectedProject.integrationConfig?.hasGithubToken
+                    ? `Encrypted (${selectedProject.integrationConfig.githubTokenMask || '••••'})`
+                    : 'Inherited Env'}
+                </span>
+                <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-surface-50 px-2 py-0.5 font-mono font-semibold text-ink-700">
+                  <Lock className="h-3 w-3 text-blue-600" />
+                  Jira Token:{' '}
+                  {selectedProject.integrationConfig?.hasJiraApiToken
+                    ? `Encrypted (${selectedProject.integrationConfig.jiraApiTokenMask || '••••'})`
+                    : 'Inherited Env'}
+                </span>
+                <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-surface-50 px-2 py-0.5 font-mono font-semibold text-ink-700">
+                  <KeyRound className="h-3 w-3 text-purple-600" />
+                  AI:{' '}
+                  {selectedProject.integrationConfig?.hasAiApiKey
+                    ? `${(selectedProject.integrationConfig.aiProvider || 'custom').toUpperCase()} (${selectedProject.integrationConfig.aiApiKeyMask || '••••'})`
+                    : selectedProject.integrationConfig?.aiProvider &&
+                      selectedProject.integrationConfig.aiProvider !== 'inherit'
+                    ? `${selectedProject.integrationConfig.aiProvider.toUpperCase()} (Env Key)`
+                    : 'Global Env'}
+                </span>
+              </div>
+            )}
+
+            {createdBannerSecrets && createdBannerSecrets.projectKey === selectedProject.key && (
+              <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-extrabold">
+                      Random Webhook Secrets Generated for {createdBannerSecrets.projectKey}
+                    </div>
+                    <p className="text-[11px] text-emerald-900">
+                      Copy these HMAC secrets into GitHub / Jira Webhook settings now (you can also reveal or rotate them anytime below).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCreatedBannerSecrets(null)}
+                    className="rounded p-0.5 text-emerald-700 hover:bg-emerald-100"
+                    aria-label="Dismiss generated secrets banner"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  {createdBannerSecrets.githubWebhookSecret && (
+                    <div className="rounded border border-emerald-200 bg-white px-2.5 py-1.5">
+                      <div className="flex items-center justify-between text-[10px] font-bold text-ink-600">
+                        <span>GitHub Webhook Secret</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyValue('banner-gh-sec', createdBannerSecrets.githubWebhookSecret)
+                          }
+                          className="text-blue-700 hover:underline"
+                        >
+                          {copiedKey === 'banner-gh-sec' ? 'Copied!' : 'Copy'}
+                        </button>
+                      </div>
+                      <div className="mt-0.5 break-all font-mono text-[11px]">
+                        {createdBannerSecrets.githubWebhookSecret}
+                      </div>
+                    </div>
+                  )}
+                  {createdBannerSecrets.jiraWebhookSecret && (
+                    <div className="rounded border border-emerald-200 bg-white px-2.5 py-1.5">
+                      <div className="flex items-center justify-between text-[10px] font-bold text-ink-600">
+                        <span>Jira Webhook Secret</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyValue('banner-jira-sec', createdBannerSecrets.jiraWebhookSecret)
+                          }
+                          className="text-blue-700 hover:underline"
+                        >
+                          {copiedKey === 'banner-jira-sec' ? 'Copied!' : 'Copy'}
+                        </button>
+                      </div>
+                      <div className="mt-0.5 break-all font-mono text-[11px]">
+                        {createdBannerSecrets.jiraWebhookSecret}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="mt-4 grid gap-3 sm:grid-cols-4">
               <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
@@ -658,23 +983,65 @@ export function ProjectsView() {
                       <div className="mt-1 break-all font-mono text-[11px] text-blue-700">
                         {`${origin}/api/webhooks/github?project=${encodeURIComponent(selectedProject.key)}`}
                       </div>
-                      {selectedProject.integrationConfig?.githubWebhookSecret && (
-                        <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2">
-                          <span className="font-mono text-[10px] text-ink-600">
-                            Secret: {selectedProject.integrationConfig.githubWebhookSecret.slice(0, 12)}••••
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              copyValue(
-                                'proj-gh-sec',
-                                selectedProject.integrationConfig!.githubWebhookSecret
-                              )
-                            }
-                            className="text-[10px] font-bold text-blue-700 hover:underline"
-                          >
-                            {copiedKey === 'proj-gh-sec' ? 'Copied!' : 'Copy Secret'}
-                          </button>
+                      {(selectedProject.integrationConfig?.hasGithubWebhookSecret ||
+                        selectedProject.integrationConfig?.githubWebhookSecret) && (
+                        <div className="mt-2 space-y-1 border-t border-slate-200 pt-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] text-ink-600">
+                              Secret:{' '}
+                              {revealedSecrets[`${selectedProject.id}:github`]
+                                ? revealedSecrets[`${selectedProject.id}:github`]
+                                : selectedProject.integrationConfig?.githubWebhookSecretMask ||
+                                  (selectedProject.integrationConfig?.githubWebhookSecret
+                                    ? `${selectedProject.integrationConfig.githubWebhookSecret.slice(0, 12)}••••`
+                                    : 'Encrypted')}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={secretBusyKey !== null}
+                                onClick={() =>
+                                  handleRevealWebhookSecret(selectedProject.id, 'github')
+                                }
+                                className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-ink-600 hover:text-ink-900"
+                              >
+                                {revealedSecrets[`${selectedProject.id}:github`] ? (
+                                  <>
+                                    <EyeOff className="h-3 w-3" /> Hide
+                                  </>
+                                ) : (
+                                  <>
+                                    <Eye className="h-3 w-3" /> Reveal
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={secretBusyKey !== null}
+                                onClick={() =>
+                                  handleCopyWebhookSecret(
+                                    'proj-gh-sec',
+                                    selectedProject.id,
+                                    'github',
+                                    selectedProject.integrationConfig?.githubWebhookSecret
+                                  )
+                                }
+                                className="text-[10px] font-bold text-blue-700 hover:underline"
+                              >
+                                {copiedKey === 'proj-gh-sec' ? 'Copied!' : 'Copy'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={secretBusyKey !== null}
+                                onClick={() =>
+                                  handleRotateWebhookSecret(selectedProject.id, 'github')
+                                }
+                                className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-700 hover:underline"
+                              >
+                                <Dices className="h-3 w-3" /> Rotate
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -704,23 +1071,65 @@ export function ProjectsView() {
                       <div className="mt-1 break-all font-mono text-[11px] text-blue-700">
                         {`${origin}/api/webhooks/jira?project=${encodeURIComponent(selectedProject.key)}`}
                       </div>
-                      {selectedProject.integrationConfig?.jiraWebhookSecret && (
-                        <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2">
-                          <span className="font-mono text-[10px] text-ink-600">
-                            Secret: {selectedProject.integrationConfig.jiraWebhookSecret.slice(0, 12)}••••
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              copyValue(
-                                'proj-jira-sec',
-                                selectedProject.integrationConfig!.jiraWebhookSecret
-                              )
-                            }
-                            className="text-[10px] font-bold text-blue-700 hover:underline"
-                          >
-                            {copiedKey === 'proj-jira-sec' ? 'Copied!' : 'Copy Secret'}
-                          </button>
+                      {(selectedProject.integrationConfig?.hasJiraWebhookSecret ||
+                        selectedProject.integrationConfig?.jiraWebhookSecret) && (
+                        <div className="mt-2 space-y-1 border-t border-slate-200 pt-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] text-ink-600">
+                              Secret:{' '}
+                              {revealedSecrets[`${selectedProject.id}:jira`]
+                                ? revealedSecrets[`${selectedProject.id}:jira`]
+                                : selectedProject.integrationConfig?.jiraWebhookSecretMask ||
+                                  (selectedProject.integrationConfig?.jiraWebhookSecret
+                                    ? `${selectedProject.integrationConfig.jiraWebhookSecret.slice(0, 12)}••••`
+                                    : 'Encrypted')}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={secretBusyKey !== null}
+                                onClick={() =>
+                                  handleRevealWebhookSecret(selectedProject.id, 'jira')
+                                }
+                                className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-ink-600 hover:text-ink-900"
+                              >
+                                {revealedSecrets[`${selectedProject.id}:jira`] ? (
+                                  <>
+                                    <EyeOff className="h-3 w-3" /> Hide
+                                  </>
+                                ) : (
+                                  <>
+                                    <Eye className="h-3 w-3" /> Reveal
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={secretBusyKey !== null}
+                                onClick={() =>
+                                  handleCopyWebhookSecret(
+                                    'proj-jira-sec',
+                                    selectedProject.id,
+                                    'jira',
+                                    selectedProject.integrationConfig?.jiraWebhookSecret
+                                  )
+                                }
+                                className="text-[10px] font-bold text-blue-700 hover:underline"
+                              >
+                                {copiedKey === 'proj-jira-sec' ? 'Copied!' : 'Copy'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={secretBusyKey !== null}
+                                onClick={() =>
+                                  handleRotateWebhookSecret(selectedProject.id, 'jira')
+                                }
+                                className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-700 hover:underline"
+                              >
+                                <Dices className="h-3 w-3" /> Rotate
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -981,7 +1390,17 @@ export function ProjectsView() {
                   </button>
                 </div>
                 {modalBranchNotice && (
-                  <p className="mt-1 text-[11px] text-blue-700">{modalBranchNotice}</p>
+                  <p
+                    className={`mt-1 text-[11px] font-medium ${
+                      modalBranchNotice.tone === 'ok'
+                        ? 'text-emerald-700'
+                        : modalBranchNotice.tone === 'error'
+                        ? 'text-rose-700'
+                        : 'text-amber-700'
+                    }`}
+                  >
+                    {modalBranchNotice.text}
+                  </p>
                 )}
               </div>
 
@@ -1043,26 +1462,6 @@ export function ProjectsView() {
                 </div>
               )}
 
-              {isProd && (
-                <div>
-                  <label className="flex items-center font-bold text-ink-800">
-                    Project Jira Site URL (optional)
-                    <InfoTooltip
-                      title="Project Jira Site URL"
-                      description="Your Atlassian Cloud domain for this project. Leave blank to automatically inherit the global JIRA_BASE_URL from environment settings."
-                      example="https://your-company.atlassian.net"
-                    />
-                  </label>
-                  <input
-                    type="url"
-                    value={newJiraUrl}
-                    onChange={(e) => setNewJiraUrl(e.target.value)}
-                    placeholder={defaultJiraUrl || 'https://your-site.atlassian.net'}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
-                  />
-                </div>
-              )}
-
               <div>
                 <label className="flex items-center font-bold text-ink-800">
                   Tech Stack (comma separated)
@@ -1081,7 +1480,46 @@ export function ProjectsView() {
                 />
               </div>
 
-              {/* Collapsible Advanced: Custom Webhook Secrets, Diff Budget, Context Rules */}
+              {/* Per-Project Encrypted Keys, Tokens & Random Webhook Secrets */}
+              <div className="rounded-lg border border-slate-200 bg-surface-50">
+                <button
+                  type="button"
+                  onClick={() => setCredsOpen((v) => !v)}
+                  className="flex w-full items-center justify-between px-3 py-2 text-left font-bold text-ink-900"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {credsOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                    Per-Project Keys, PATs, AI Engine &amp; Random Webhook Secrets
+                  </span>
+                  <span className="font-mono text-[10px] font-semibold text-emerald-700">
+                    AES-256-GCM Encrypted
+                  </span>
+                </button>
+                {credsOpen && (
+                  <div className="border-t border-slate-200 bg-white p-3">
+                    <ProjectCredentialsFields
+                      draft={{ ...newCreds, githubRepo: newRepo }}
+                      onChange={(patch) =>
+                        setNewCreds((prev) => ({
+                          ...prev,
+                          ...patch,
+                        }))
+                      }
+                      projectKey={newKey || 'PROJ'}
+                      isProd={isProd}
+                      defaultJiraUrl={defaultJiraUrl}
+                      hideGithubRepoField
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Collapsible Advanced: Diff Budget & Context Rules */}
               <div className="rounded-lg border border-slate-200 bg-surface-50">
                 <button
                   type="button"
@@ -1094,50 +1532,13 @@ export function ProjectsView() {
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5" />
                     )}
-                    Advanced Settings (Custom Webhook Secrets, Diff Budget, Rules)
+                    Advanced Policy Settings (Diff Budget, Coverage &amp; CLAUDE.md Rules)
                   </span>
                   <span className="text-[10px] font-medium text-ink-500">Optional</span>
                 </button>
 
                 {advancedOpen && (
                   <div className="space-y-3 border-t border-slate-200 bg-white p-3">
-                    {isProd && (
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="flex items-center font-semibold text-ink-700">
-                            GitHub Webhook Secret
-                            <InfoTooltip
-                              title="GitHub Webhook Secret"
-                              description="Shared HMAC-SHA256 secret used to verify incoming GitHub webhooks. Leave blank to auto-generate a secure secret."
-                            />
-                          </label>
-                          <input
-                            type="text"
-                            value={newGhSecret}
-                            onChange={(e) => setNewGhSecret(e.target.value)}
-                            placeholder="Auto-generated if empty"
-                            className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-                          />
-                        </div>
-                        <div>
-                          <label className="flex items-center font-semibold text-ink-700">
-                            Jira Webhook Secret
-                            <InfoTooltip
-                              title="Jira Webhook Secret"
-                              description="Shared HMAC secret used to verify Jira Cloud webhook deliveries. Leave blank to auto-generate automatically."
-                            />
-                          </label>
-                          <input
-                            type="text"
-                            value={newJiraSecret}
-                            onChange={(e) => setNewJiraSecret(e.target.value)}
-                            placeholder="Auto-generated if empty"
-                            className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-                          />
-                        </div>
-                      </div>
-                    )}
-
                     <div className="grid grid-cols-3 gap-2">
                       <div>
                         <label className="flex items-center font-semibold text-ink-700">
@@ -1277,7 +1678,71 @@ export function ProjectsView() {
                   disabled={saving}
                   className="rounded-lg bg-neutral-900 px-4 py-1.5 font-bold text-white hover:bg-neutral-800 disabled:opacity-50"
                 >
-                  {saving ? 'Saving to PostgreSQL...' : isProd ? 'Save Project' : 'Create Project'}
+                  {saving ? 'Encrypting & Saving...' : isProd ? 'Save Project' : 'Create Project'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Project Keys & Credentials Modal */}
+      {editCredsProject && (
+        <div
+          data-testid="edit-project-keys-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+        >
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h2 className="text-base font-extrabold text-ink-900">
+                  Edit Keys &amp; Credentials — {editCredsProject.name} ({editCredsProject.key})
+                </h2>
+                <p className="text-[11px] text-ink-500">
+                  Tokens are write-only and encrypted with AES-256-GCM at rest. Leave any key blank to preserve its saved value.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditCredsProject(null)}
+                className="rounded p-1 text-ink-500 hover:bg-surface-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {editCredsError && (
+              <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                {editCredsError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveEditCreds} className="mt-4 space-y-4">
+              <ProjectCredentialsFields
+                draft={editCredsDraft}
+                onChange={(patch) => setEditCredsDraft((d) => ({ ...d, ...patch }))}
+                savedConfig={editCredsProject.integrationConfig}
+                projectId={editCredsProject.id}
+                projectKey={editCredsProject.key}
+                isProd={isProd}
+                defaultJiraUrl={defaultJiraUrl}
+              />
+
+              <div className="flex justify-end gap-2 border-t border-slate-100 pt-3 text-xs">
+                <button
+                  type="button"
+                  disabled={editCredsSaving}
+                  onClick={() => setEditCredsProject(null)}
+                  className="rounded-lg border border-slate-300 px-3.5 py-1.5 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={editCredsSaving}
+                  className="rounded-lg bg-neutral-900 px-4 py-1.5 font-bold text-white hover:bg-neutral-800 disabled:opacity-50"
+                >
+                  {editCredsSaving ? 'Encrypting & Saving...' : 'Save Encrypted Credentials'}
                 </button>
               </div>
             </form>

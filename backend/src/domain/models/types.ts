@@ -132,11 +132,39 @@ export interface Repository {
 
 export interface ProjectIntegrationConfig {
   githubRepo: string;
-  githubWebhookSecret: string;
+  /** Write-only / on-demand reveal; never returned raw in read/status list responses */
+  githubWebhookSecret?: string;
+  hasGithubWebhookSecret?: boolean;
+  githubWebhookSecretMask?: string;
+  rotateGithubWebhookSecret?: boolean;
+  /** Write-only on create/update; never returned raw in read responses */
+  githubToken?: string;
+  hasGithubToken?: boolean;
+  githubTokenMask?: string;
+  clearGithubToken?: boolean;
+
   jiraSiteUrl: string;
   jiraProjectKey: string;
-  jiraWebhookSecret: string;
-  aiProvider: 'inherit' | 'gemini' | 'groq' | 'anthropic';
+  /** Write-only / on-demand reveal; never returned raw in read/status list responses */
+  jiraWebhookSecret?: string;
+  hasJiraWebhookSecret?: boolean;
+  jiraWebhookSecretMask?: string;
+  rotateJiraWebhookSecret?: boolean;
+  jiraEmail?: string;
+  /** Write-only on create/update; never returned raw in read responses */
+  jiraApiToken?: string;
+  hasJiraApiToken?: boolean;
+  jiraApiTokenMask?: string;
+  clearJiraApiToken?: boolean;
+
+  aiProvider: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
+  aiModel?: string;
+  /** Write-only on create/update; never returned raw in read responses */
+  aiApiKey?: string;
+  hasAiApiKey?: boolean;
+  aiApiKeyMask?: string;
+  clearAiApiKey?: boolean;
+
   /** Selected working/target branch where AI creates feature branches from and opens/merges PRs into (default: 'develop'). */
   workingBranch?: string;
   /** Selected master/production protected branch that AI agents must NEVER target directly (default: 'master'). */
@@ -435,6 +463,13 @@ export interface ProdLiveSnapshot {
       lastScanned: number;
       lastError: string | null;
     };
+  };
+  security?: {
+    encryptionAlgorithm: 'AES-256-GCM';
+    encryptionConfigured: boolean;
+    encryptionSource: 'MSP_ENCRYPTION_KEY' | 'MSP_API_KEY' | 'ephemeral';
+    usingWeakDefaultKey: boolean;
+    apiKeyConfigured: boolean;
   };
   budget: {
     monthlyBudgetUsd: number;

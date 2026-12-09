@@ -27,7 +27,16 @@ import { DELETE as deleteProdTicketById } from '@/routes/prod/ticketById';
 import { POST as postProdTicketStep } from '@/routes/prod/ticketStep';
 import { POST as postProdTicketStop } from '@/routes/prod/ticketStop';
 import { POST as postProdSyncJira } from '@/routes/prod/syncJira';
-import { GET as getProdGithubBranches } from '@/routes/prod/githubBranches';
+import {
+  GET as getProdGithubBranches,
+  POST as postProdGithubBranches,
+} from '@/routes/prod/githubBranches';
+import {
+  postGenerateSecret,
+  postRevealProjectSecret,
+  postRotateProjectSecret,
+} from '@/routes/prod/secrets';
+import { POST as postProdIntegrationsTest } from '@/routes/prod/integrationsTest';
 import { POST as postJiraWebhook } from '@/routes/webhooks/jira';
 import { POST as postGithubWebhook } from '@/routes/webhooks/github';
 import { errorJson } from '@/server/http/response';
@@ -179,9 +188,36 @@ export async function routeRequest(request: Request): Promise<Response> {
   if (pathname === '/api/prod/github/branches' && method === 'GET') {
     return getProdGithubBranches(request);
   }
+  if (pathname === '/api/prod/github/branches' && method === 'POST') {
+    return postProdGithubBranches(request);
+  }
+  if (pathname === '/api/prod/secrets/generate' && method === 'POST') {
+    return postGenerateSecret(request);
+  }
+  if (pathname === '/api/prod/integrations/test' && method === 'POST') {
+    return postProdIntegrationsTest(request);
+  }
 
   if (pathname === '/api/prod/projects' && method === 'GET') return getProdProjects(request);
   if (pathname === '/api/prod/projects' && method === 'POST') return postProdProject(request);
+
+  const prodProjectSecretsRevealMatch = pathname.match(
+    /^\/api\/prod\/projects\/([^/]+)\/secrets\/reveal$/
+  );
+  if (prodProjectSecretsRevealMatch && method === 'POST') {
+    return postRevealProjectSecret(request, {
+      params: { id: decodeURIComponent(prodProjectSecretsRevealMatch[1]) },
+    });
+  }
+
+  const prodProjectSecretsRotateMatch = pathname.match(
+    /^\/api\/prod\/projects\/([^/]+)\/secrets\/rotate$/
+  );
+  if (prodProjectSecretsRotateMatch && method === 'POST') {
+    return postRotateProjectSecret(request, {
+      params: { id: decodeURIComponent(prodProjectSecretsRotateMatch[1]) },
+    });
+  }
 
   const prodProjectByIdMatch = pathname.match(/^\/api\/prod\/projects\/([^/]+)$/);
   if (prodProjectByIdMatch) {

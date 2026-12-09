@@ -4,6 +4,7 @@ import { errorJson, okJson } from '@/server/http/response';
 import {
   createTicket,
   getProjectByKey,
+  getProjectDecryptedSecrets,
   getTicketDetail,
   listProjects,
   recordWebhookDeliveryDurable,
@@ -85,16 +86,24 @@ export async function POST(request: Request) {
     ? await getProjectByKey('tenant-msp-default', inferredKey).catch(() => null)
     : null;
 
-  const globalSecret = process.env.JIRA_WEBHOOK_SECRET || 'msp-demo-jira-secret';
-  const projectSecret = matchedProject?.integrationConfig?.jiraWebhookSecret;
+  const projectSecrets = matchedProject
+    ? await getProjectDecryptedSecrets('tenant-msp-default', matchedProject.id).catch(() => null)
+    : null;
+  const projectSecret = projectSecrets?.jiraWebhookSecret?.trim() || '';
+  const allowDemoFallback = process.env.NODE_ENV === 'test' && !isDatabaseConfigured();
+  const globalSecret = (
+    process.env.JIRA_WEBHOOK_SECRET || (allowDemoFallback ? 'msp-demo-jira-secret' : '')
+  ).trim();
   const signature =
     request.headers.get('x-jira-signature') ||
     request.headers.get('x-hub-signature') ||
     request.headers.get('x-hub-signature-256');
 
-  const sigValid =
-    (projectSecret ? verifyHmacSha256(rawBody, signature, projectSecret) : false) ||
-    verifyHmacSha256(rawBody, signature, globalSecret);
+  const sigValid = projectSecret
+    ? verifyHmacSha256(rawBody, signature, projectSecret)
+    : globalSecret
+    ? verifyHmacSha256(rawBody, signature, globalSecret)
+    : false;
 
   if (!sigValid) {
     return errorJson(

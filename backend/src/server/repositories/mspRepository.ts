@@ -19,6 +19,49 @@ import {
   validateBranchTarget,
 } from '@/domain/state-machine/workflowMachine';
 import { dbQuery, isDatabaseConfigured, withTransaction } from '@/server/db/pool';
+import { normalizeGithubRepoSlug } from '@/server/github/gitExecutor';
+import {
+  decryptSecret,
+  encryptSecret,
+  generateRandomSecret,
+  isMaskedSecretPlaceholder,
+  maskSecret,
+  validateExternalHttpsUrl,
+} from '@/server/security/secretVault';
+
+interface StoredProjectIntegration {
+  githubRepo: string;
+  githubWebhookSecret?: string;
+  githubToken?: string;
+  jiraSiteUrl: string;
+  jiraProjectKey: string;
+  jiraWebhookSecret?: string;
+  jiraEmail?: string;
+  jiraApiToken?: string;
+  aiProvider: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
+  aiModel?: string;
+  aiApiKey?: string;
+  workingBranch: string;
+  protectedBranch: string;
+}
+
+export interface DecryptedProjectSecrets {
+  projectId: string;
+  projectKey: string;
+  githubRepo: string;
+  githubToken: string;
+  githubWebhookSecret: string;
+  jiraSiteUrl: string;
+  jiraProjectKey: string;
+  jiraEmail: string;
+  jiraApiToken: string;
+  jiraWebhookSecret: string;
+  aiProvider: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
+  aiModel: string;
+  aiApiKey: string;
+  workingBranch: string;
+  protectedBranch: string;
+}
 
 export interface DbRepoRecord {
   id: string;
@@ -220,6 +263,7 @@ export interface CreateTicketInput {
 // =============================================================================
 interface MemoryStore {
   projects: DbProjectRecord[];
+  projectSecrets: Record<string, StoredProjectIntegration>;
   tickets: DbTicketRecord[];
   transitions: DbTransitionRecord[];
   contracts: DbContractRecord[];
@@ -231,8 +275,200 @@ interface MemoryStore {
   killSwitch: boolean;
 }
 
+function resolveSecretUpdate(
+  incoming: string | undefined,
+  clearFlag: boolean | undefined,
+  existingEncrypted: string | undefined
+): string | undefined {
+  if (clearFlag) return undefined;
+  if (typeof incoming === 'string') {
+    const clean = incoming.trim();
+    if (!clean || isMaskedSecretPlaceholder(clean)) {
+      return existingEncrypted;
+    }
+    return encryptSecret(clean);
+  }
+  return existingEncrypted;
+}
+
+function resolveWebhookSecretUpdate(
+  kind: 'gh' | 'jira',
+  projectKey: string,
+  incoming: string | undefined,
+  rotateFlag: boolean | undefined,
+  existingEncrypted: string | undefined,
+  generateIfMissing: boolean
+): string | undefined {
+  if (rotateFlag) {
+    return encryptSecret(generateRandomSecret(kind, projectKey));
+  }
+  if (typeof incoming === 'string') {
+    const clean = incoming.trim();
+    if (clean && !isMaskedSecretPlaceholder(clean)) {
+      return encryptSecret(clean);
+    }
+  }
+  if (existingEncrypted) return existingEncrypted;
+  return generateIfMissing ? encryptSecret(generateRandomSecret(kind, projectKey)) : undefined;
+}
+
+function sanitizeIntegrationConfig(
+  stored: Partial<StoredProjectIntegration>,
+  projectKey: string,
+  defaultRepo = '',
+  repos: DbRepoRecord[] = []
+): ProjectIntegrationConfig {
+  const workingBranch =
+    stored.workingBranch?.trim() ||
+    repos[0]?.defaultBranch?.trim() ||
+    'develop';
+  const protectedBranch =
+    stored.protectedBranch?.trim() ||
+    repos[0]?.protectedBranches?.find((b) => b.toLowerCase() !== workingBranch.toLowerCase()) ||
+    'master';
+
+  const ghTokenPlain = decryptSecret(stored.githubToken);
+  const jiraTokenPlain = decryptSecret(stored.jiraApiToken);
+  const aiKeyPlain = decryptSecret(stored.aiApiKey);
+  const ghWhPlain = decryptSecret(stored.githubWebhookSecret);
+  const jiraWhPlain = decryptSecret(stored.jiraWebhookSecret);
+
+  return {
+    githubRepo: stored.githubRepo || defaultRepo,
+    githubWebhookSecret: '',
+    hasGithubWebhookSecret: Boolean(ghWhPlain),
+    githubWebhookSecretMask: maskSecret(ghWhPlain),
+    hasGithubToken: Boolean(ghTokenPlain),
+    githubTokenMask: maskSecret(ghTokenPlain),
+
+    jiraSiteUrl: stored.jiraSiteUrl || (process.env.JIRA_BASE_URL || '').trim(),
+    jiraProjectKey: stored.jiraProjectKey || projectKey,
+    jiraWebhookSecret: '',
+    hasJiraWebhookSecret: Boolean(jiraWhPlain),
+    jiraWebhookSecretMask: maskSecret(jiraWhPlain),
+    jiraEmail: stored.jiraEmail || '',
+    hasJiraApiToken: Boolean(jiraTokenPlain),
+    jiraApiTokenMask: maskSecret(jiraTokenPlain),
+
+    aiProvider: stored.aiProvider || 'inherit',
+    aiModel: stored.aiModel || '',
+    hasAiApiKey: Boolean(aiKeyPlain),
+    aiApiKeyMask: maskSecret(aiKeyPlain),
+
+    workingBranch,
+    protectedBranch,
+  };
+}
+
+function buildStoredIntegration(params: {
+  projectKey: string;
+  incoming?: Partial<ProjectIntegrationConfig>;
+  existing?: StoredProjectIntegration;
+  isCreate: boolean;
+}): StoredProjectIntegration {
+  const { projectKey, incoming = {}, existing, isCreate } = params;
+  const { workingBranch, protectedBranch } = normalizeProjectBranches({
+    workingBranch: incoming.workingBranch ?? existing?.workingBranch,
+    protectedBranch: incoming.protectedBranch ?? existing?.protectedBranch,
+  });
+
+  const rawGithubRepo = (incoming.githubRepo ?? existing?.githubRepo ?? '').trim();
+  const githubRepo =
+    normalizeGithubRepoSlug(rawGithubRepo, (process.env.GITHUB_ORG || '').trim()) || rawGithubRepo;
+
+  const rawJiraUrl =
+    incoming.jiraSiteUrl !== undefined
+      ? incoming.jiraSiteUrl.trim()
+      : existing?.jiraSiteUrl !== undefined
+      ? existing.jiraSiteUrl.trim()
+      : isCreate
+      ? (process.env.JIRA_BASE_URL || '').trim()
+      : '';
+
+  const urlCheck = validateExternalHttpsUrl(rawJiraUrl);
+  if (!urlCheck.ok) {
+    throw new Error(urlCheck.error);
+  }
+
+  const jiraProjectKey =
+    (incoming.jiraProjectKey ?? existing?.jiraProjectKey ?? projectKey).trim().toUpperCase() ||
+    projectKey;
+
+  const jiraEmail =
+    incoming.jiraEmail !== undefined
+      ? incoming.jiraEmail.trim()
+      : existing?.jiraEmail?.trim() || '';
+
+  const aiProvider = incoming.aiProvider ?? existing?.aiProvider ?? 'inherit';
+  const aiModel =
+    incoming.aiModel !== undefined ? incoming.aiModel.trim() : existing?.aiModel?.trim() || '';
+
+  return {
+    githubRepo,
+    githubWebhookSecret: resolveWebhookSecretUpdate(
+      'gh',
+      projectKey,
+      incoming.githubWebhookSecret,
+      incoming.rotateGithubWebhookSecret,
+      existing?.githubWebhookSecret,
+      isCreate
+    ),
+    githubToken: resolveSecretUpdate(
+      incoming.githubToken,
+      incoming.clearGithubToken,
+      existing?.githubToken
+    ),
+    jiraSiteUrl: urlCheck.normalized,
+    jiraProjectKey,
+    jiraWebhookSecret: resolveWebhookSecretUpdate(
+      'jira',
+      projectKey,
+      incoming.jiraWebhookSecret,
+      incoming.rotateJiraWebhookSecret,
+      existing?.jiraWebhookSecret,
+      isCreate
+    ),
+    jiraEmail,
+    jiraApiToken: resolveSecretUpdate(
+      incoming.jiraApiToken,
+      incoming.clearJiraApiToken,
+      existing?.jiraApiToken
+    ),
+    aiProvider,
+    aiModel,
+    aiApiKey: resolveSecretUpdate(incoming.aiApiKey, incoming.clearAiApiKey, existing?.aiApiKey),
+    workingBranch,
+    protectedBranch,
+  };
+}
+
 function createMemoryStore(): MemoryStore {
   const now = new Date().toISOString();
+  const envRepo =
+    process.env.GITHUB_ORG && process.env.GITHUB_REPO
+      ? `${process.env.GITHUB_ORG.trim()}/${process.env.GITHUB_REPO.trim()}`
+      : '';
+  const isTestEnv = process.env.NODE_ENV === 'test';
+  const seedGhSecret = isTestEnv
+    ? process.env.GITHUB_WEBHOOK_SECRET || 'msp-demo-github-secret'
+    : process.env.GITHUB_WEBHOOK_SECRET || generateRandomSecret('gh', 'MSP');
+  const seedJiraSecret = isTestEnv
+    ? process.env.JIRA_WEBHOOK_SECRET || 'msp-demo-jira-secret'
+    : process.env.JIRA_WEBHOOK_SECRET || generateRandomSecret('jira', 'MSP');
+
+  const seedStoredInt: StoredProjectIntegration = {
+    githubRepo: envRepo,
+    githubWebhookSecret: encryptSecret(seedGhSecret),
+    jiraSiteUrl: (process.env.JIRA_BASE_URL || '').trim(),
+    jiraProjectKey: 'MSP',
+    jiraWebhookSecret: encryptSecret(seedJiraSecret),
+    jiraEmail: (process.env.JIRA_EMAIL || '').trim(),
+    aiProvider: 'inherit',
+    aiModel: '',
+    workingBranch: 'develop',
+    protectedBranch: 'master',
+  };
+
   return {
     projects: [
       {
@@ -263,25 +499,21 @@ function createMemoryStore(): MemoryStore {
           coverageThreshold: 0.8,
           shadowMode: false,
         },
-        integrationConfig: {
-          githubRepo: 'your-org/msp-core-api',
-          githubWebhookSecret: 'msp-demo-github-secret',
-          jiraSiteUrl: '',
-          jiraProjectKey: 'MSP',
-          jiraWebhookSecret: 'msp-demo-jira-secret',
-          aiProvider: 'inherit',
-        },
+        integrationConfig: sanitizeIntegrationConfig(seedStoredInt, 'MSP', envRepo),
         contextDocs: {},
         environment: 'prod',
         createdAt: now,
       },
     ],
+    projectSecrets: {
+      'proj-msp-core': seedStoredInt,
+    },
     tickets: [
       {
         id: 'tkt-msp-1001',
         tenantId: 'tenant-msp-default',
         projectId: 'proj-msp-core',
-        repositoryName: 'your-org/msp-core-api',
+        repositoryName: envRepo,
         ticketKey: 'MSP-1001',
         title: 'Add rate limiting header to public health check endpoint',
         description: 'Return X-RateLimit-Remaining header on /api/health responses.',
@@ -423,7 +655,7 @@ function mapProjectRow(
 
   const storedInt = (rawDocs.__integration && typeof rawDocs.__integration === 'object'
     ? rawDocs.__integration
-    : {}) as Partial<ProjectIntegrationConfig>;
+    : {}) as Partial<StoredProjectIntegration>;
 
   const { __integration: _ignored, ...cleanDocs } = rawDocs;
   void _ignored;
@@ -435,31 +667,7 @@ function mapProjectRow(
       ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
       : '');
 
-  const workingBranch =
-    storedInt.workingBranch?.trim() ||
-    repos[0]?.defaultBranch?.trim() ||
-    'develop';
-  const protectedBranch =
-    storedInt.protectedBranch?.trim() ||
-    repos[0]?.protectedBranches?.find((b) => b.toLowerCase() !== workingBranch.toLowerCase()) ||
-    'master';
-
-  const integrationConfig: ProjectIntegrationConfig = {
-    githubRepo: storedInt.githubRepo || defaultRepo,
-    githubWebhookSecret:
-      storedInt.githubWebhookSecret ||
-      process.env.GITHUB_WEBHOOK_SECRET ||
-      `whsec_gh_${projectKey.toLowerCase()}`,
-    jiraSiteUrl: storedInt.jiraSiteUrl || (process.env.JIRA_BASE_URL || '').trim(),
-    jiraProjectKey: storedInt.jiraProjectKey || projectKey,
-    jiraWebhookSecret:
-      storedInt.jiraWebhookSecret ||
-      process.env.JIRA_WEBHOOK_SECRET ||
-      `whsec_jira_${projectKey.toLowerCase()}`,
-    aiProvider: storedInt.aiProvider || 'inherit',
-    workingBranch,
-    protectedBranch,
-  };
+  const integrationConfig = sanitizeIntegrationConfig(storedInt, projectKey, defaultRepo, repos);
 
   return {
     id: String(r.id),
@@ -634,7 +842,7 @@ export async function createProject(
 ): Promise<DbProjectRecord> {
   await ensureFlexibleBranchConstraints();
   const id = `proj-${crypto.randomUUID().slice(0, 8)}`;
-  const key = input.projectKey.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'MSP';
+  const key = input.projectKey.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10) || 'TASK';
   const techStack = input.techStack ?? ['TypeScript', 'PostgreSQL'];
   const ticketSystem = input.ticketSystem ?? 'Jira';
   const readiness = input.readiness ?? {
@@ -652,35 +860,31 @@ export async function createProject(
     ...(input.workflowSettings ?? {}),
   };
   const contextDocs = input.contextDocs ?? {};
-  const repoFullName = (input.integrationConfig?.githubRepo || input.repoFullName || '').trim();
-  const { workingBranch, protectedBranch } = normalizeProjectBranches({
-    workingBranch: input.integrationConfig?.workingBranch,
-    protectedBranch: input.integrationConfig?.protectedBranch,
+  const rawRepoFullName = (input.integrationConfig?.githubRepo || input.repoFullName || '').trim();
+  const storedIntegration = buildStoredIntegration({
+    projectKey: key,
+    incoming: {
+      ...(input.integrationConfig ?? {}),
+      githubRepo: rawRepoFullName,
+    },
+    isCreate: true,
   });
-  const protectedList = Array.from(new Set([protectedBranch, 'master', 'main', workingBranch]));
 
-  const integrationConfig: ProjectIntegrationConfig = {
-    githubRepo: repoFullName,
-    githubWebhookSecret:
-      input.integrationConfig?.githubWebhookSecret?.trim() ||
-      `whsec_gh_${key.toLowerCase()}_${crypto.randomBytes(10).toString('hex')}`,
-    jiraSiteUrl:
-      input.integrationConfig?.jiraSiteUrl?.trim().replace(/\/+$/, '') ||
-      (process.env.JIRA_BASE_URL || '').trim(),
-    jiraProjectKey: input.integrationConfig?.jiraProjectKey?.trim().toUpperCase() || key,
-    jiraWebhookSecret:
-      input.integrationConfig?.jiraWebhookSecret?.trim() ||
-      `whsec_jira_${key.toLowerCase()}_${crypto.randomBytes(10).toString('hex')}`,
-    aiProvider: input.integrationConfig?.aiProvider || 'inherit',
-    workingBranch,
-    protectedBranch,
-  };
+  const repoFullName = storedIntegration.githubRepo;
+  const { workingBranch, protectedBranch } = storedIntegration;
+  const protectedList = Array.from(new Set([protectedBranch, 'master', 'main', workingBranch]));
+  const sanitizedConfig = sanitizeIntegrationConfig(storedIntegration, key, repoFullName);
+
   const persistedContextDocs = {
     ...contextDocs,
-    __integration: integrationConfig,
+    __integration: storedIntegration,
   };
   const now = new Date().toISOString();
-  const jiraConnected = Boolean(integrationConfig.jiraSiteUrl || process.env.JIRA_BASE_URL);
+  const jiraConnected = Boolean(
+    storedIntegration.jiraSiteUrl &&
+      (storedIntegration.jiraEmail || process.env.JIRA_EMAIL) &&
+      (decryptSecret(storedIntegration.jiraApiToken) || process.env.JIRA_API_TOKEN)
+  );
   const ticketSystemState = ticketSystem === 'Jira' && jiraConnected ? 'Connected' : 'Not connected';
 
   if (!isDatabaseConfigured()) {
@@ -693,7 +897,7 @@ export async function createProject(
             fullName: repoFullName,
             defaultBranch: workingBranch,
             protectedBranches: protectedList,
-            connectionState: 'Connected',
+            connectionState: sanitizedConfig.hasGithubToken ? 'Connected' : 'Authentication required',
             lastSyncedAt: now,
           },
         ]
@@ -710,12 +914,14 @@ export async function createProject(
       repositories: repos,
       readiness,
       workflowSettings,
-      integrationConfig,
+      integrationConfig: sanitizedConfig,
       contextDocs,
       environment: 'prod',
       createdAt: now,
     };
-    getMemoryStore().projects.unshift(record);
+    const mem = getMemoryStore();
+    mem.projects.unshift(record);
+    mem.projectSecrets[id] = storedIntegration;
     return record;
   }
 
@@ -748,16 +954,20 @@ export async function createProject(
     if (repoFullName) {
       const repoId = `repo-${crypto.randomUUID().slice(0, 8)}`;
       const shortName = repoFullName.split('/').pop() || repoFullName;
+      const repoConnState =
+        sanitizedConfig.hasGithubToken || Boolean(process.env.GITHUB_TOKEN?.trim())
+          ? 'Connected'
+          : 'Authentication required';
       await client.query(
         `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, default_branch, protected_branches, connection_state, last_synced_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'Connected', NOW())
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
          ON CONFLICT (tenant_id, full_name) DO UPDATE
          SET project_id = EXCLUDED.project_id,
              default_branch = EXCLUDED.default_branch,
              protected_branches = EXCLUDED.protected_branches,
-             connection_state = 'Connected',
+             connection_state = EXCLUDED.connection_state,
              last_synced_at = NOW()`,
-        [repoId, tenantId, id, shortName, repoFullName, workingBranch, protectedList]
+        [repoId, tenantId, id, shortName, repoFullName, workingBranch, protectedList, repoConnState]
       );
       createdRepos.push({
         id: repoId,
@@ -766,7 +976,7 @@ export async function createProject(
         fullName: repoFullName,
         defaultBranch: workingBranch,
         protectedBranches: protectedList,
-        connectionState: 'Connected',
+        connectionState: repoConnState,
         lastSyncedAt: now,
       });
     }
@@ -776,7 +986,7 @@ export async function createProject(
        VALUES ($1, 'Orchestrator', 'SUCCESS', $2)`,
       [
         tenantId,
-        `Project "${input.name.trim()}" (${key}) created (working branch: ${workingBranch}, protected master: ${protectedBranch}).`,
+        `Project "${input.name.trim()}" (${key}) created (working branch: ${workingBranch}, protected master: ${protectedBranch}, encrypted vault active).`,
       ]
     );
 
@@ -800,6 +1010,195 @@ export async function getProjectByKey(
   );
 }
 
+export async function getProjectByRepo(
+  tenantId: string,
+  repoFullName: string
+): Promise<DbProjectRecord | null> {
+  const normalized = normalizeGithubRepoSlug(repoFullName);
+  if (!normalized) return null;
+  const projects = await listProjects(tenantId);
+  return (
+    projects.find(
+      (p) =>
+        normalizeGithubRepoSlug(p.integrationConfig.githubRepo).toLowerCase() ===
+          normalized.toLowerCase() ||
+        p.repositories.some(
+          (r) => normalizeGithubRepoSlug(r.fullName).toLowerCase() === normalized.toLowerCase()
+        )
+    ) ?? null
+  );
+}
+
+async function getRawStoredProjectIntegration(
+  tenantId: string,
+  projectIdOrKey: string
+): Promise<{
+  projectId: string;
+  projectKey: string;
+  stored: StoredProjectIntegration;
+  contextDocs: Record<string, unknown>;
+} | null> {
+  const needle = projectIdOrKey.trim();
+  if (!needle) return null;
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const target = mem.projects.find(
+      (p) =>
+        p.tenantId === tenantId &&
+        (p.id === needle || p.projectKey.toUpperCase() === needle.toUpperCase())
+    );
+    if (!target) return null;
+    const raw = mem.projectSecrets[target.id] ?? {
+      githubRepo: target.integrationConfig.githubRepo,
+      jiraSiteUrl: target.integrationConfig.jiraSiteUrl,
+      jiraProjectKey: target.integrationConfig.jiraProjectKey,
+      jiraEmail: target.integrationConfig.jiraEmail || '',
+      aiProvider: target.integrationConfig.aiProvider || 'inherit',
+      aiModel: target.integrationConfig.aiModel || '',
+      workingBranch: target.integrationConfig.workingBranch || 'develop',
+      protectedBranch: target.integrationConfig.protectedBranch || 'master',
+    };
+    return {
+      projectId: target.id,
+      projectKey: target.projectKey,
+      stored: raw,
+      contextDocs: target.contextDocs as Record<string, unknown>,
+    };
+  }
+
+  const res = await dbQuery(
+    `SELECT id, project_key, context_docs
+     FROM projects
+     WHERE tenant_id = $1 AND (id = $2 OR UPPER(project_key) = UPPER($2))
+     LIMIT 1`,
+    [tenantId, needle]
+  );
+  if (res.rows.length === 0) return null;
+  const row = res.rows[0];
+  const rawDocs = (row.context_docs && typeof row.context_docs === 'object'
+    ? row.context_docs
+    : {}) as Record<string, unknown>;
+  const rawInt = (rawDocs.__integration && typeof rawDocs.__integration === 'object'
+    ? rawDocs.__integration
+    : {}) as Partial<StoredProjectIntegration>;
+
+  const { __integration: _ignored, ...cleanDocs } = rawDocs;
+  void _ignored;
+
+  return {
+    projectId: String(row.id),
+    projectKey: String(row.project_key),
+    stored: {
+      githubRepo: rawInt.githubRepo || '',
+      githubWebhookSecret: rawInt.githubWebhookSecret,
+      githubToken: rawInt.githubToken,
+      jiraSiteUrl: rawInt.jiraSiteUrl || '',
+      jiraProjectKey: rawInt.jiraProjectKey || String(row.project_key),
+      jiraWebhookSecret: rawInt.jiraWebhookSecret,
+      jiraEmail: rawInt.jiraEmail || '',
+      jiraApiToken: rawInt.jiraApiToken,
+      aiProvider: rawInt.aiProvider || 'inherit',
+      aiModel: rawInt.aiModel || '',
+      aiApiKey: rawInt.aiApiKey,
+      workingBranch: rawInt.workingBranch || 'develop',
+      protectedBranch: rawInt.protectedBranch || 'master',
+    },
+    contextDocs: cleanDocs,
+  };
+}
+
+/**
+ * Server-only helper that decrypts stored project secrets for live API execution.
+ * NEVER return the output of this function directly in list/status HTTP responses.
+ */
+export async function getProjectDecryptedSecrets(
+  tenantId: string,
+  projectIdOrKey: string
+): Promise<DecryptedProjectSecrets | null> {
+  const raw = await getRawStoredProjectIntegration(tenantId, projectIdOrKey);
+  if (!raw) return null;
+  const s = raw.stored;
+  return {
+    projectId: raw.projectId,
+    projectKey: raw.projectKey,
+    githubRepo: s.githubRepo || '',
+    githubToken: decryptSecret(s.githubToken),
+    githubWebhookSecret: decryptSecret(s.githubWebhookSecret),
+    jiraSiteUrl: s.jiraSiteUrl || '',
+    jiraProjectKey: s.jiraProjectKey || raw.projectKey,
+    jiraEmail: s.jiraEmail || '',
+    jiraApiToken: decryptSecret(s.jiraApiToken),
+    jiraWebhookSecret: decryptSecret(s.jiraWebhookSecret),
+    aiProvider: s.aiProvider || 'inherit',
+    aiModel: s.aiModel || '',
+    aiApiKey: decryptSecret(s.aiApiKey),
+    workingBranch: s.workingBranch || 'develop',
+    protectedBranch: s.protectedBranch || 'master',
+  };
+}
+
+/**
+ * On-demand reveal for webhook HMAC secrets ONLY (never PATs/API keys). Logs an audit event.
+ */
+export async function revealProjectWebhookSecret(
+  tenantId: string,
+  projectIdOrKey: string,
+  kind: 'github' | 'jira',
+  actor = 'Workspace Admin'
+): Promise<{ projectKey: string; secret: string } | null> {
+  const secrets = await getProjectDecryptedSecrets(tenantId, projectIdOrKey);
+  if (!secrets) return null;
+  const secret = kind === 'github' ? secrets.githubWebhookSecret : secrets.jiraWebhookSecret;
+  await logActivityEvent(tenantId, {
+    ticketKey: secrets.projectKey,
+    agentId: 'Security',
+    level: 'INFO',
+    summary: `Webhook secret (${kind.toUpperCase()}) viewed for project ${secrets.projectKey} by ${actor}.`,
+  }).catch(() => {});
+  return { projectKey: secrets.projectKey, secret };
+}
+
+/**
+ * Rotates a project's GitHub or Jira webhook HMAC secret to a fresh CSPRNG random secret.
+ */
+export async function rotateProjectWebhookSecret(
+  tenantId: string,
+  projectIdOrKey: string,
+  kind: 'github' | 'jira',
+  actor = 'Workspace Admin'
+): Promise<{ project: DbProjectRecord; secret: string } | null> {
+  const existing = (await listProjects(tenantId)).find(
+    (p) =>
+      p.id === projectIdOrKey || p.projectKey.toUpperCase() === projectIdOrKey.trim().toUpperCase()
+  );
+  if (!existing) return null;
+
+  const updated = await updateProjectIntegration(
+    tenantId,
+    existing.id,
+    kind === 'github'
+      ? { rotateGithubWebhookSecret: true }
+      : { rotateJiraWebhookSecret: true }
+  );
+  if (!updated) return null;
+
+  const decrypted = await getProjectDecryptedSecrets(tenantId, updated.id);
+  const newSecret =
+    kind === 'github'
+      ? decrypted?.githubWebhookSecret || ''
+      : decrypted?.jiraWebhookSecret || '';
+
+  await logActivityEvent(tenantId, {
+    ticketKey: updated.projectKey,
+    agentId: 'Security',
+    level: 'SUCCESS',
+    summary: `Rotated ${kind.toUpperCase()} webhook secret for project ${updated.projectKey} by ${actor}.`,
+  }).catch(() => {});
+
+  return { project: updated, secret: newSecret };
+}
+
 export async function updateProjectIntegration(
   tenantId: string,
   projectId: string,
@@ -807,39 +1206,64 @@ export async function updateProjectIntegration(
 ): Promise<DbProjectRecord | null> {
   await ensureFlexibleBranchConstraints();
   const existing = (await listProjects(tenantId)).find((p) => p.id === projectId);
-  if (!existing) return null;
+  const rawExisting = await getRawStoredProjectIntegration(tenantId, projectId);
+  if (!existing || !rawExisting) return null;
 
-  const { workingBranch, protectedBranch } = normalizeProjectBranches({
-    workingBranch: updates.workingBranch ?? existing.integrationConfig.workingBranch,
-    protectedBranch: updates.protectedBranch ?? existing.integrationConfig.protectedBranch,
+  const nextStored = buildStoredIntegration({
+    projectKey: existing.projectKey,
+    incoming: updates,
+    existing: rawExisting.stored,
+    isCreate: false,
   });
-  const protectedList = Array.from(new Set([protectedBranch, 'master', 'main', workingBranch]));
 
-  const merged: ProjectIntegrationConfig = {
-    ...existing.integrationConfig,
-    ...updates,
-    jiraSiteUrl: (updates.jiraSiteUrl ?? existing.integrationConfig.jiraSiteUrl)
-      .trim()
-      .replace(/\/+$/, ''),
-    githubRepo: (updates.githubRepo ?? existing.integrationConfig.githubRepo).trim(),
-    workingBranch,
-    protectedBranch,
-  };
+  const { workingBranch, protectedBranch } = nextStored;
+  const protectedList = Array.from(new Set([protectedBranch, 'master', 'main', workingBranch]));
+  const sanitizedConfig = sanitizeIntegrationConfig(
+    nextStored,
+    existing.projectKey,
+    nextStored.githubRepo,
+    existing.repositories
+  );
+
+  const jiraConnected = Boolean(
+    nextStored.jiraSiteUrl &&
+      (nextStored.jiraEmail || process.env.JIRA_EMAIL) &&
+      (decryptSecret(nextStored.jiraApiToken) || process.env.JIRA_API_TOKEN)
+  );
+  const nextTicketSystemState =
+    existing.ticketSystem === 'Jira'
+      ? jiraConnected
+        ? 'Connected'
+        : nextStored.jiraSiteUrl
+        ? 'Authentication required'
+        : 'Not connected'
+      : existing.ticketSystemState;
 
   if (!isDatabaseConfigured()) {
-    existing.integrationConfig = merged;
+    const mem = getMemoryStore();
+    mem.projectSecrets[projectId] = nextStored;
+    existing.integrationConfig = sanitizedConfig;
+    existing.ticketSystemState = nextTicketSystemState;
     existing.repositories = existing.repositories.map((repo) => ({
       ...repo,
+      name: nextStored.githubRepo
+        ? nextStored.githubRepo.split('/').pop() || nextStored.githubRepo
+        : repo.name,
+      fullName: nextStored.githubRepo || repo.fullName,
       defaultBranch: workingBranch,
       protectedBranches: protectedList,
+      connectionState:
+        sanitizedConfig.hasGithubToken || Boolean(process.env.GITHUB_TOKEN?.trim())
+          ? 'Connected'
+          : 'Authentication required',
     }));
     return existing;
   }
 
   return withTransaction(async (client) => {
     const nextDocs = {
-      ...existing.contextDocs,
-      __integration: merged,
+      ...rawExisting.contextDocs,
+      __integration: nextStored,
     };
     const res = await client.query(
       `UPDATE projects
@@ -849,34 +1273,34 @@ export async function updateProjectIntegration(
        RETURNING id, tenant_id, project_key, name, description, tech_stack,
                  ticket_system, ticket_system_state, readiness, workflow_settings,
                  context_docs, environment, created_at`,
-      [
-        JSON.stringify(nextDocs),
-        merged.jiraSiteUrl ? 'Connected' : existing.ticketSystemState,
-        tenantId,
-        projectId,
-      ]
+      [JSON.stringify(nextDocs), nextTicketSystemState, tenantId, projectId]
     );
 
-    if (merged.githubRepo) {
-      const shortName = merged.githubRepo.split('/').pop() || merged.githubRepo;
+    const repoConnState =
+      sanitizedConfig.hasGithubToken || Boolean(process.env.GITHUB_TOKEN?.trim())
+        ? 'Connected'
+        : 'Authentication required';
+
+    if (nextStored.githubRepo) {
+      const shortName = nextStored.githubRepo.split('/').pop() || nextStored.githubRepo;
       const repoId = `repo-${crypto.randomUUID().slice(0, 8)}`;
       await client.query(
         `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, default_branch, protected_branches, connection_state, last_synced_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'Connected', NOW())
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
          ON CONFLICT (tenant_id, full_name) DO UPDATE
          SET project_id = EXCLUDED.project_id,
              default_branch = EXCLUDED.default_branch,
              protected_branches = EXCLUDED.protected_branches,
-             connection_state = 'Connected',
+             connection_state = EXCLUDED.connection_state,
              last_synced_at = NOW()`,
-        [repoId, tenantId, projectId, shortName, merged.githubRepo, workingBranch, protectedList]
+        [repoId, tenantId, projectId, shortName, nextStored.githubRepo, workingBranch, protectedList, repoConnState]
       );
     } else {
       await client.query(
         `UPDATE repositories
-         SET default_branch = $1, protected_branches = $2
-         WHERE tenant_id = $3 AND project_id = $4`,
-        [workingBranch, protectedList, tenantId, projectId]
+         SET default_branch = $1, protected_branches = $2, connection_state = $3
+         WHERE tenant_id = $4 AND project_id = $5`,
+        [workingBranch, protectedList, repoConnState, tenantId, projectId]
       );
     }
 
@@ -885,7 +1309,7 @@ export async function updateProjectIntegration(
        VALUES ($1, 'Orchestrator', 'INFO', $2)`,
       [
         tenantId,
-        `Updated integrations & branches for project ${existing.projectKey} (working: ${workingBranch}, protected master: ${protectedBranch}).`,
+        `Updated encrypted credentials & branches for project ${existing.projectKey} (working: ${workingBranch}, protected master: ${protectedBranch}).`,
       ]
     );
 
@@ -911,6 +1335,7 @@ export async function deleteProject(
     if (!target) return { deleted: false };
 
     mem.projects = mem.projects.filter((p) => p.id !== target.id);
+    delete mem.projectSecrets[target.id];
     const removedTicketIds = new Set(
       mem.tickets
         .filter((t) => t.tenantId === tenantId && t.projectId === target.id)

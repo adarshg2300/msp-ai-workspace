@@ -3,6 +3,8 @@ import { dbQuery, isDatabaseConfigured } from '@/server/db/pool';
 import { errorJson, okJson } from '@/server/http/response';
 import {
   getProjectByKey,
+  getProjectByRepo,
+  getProjectDecryptedSecrets,
   recordWebhookDeliveryDurable,
 } from '@/server/repositories/mspRepository';
 import {
@@ -33,17 +35,40 @@ interface GitHubWebhookPayload {
 export async function POST(request: Request) {
   const rawBody = await request.text();
   const projectKeyParam = new URL(request.url).searchParams.get('project')?.trim().toUpperCase() || '';
-  const matchedProject = projectKeyParam
+
+  let payloadPreview: GitHubWebhookPayload | null = null;
+  try {
+    payloadPreview = JSON.parse(rawBody) as GitHubWebhookPayload;
+  } catch {
+    payloadPreview = null;
+  }
+
+  let matchedProject = projectKeyParam
     ? await getProjectByKey('tenant-msp-default', projectKeyParam).catch(() => null)
     : null;
+  if (!matchedProject && payloadPreview?.repository?.full_name) {
+    matchedProject = await getProjectByRepo(
+      'tenant-msp-default',
+      payloadPreview.repository.full_name
+    ).catch(() => null);
+  }
 
-  const globalSecret = process.env.GITHUB_WEBHOOK_SECRET || 'msp-demo-github-secret';
-  const projectSecret = matchedProject?.integrationConfig?.githubWebhookSecret;
+  const projectSecrets = matchedProject
+    ? await getProjectDecryptedSecrets('tenant-msp-default', matchedProject.id).catch(() => null)
+    : null;
+  const projectSecret = projectSecrets?.githubWebhookSecret?.trim() || '';
+  const allowDemoFallback = process.env.NODE_ENV === 'test' && !isDatabaseConfigured();
+  const globalSecret = (
+    process.env.GITHUB_WEBHOOK_SECRET || (allowDemoFallback ? 'msp-demo-github-secret' : '')
+  ).trim();
   const signature = request.headers.get('x-hub-signature-256');
 
-  const sigValid =
-    (projectSecret ? verifyHmacSha256(rawBody, signature, projectSecret) : false) ||
-    verifyHmacSha256(rawBody, signature, globalSecret);
+  // If a project defines its own webhook secret, verify strictly against it (global secret cannot bypass).
+  const sigValid = projectSecret
+    ? verifyHmacSha256(rawBody, signature, projectSecret)
+    : globalSecret
+    ? verifyHmacSha256(rawBody, signature, globalSecret)
+    : false;
 
   if (!sigValid) {
     return errorJson(
@@ -53,12 +78,10 @@ export async function POST(request: Request) {
     );
   }
 
-  let payload: GitHubWebhookPayload;
-  try {
-    payload = JSON.parse(rawBody) as GitHubWebhookPayload;
-  } catch {
+  if (!payloadPreview) {
     return errorJson('INVALID_JSON', 'Webhook body must be valid JSON.', 400);
   }
+  const payload = payloadPreview;
 
   const eventName = request.headers.get('x-github-event') || 'unknown';
   const deliveryId = request.headers.get('x-github-delivery') || `gh-${Date.now()}`;
@@ -99,7 +122,10 @@ export async function POST(request: Request) {
   // Enforce Layer-2 master branch protection check on autonomous PR webhooks
   const baseBranch = payload.pull_request?.base?.ref;
   if (baseBranch) {
-    const branchCheck = validateBranchTarget(baseBranch);
+    const branchCheck = validateBranchTarget(baseBranch, {
+      allowedTargetBranch: matchedProject?.integrationConfig?.workingBranch,
+      protectedBranch: matchedProject?.integrationConfig?.protectedBranch,
+    });
     if (!branchCheck.allowed) {
       if (isDatabaseConfigured()) {
         await dbQuery(

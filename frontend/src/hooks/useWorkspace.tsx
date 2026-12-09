@@ -63,6 +63,13 @@ const DEFAULT_PROD_LIVE: ProdLiveSnapshot = {
   },
   github: { org: '', repo: '', connected: false, webhookConfigured: false },
   jira: { siteUrl: '', connected: false, webhookConfigured: false },
+  security: {
+    encryptionAlgorithm: 'AES-256-GCM',
+    encryptionConfigured: false,
+    encryptionSource: 'ephemeral',
+    usingWeakDefaultKey: false,
+    apiKeyConfigured: false,
+  },
   budget: null,
 };
 
@@ -331,6 +338,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
       const live = json.data.liveIntegrations;
       const db = json.data.database;
+      const sec = json.data.security;
       const dbConnected = Boolean(db?.connected);
       const liveBudget = json.data.budget ?? null;
       const jiraConnected = Boolean(live?.jiraConnected);
@@ -359,6 +367,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           connected: jiraConnected,
           webhookConfigured: Boolean(live?.jiraWebhookConfigured),
           autoSync: live?.jiraAutoSync ?? undefined,
+        },
+        security: {
+          encryptionAlgorithm: 'AES-256-GCM',
+          encryptionConfigured: Boolean(sec?.encryptionConfigured),
+          encryptionSource:
+            sec?.encryptionSource === 'MSP_ENCRYPTION_KEY' ||
+            sec?.encryptionSource === 'MSP_API_KEY'
+              ? sec.encryptionSource
+              : 'ephemeral',
+          usingWeakDefaultKey: Boolean(sec?.usingWeakDefaultKey),
+          apiKeyConfigured: Boolean(sec?.apiKeyConfigured),
         },
         budget: liveBudget,
       });
@@ -413,7 +432,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                   activeModuleLocks: [],
                 },
               ]
-            : live?.githubConnected
+            : live?.githubConnected && live?.githubOrg && live?.githubRepo
             ? [
                 {
                   id: `repo-${String(p.id)}`,
@@ -1660,6 +1679,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             notify('ERROR', 'Delete Project Failed', msg);
             return { ok: false, message: msg };
           }
+          setState((prev) => {
+            const removedTicketIds = new Set(
+              prev.tickets.filter((t) => t.projectId === projectId).map((t) => t.id)
+            );
+            return {
+              ...prev,
+              projects: prev.projects.filter((p) => p.id !== projectId),
+              tickets: prev.tickets.filter((t) => !removedTicketIds.has(t.id)),
+              approvals: prev.approvals.filter((a) => !removedTicketIds.has(a.ticketId)),
+            };
+          });
           await refreshProdStatus();
           const msg = `Deleted project "${label}" and its synced tickets. You can now add another GitHub project.`;
           notify('SUCCESS', 'Project Deleted', msg);
@@ -1768,6 +1798,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             ? {
                 ...p,
                 integrationConfig: {
+                  ...p.integrationConfig,
                   githubRepo: p.integrationConfig?.githubRepo || p.repositories[0]?.fullName || '',
                   githubWebhookSecret: p.integrationConfig?.githubWebhookSecret || '',
                   jiraSiteUrl: p.integrationConfig?.jiraSiteUrl || '',

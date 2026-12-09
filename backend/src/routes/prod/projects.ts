@@ -3,6 +3,7 @@ import { extractRequestContext, requireApiAuthOrSameOrigin } from '@/server/auth
 import { errorJson, okJson } from '@/server/http/response';
 import {
   createProject,
+  getProjectDecryptedSecrets,
   listProjects,
   type CreateProjectInput,
 } from '@/server/repositories/mspRepository';
@@ -45,16 +46,37 @@ export async function POST(request: Request) {
 
   try {
     const project = await createProject(auth.ctx.tenantId, body);
-    return okJson({ project }, 201);
+    const secrets = await getProjectDecryptedSecrets(auth.ctx.tenantId, project.id).catch(() => null);
+    return okJson(
+      {
+        project,
+        createdSecrets: secrets
+          ? {
+              githubWebhookSecret: secrets.githubWebhookSecret,
+              jiraWebhookSecret: secrets.jiraWebhookSecret,
+            }
+          : undefined,
+      },
+      201
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to create project';
-    const isDuplicate = msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('duplicate');
-    const isValidation = msg.toLowerCase().includes('working target branch');
+    const lower = msg.toLowerCase();
+    const isDuplicate = lower.includes('unique') || lower.includes('duplicate');
+    const isValidation =
+      lower.includes('working target branch') ||
+      lower.includes('must use https') ||
+      lower.includes('private') ||
+      lower.includes('not allowed') ||
+      lower.includes('invalid');
+    const isMissingVaultKey = msg.includes('MSP_ENCRYPTION_KEY');
     return errorJson(
       isDuplicate
         ? 'DUPLICATE_PROJECT_KEY'
         : isValidation
-        ? 'INVALID_BRANCH_CONFIG'
+        ? 'INVALID_PROJECT_CONFIG'
+        : isMissingVaultKey
+        ? 'VAULT_KEY_MISSING'
         : 'CREATE_PROJECT_FAILED',
       isDuplicate
         ? `Project key "${body.projectKey.trim().toUpperCase()}" already exists. Choose a unique key.`

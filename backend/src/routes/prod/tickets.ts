@@ -2,7 +2,12 @@ import type { PriorityLevel, RiskLevel, TicketCategory } from '@/domain/models/t
 import { assertAuthorized } from '@/domain/permissions/rbac';
 import { requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { errorJson, okJson } from '@/server/http/response';
-import { createTicket, listProjects } from '@/server/repositories/mspRepository';
+import {
+  createTicket,
+  getProjectDecryptedSecrets,
+  listProjects,
+} from '@/server/repositories/mspRepository';
+import { redactSecretsInText, validateExternalHttpsUrl } from '@/server/security/secretVault';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,18 +31,26 @@ interface ProdCreateTicketBody {
 
 async function tryCreateJiraIssue(params: {
   siteUrl: string;
+  email?: string;
+  apiToken?: string;
   projectKey: string;
   title: string;
   description: string;
   issueType?: string;
 }): Promise<{ ok: true; key: string; url: string } | { ok: false; reason: string }> {
-  const email = (process.env.JIRA_EMAIL || '').trim();
-  const token = (process.env.JIRA_API_TOKEN || '').trim();
-  const baseUrl = (params.siteUrl || process.env.JIRA_BASE_URL || '').trim().replace(/\/+$/, '');
+  const email = (params.email || process.env.JIRA_EMAIL || '').trim();
+  const token = (params.apiToken || process.env.JIRA_API_TOKEN || '').trim();
+  const rawBaseUrl = (params.siteUrl || process.env.JIRA_BASE_URL || '').trim().replace(/\/+$/, '');
 
-  if (!baseUrl || !email || !token) {
-    return { ok: false, reason: 'Jira credentials not configured in environment.' };
+  if (!rawBaseUrl || !email || !token) {
+    return { ok: false, reason: 'Jira credentials not configured for this project or environment.' };
   }
+
+  const urlCheck = validateExternalHttpsUrl(rawBaseUrl);
+  if (!urlCheck.ok) {
+    return { ok: false, reason: urlCheck.error };
+  }
+  const baseUrl = urlCheck.normalized;
 
   const auth = Buffer.from(`${email}:${token}`).toString('base64');
   const issueTypeName = params.issueType || 'Task';
@@ -77,10 +90,12 @@ async function tryCreateJiraIssue(params: {
     };
 
     if (!res.ok || !json.key) {
-      const errDetail =
+      const errDetail = redactSecretsInText(
         json.errorMessages?.join('; ') ||
-        Object.values(json.errors || {}).join('; ') ||
-        `HTTP ${res.status}`;
+          Object.values(json.errors || {}).join('; ') ||
+          `HTTP ${res.status}`,
+        [token, email]
+      );
       return { ok: false, reason: errDetail };
     }
 
@@ -90,7 +105,13 @@ async function tryCreateJiraIssue(params: {
       url: `${baseUrl}/browse/${json.key}`,
     };
   } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : 'Jira network error' };
+    return {
+      ok: false,
+      reason: redactSecretsInText(
+        err instanceof Error ? err.message : 'Jira network error',
+        [token, email]
+      ),
+    };
   }
 }
 
@@ -121,8 +142,20 @@ export async function POST(request: Request) {
       projects.find((p) => p.projectKey.toUpperCase() === body.projectKey?.toUpperCase()) ||
       projects[0];
 
-    const projectKey = project?.integrationConfig.jiraProjectKey || project?.projectKey || 'MSP';
-    const jiraSiteUrl = project?.integrationConfig.jiraSiteUrl || process.env.JIRA_BASE_URL || '';
+    const projectSecrets = project
+      ? await getProjectDecryptedSecrets(auth.ctx.tenantId, project.id)
+      : null;
+
+    const projectKey =
+      projectSecrets?.jiraProjectKey ||
+      project?.integrationConfig.jiraProjectKey ||
+      project?.projectKey ||
+      'TASK';
+    const jiraSiteUrl =
+      projectSecrets?.jiraSiteUrl ||
+      project?.integrationConfig.jiraSiteUrl ||
+      process.env.JIRA_BASE_URL ||
+      '';
     const repoName =
       body.repositoryName?.trim() ||
       project?.integrationConfig.githubRepo ||
@@ -137,6 +170,8 @@ export async function POST(request: Request) {
       const jiraType = body.category === 'Bug fix' ? 'Bug' : 'Task';
       const jiraRes = await tryCreateJiraIssue({
         siteUrl: jiraSiteUrl,
+        email: projectSecrets?.jiraEmail,
+        apiToken: projectSecrets?.jiraApiToken,
         projectKey,
         title: body.title.trim(),
         description: [
@@ -162,6 +197,8 @@ export async function POST(request: Request) {
         if (jiraType === 'Bug') {
           const fallbackRes = await tryCreateJiraIssue({
             siteUrl: jiraSiteUrl,
+            email: projectSecrets?.jiraEmail,
+            apiToken: projectSecrets?.jiraApiToken,
             projectKey,
             title: body.title.trim(),
             description: body.description.trim(),

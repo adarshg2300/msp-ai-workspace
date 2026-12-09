@@ -66,17 +66,19 @@ const SETTINGS_JSON_TEMPLATE = `{
   }
 }`;
 
-const ENV_TEMPLATE = `# MSP AI WORKSPACE — Free-Tier Environment Template
+const ENV_TEMPLATE = `# MSP AI WORKSPACE — Dynamic Security Vault & Environment Template
 APP_PORT=3000
-MSP_API_KEY=msp_api_change_me
+# Generate strong CSPRNG random keys from /integrations Security Vault or openssl rand -hex 32:
+MSP_API_KEY=
+MSP_ENCRYPTION_KEY=
 
 # PostgreSQL 16 (Neon Free Cloud or Local Docker)
 DATABASE_URL=postgresql://user:pass@ep-xxxx-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require
 PGSSLMODE=require
 
-# Free AI Engine (gemini | groq | anthropic | none)
+# Global AI Engine Fallback (gemini | groq | anthropic | none) — or configure per-project keys in /projects UI!
 AI_PROVIDER=gemini
-GEMINI_API_KEY=AIza...
+GEMINI_API_KEY=
 GEMINI_MODEL=gemini-3.5-flash-lite
 
 # Strict Cost Guardrails
@@ -84,15 +86,15 @@ MONTHLY_BUDGET_USD=10.00
 PER_TICKET_LIMIT_USD=0.50
 BUDGET_HARD_STOP=true
 
-# Default GitHub & Jira Credentials (Per-project overrides configured in /projects & /integrations)
-GITHUB_ORG=your-username
-GITHUB_REPO=your-repo
-GITHUB_TOKEN=github_pat_...
-GITHUB_WEBHOOK_SECRET=whsec_gh_...
-JIRA_BASE_URL=https://your-site.atlassian.net
-JIRA_EMAIL=you@example.com
-JIRA_API_TOKEN=ATATT...
-JIRA_WEBHOOK_SECRET=whsec_jira_...`;
+# Optional Global GitHub & Jira Fallbacks (Recommended: configure unique keys per-project in /projects Vault!)
+GITHUB_ORG=
+GITHUB_REPO=
+GITHUB_TOKEN=
+GITHUB_WEBHOOK_SECRET=
+JIRA_BASE_URL=
+JIRA_EMAIL=
+JIRA_API_TOKEN=
+JIRA_WEBHOOK_SECRET=`;
 
 const STEP_IDS = ['step1', 'step2', 'step3', 'step4', 'step5', 'step6', 'step7', 'step8'] as const;
 type StepId = (typeof STEP_IDS)[number];
@@ -156,9 +158,15 @@ export function SetupGuideView() {
   const perProjectGithubWebhook = `${origin}/api/webhooks/github?project=${encodeURIComponent(effectiveProjectKey)}`;
   const perProjectJiraWebhook = `${origin}/api/webhooks/jira?project=${encodeURIComponent(effectiveProjectKey)}`;
   const perProjectGhSecret =
-    activeProject?.integrationConfig?.githubWebhookSecret || 'whsec_gh_<project>_secret';
+    activeProject?.integrationConfig?.githubWebhookSecret ||
+    (activeProject?.integrationConfig?.hasGithubWebhookSecret
+      ? `${activeProject.integrationConfig.githubWebhookSecretMask || '••••'} (Reveal/Copy in /integrations)`
+      : 'Auto-generated CSPRNG secret — create project first');
   const perProjectJiraSecret =
-    activeProject?.integrationConfig?.jiraWebhookSecret || 'whsec_jira_<project>_secret';
+    activeProject?.integrationConfig?.jiraWebhookSecret ||
+    (activeProject?.integrationConfig?.hasJiraWebhookSecret
+      ? `${activeProject.integrationConfig.jiraWebhookSecretMask || '••••'} (Reveal/Copy in /integrations)`
+      : 'Auto-generated CSPRNG secret — create project first');
 
   const readinessItems = [
     { label: 'AI Model Engine', done: cfg.claudeKeyConfigured || prodLive.ai.configured },
@@ -526,7 +534,7 @@ export function SetupGuideView() {
                 <strong>GitHub Repository</strong> me exact <code>owner/repo</code> daalo (e.g. <code>your-org/payments-api</code>).
               </li>
               <li>
-                <em>Optional (Advanced):</em> Project-specific Jira Site URL, custom webhook secrets (blank chhodoge to unique secret auto-generate ho jayega), Diff Budget (max files/lines), Coverage %, aur <code>CLAUDE.md</code> business rules fill karo.
+                <strong>Per-Project Keys &amp; Secrets (AES-256-GCM Encrypted):</strong> Har project ke liye apna alag <strong>GitHub Access Token (PAT)</strong>, <strong>Jira Site URL / Email / API Token</strong>, <strong>AI Provider Key</strong> (Gemini/Groq/Claude), aur <strong>Random Webhook Secret</strong> (<em>Generate Random</em> dabao ya blank chhod ke auto-generate hone do) setup kar sakte ho. Live verify karne ke liye <em>Verify</em> button use karo.
               </li>
               <li>
                 <strong>Save Project</strong> click karte hi us project ke liye <strong>unique GitHub &amp; Jira Webhook URLs</strong> automatically ready ho jaate hain!

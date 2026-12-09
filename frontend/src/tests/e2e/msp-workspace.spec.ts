@@ -311,4 +311,69 @@ test.describe('MSP AI WORKSPACE — End-to-End Acceptance Suite', () => {
     await expect(page.getByTestId('project-branch-policy')).toContainText('Master: main');
     await expect(page.getByTestId('project-branch-policy')).toContainText('Target: staging');
   });
+
+  test('18. Dynamic per-project PATs/API keys, CSPRNG random secret setup, hints, and secret reveal/rotate work in UI', async ({ page }) => {
+    await page.getByTestId('mode-toggle-prod').click();
+    await expect(page).toHaveURL(/\/guide/);
+
+    // 1. Integrations Vault: CSPRNG random secret key generator produces fresh encryption & API keys
+    await page.goto('/integrations');
+    await expect(page.getByText(/Encryption Vault \(AES-256-GCM\)/i)).toBeVisible();
+    await page.getByRole('button', { name: 'Generate Vault Master Key' }).click();
+    await expect(page.getByText(/msp_enc_[0-9a-f]{64}/)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Copy .env Line' })).toBeVisible();
+
+    // 2. Projects: Add Project modal renders dynamic per-project PAT, Jira, AI, and Generate Random controls
+    await page.goto('/projects');
+    await page.getByRole('button', { name: 'Add Project' }).first().click();
+
+    await page.getByPlaceholder('e.g., My AI Project or Payments API').fill('Vault E2E Service');
+    await page.getByPlaceholder('e.g., PAY').fill('VAULT');
+    await page.getByPlaceholder('owner/my-repo').fill('acme-org/vault-e2e-service');
+
+    const rawPat = 'ghp_E2eSecretPat9876543210abcd';
+    const rawAiKey = 'AIzaSyE2eSecretGeminiKey12345';
+    await page.getByPlaceholder(/github_pat_\.\.\./).fill(rawPat);
+    await page.getByPlaceholder(/AIza\.\.\. \/ gsk_\.\.\./).fill(rawAiKey);
+
+    // Generate random GitHub webhook secret from inline CSPRNG button
+    await page.getByRole('button', { name: /Generate Random/i }).first().click();
+    const ghSecInput = page.getByPlaceholder(/auto-generate CSPRNG secret/i);
+    await expect(ghSecInput).toHaveValue(/^whsec_gh_vault_/);
+
+    await page.getByRole('button', { name: 'Save Project' }).click();
+
+    // 3. Created project displays write-only masked badges & never exposes raw PAT / AI key in DOM
+    await expect(page.getByText('Vault E2E Service').first()).toBeVisible();
+    await expect(page.getByText(/GitHub PAT: Encrypted/)).toBeVisible();
+    await expect(page.getByText(/Random Webhook Secrets Generated for VAULT/)).toBeVisible();
+    const bodyText = await page.locator('body').innerText();
+    expect(bodyText).not.toContain(rawPat);
+    expect(bodyText).not.toContain(rawAiKey);
+
+    // 4. Edit Keys modal preserves encrypted status badges
+    await page.getByTestId('edit-project-keys-btn').click();
+    await expect(page.getByTestId('edit-project-keys-modal')).toBeVisible();
+    await expect(page.getByTestId('edit-project-keys-modal').getByText(/Encrypted \(/).first()).toBeVisible();
+    await page.getByTestId('edit-project-keys-modal').getByRole('button', { name: 'Cancel' }).click();
+
+    // 5. Integrations page supports on-demand webhook secret Reveal & Rotate
+    await page.goto('/integrations');
+    await expect(page.getByText('VAULT').first()).toBeVisible();
+    await page.getByTestId('reveal-gh-secret-VAULT').click();
+    const secretBox = page.getByText(/^whsec_gh_vault_[0-9a-f]{48}$/);
+    await expect(secretBox).toBeVisible();
+    const initialSecret = (await secretBox.innerText()).trim();
+    await page.getByTestId('rotate-gh-secret-VAULT').click();
+    await expect(page.getByText(/^whsec_gh_vault_[0-9a-f]{48}$/)).toBeVisible();
+    await expect(page.getByText(/^whsec_gh_vault_[0-9a-f]{48}$/)).not.toHaveText(initialSecret);
+
+    // Clean up project from MemoryStore
+    await page.goto('/projects');
+    await page.getByText('Vault E2E Service').first().click();
+    await page.getByTestId('delete-selected-project-btn').click();
+    await page.getByTestId('confirm-delete-project-btn').click();
+    await expect(page.getByRole('heading', { name: 'Vault E2E Service' })).toHaveCount(0);
+    await expect(page.getByText('Project Deleted')).toBeVisible();
+  });
 });

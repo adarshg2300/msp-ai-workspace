@@ -29,25 +29,27 @@ services:
         value: "0.50"
       - key: BUDGET_HARD_STOP
         value: "true"
-      # Secrets below are prompted securely in Render Dashboard (never stored in Git):
+      # Secrets & per-workspace defaults below are prompted/generated in Render Dashboard (or configured per-project in UI Vault):
       - key: DATABASE_URL
         sync: false
       - key: MSP_API_KEY
-        sync: false
+        generateValue: true
+      - key: MSP_ENCRYPTION_KEY
+        generateValue: true
       - key: GEMINI_API_KEY
         sync: false
       - key: GITHUB_ORG
-        value: adarshg2300
+        sync: false
       - key: GITHUB_REPO
-        value: msp-ai-workspace
+        sync: false
       - key: GITHUB_TOKEN
         sync: false
       - key: GITHUB_WEBHOOK_SECRET
         sync: false
       - key: JIRA_BASE_URL
-        value: https://guptaag0018.atlassian.net
+        sync: false
       - key: JIRA_EMAIL
-        value: guptaag0018@gmail.com
+        sync: false
       - key: JIRA_API_TOKEN
         sync: false
       - key: JIRA_WEBHOOK_SECRET
