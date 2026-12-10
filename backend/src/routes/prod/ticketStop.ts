@@ -2,6 +2,7 @@ import { assertAuthorized } from '@/domain/permissions/rbac';
 import { requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { errorJson, okJson } from '@/server/http/response';
 import { transitionTicketState } from '@/server/repositories/mspRepository';
+import { cancelTicketAutoRun } from '@/server/workflow/autoRunner';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,6 +26,7 @@ export async function POST(
   }
 
   try {
+    await cancelTicketAutoRun(context.params.id, auth.ctx.tenantId);
     const result = await transitionTicketState(auth.ctx.tenantId, context.params.id, {
       toState: 'STOPPED',
       reason: body.reason?.trim() || `Workflow stopped manually by ${auth.ctx.actor}.`,

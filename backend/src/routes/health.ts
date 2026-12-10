@@ -37,6 +37,8 @@ export async function GET(): Promise<Response> {
       'GET /api/prod/status',
       'POST /api/prod/tickets/sync-jira',
       'POST /api/prod/tickets/:id/step',
+      'POST /api/prod/tickets/:id/auto-start',
+      'POST /api/prod/tickets/:id/pause',
       'POST /api/prod/tickets/:id/stop',
       'POST /api/webhooks/jira',
       'POST /api/webhooks/github',

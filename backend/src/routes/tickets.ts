@@ -6,6 +6,7 @@ import {
   listTickets,
   type CreateTicketInput,
 } from '@/server/repositories/mspRepository';
+import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
 
 export const dynamic = 'force-dynamic';
 
@@ -44,9 +45,9 @@ export async function POST(request: Request) {
     return errorJson('FORBIDDEN', perm.reason, 403);
   }
 
-  let body: CreateTicketInput;
+  let body: CreateTicketInput & { autoStart?: boolean };
   try {
-    body = (await request.json()) as CreateTicketInput;
+    body = (await request.json()) as CreateTicketInput & { autoStart?: boolean };
   } catch {
     return errorJson('INVALID_JSON', 'Request body must be valid JSON.', 400);
   }
@@ -60,7 +61,22 @@ export async function POST(request: Request) {
     if (!result.ok) {
       return errorJson(result.code, result.message, result.status);
     }
-    return okJson({ ticket: result.ticket }, 201);
+
+    const shouldAutoStart = body.autoStart !== false && result.ticket.aiEligible;
+    const autoRunRes = shouldAutoStart
+      ? await scheduleTicketAutoRun(auth.ctx.tenantId, result.ticket.id, {
+          actor: auth.ctx.actor,
+        })
+      : { started: false, autoRun: undefined };
+
+    return okJson(
+      {
+        ticket: result.ticket,
+        autoStarted: autoRunRes.started,
+        autoRun: autoRunRes.autoRun ?? null,
+      },
+      201
+    );
   } catch (err) {
     return errorJson(
       'CREATE_TICKET_FAILED',

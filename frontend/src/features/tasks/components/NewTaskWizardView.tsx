@@ -184,6 +184,7 @@ export function NewTaskWizardView() {
             rawAcceptanceCriteria: form.acceptanceCriteria.filter((c) => c.trim()),
             relevantModules: form.relevantModules,
             syncToJira: syncToJira && selectedProject?.ticketSystem === 'Jira',
+            autoStart: autoStartOnCreate && form.aiEligible,
           }),
         });
         const json = await res.json();

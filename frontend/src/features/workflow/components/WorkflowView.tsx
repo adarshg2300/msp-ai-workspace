@@ -244,10 +244,11 @@ export function WorkflowView() {
       activeTicket
         ? computeTaskProgress(
             activeTicket,
-            tenantApprovals.filter((a) => a.ticketId === activeTicket.id)
+            tenantApprovals.filter((a) => a.ticketId === activeTicket.id),
+            activeProject
           )
         : null,
-    [activeTicket, tenantApprovals]
+    [activeTicket, tenantApprovals, activeProject]
   );
 
   const isThisAutoRunning = Boolean(
@@ -664,7 +665,8 @@ export function WorkflowView() {
             <div className="mt-4 flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50/50 px-3 py-2 text-[11px] text-rose-900">
               <Lock className="h-3.5 w-3.5 shrink-0 text-rose-600" />
               <span>
-                Merges end at <strong>develop</strong>. <strong>master</strong> requires human release.
+                Merges end at <strong>{activeTicket.targetBranch || 'develop'}</strong>.{' '}
+                <strong>{activeProject?.integrationConfig?.protectedBranch || 'master'}</strong> requires human release.
               </span>
             </div>
           </div>

@@ -45,10 +45,12 @@ export function DashboardWorkbench() {
     prodLive,
     prodActionLoading,
     tenantTickets,
+    tenantProjects,
     tenantApprovals,
     tenantEvents,
     activeTicket,
     autoRun,
+    backendAutoRuns,
     autoLaunching,
     selectActiveTicket,
     startAutoPipeline,
@@ -126,9 +128,20 @@ export function DashboardWorkbench() {
     [selectedTicket, tenantEvents]
   );
 
+  const selectedProject = useMemo(
+    () =>
+      selectedTicket
+        ? tenantProjects.find((p) => p.id === selectedTicket.projectId)
+        : undefined,
+    [selectedTicket, tenantProjects]
+  );
+
   const progress = useMemo(
-    () => (selectedTicket ? computeTaskProgress(selectedTicket, selectedApprovals) : null),
-    [selectedTicket, selectedApprovals]
+    () =>
+      selectedTicket
+        ? computeTaskProgress(selectedTicket, selectedApprovals, selectedProject)
+        : null,
+    [selectedTicket, selectedApprovals, selectedProject]
   );
 
   const latestSpec = selectedTicket?.requirementSpecs[selectedTicket.requirementSpecs.length - 1];
@@ -290,7 +303,7 @@ export function DashboardWorkbench() {
                   : 'Generated Pipeline & Code Workbench'}
               </h2>
               <p className="text-[11px] text-neutral-500">
-                Select any ticket to run auto-pipeline, inspect generated specs &amp; code diffs, approve gates, and merge to <code className="font-mono">develop</code> right here.
+                Select any ticket to run auto-pipeline, inspect generated specs &amp; code diffs, approve gates, and merge to <code className="font-mono">{selectedTicket?.targetBranch || 'develop'}</code> right here.
               </p>
             </div>
           </div>
@@ -369,9 +382,11 @@ export function DashboardWorkbench() {
                 {tenantTickets.slice(0, 12).map((ticket) => {
                   const isSelected = selectedTicket?.id === ticket.id;
                   const tApprovals = tenantApprovals.filter((a) => a.ticketId === ticket.id);
-                  const tProgress = computeTaskProgress(ticket, tApprovals);
+                  const tProject = tenantProjects.find((p) => p.id === ticket.projectId);
+                  const tProgress = computeTaskProgress(ticket, tApprovals, tProject);
                   const tRunning =
-                    autoRun.ticketId === ticket.id && autoRun.status === 'running';
+                    (autoRun.ticketId === ticket.id && autoRun.status === 'running') ||
+                    backendAutoRuns.some((r) => r.ticketId === ticket.id && r.status === 'running');
                   const tPaused =
                     autoRun.ticketId === ticket.id && autoRun.status === 'paused';
                   const pendingCount = tApprovals.filter((a) => a.status === 'Pending').length;
@@ -880,7 +895,7 @@ export function DashboardWorkbench() {
                             Code &amp; PR Not Generated Yet ({selectedTicket.state})
                           </div>
                           <p className="mt-1 text-[11px] text-neutral-500">
-                            Click &ldquo;Start Auto&rdquo; to automatically run A1 Requirement Spec → A2 Code Generation &amp; PR targeting <code className="font-mono">develop</code>.
+                            Click &ldquo;Start Auto&rdquo; to automatically run A1 Requirement Spec → A2 Code Generation &amp; PR targeting <code className="font-mono">{selectedTicket.targetBranch || 'develop'}</code>.
                           </p>
                           {selectedTicket.aiEligible && !progress.isTerminal && !isSelectedRunning && (
                             <button

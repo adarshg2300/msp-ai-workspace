@@ -143,6 +143,7 @@ interface WorkspaceContextValue {
   dismissToast: (id: string) => void;
   // Auto-run & Human Task Tracker Side UI
   autoRun: AutoRunState;
+  backendAutoRuns: AutoRunState[];
   autoLaunching: boolean;
   jiraAutoSyncing: boolean;
   trackerTicketId: string | null;
@@ -233,6 +234,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [jiraAutoSyncing, setJiraAutoSyncing] = useState(false);
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
   const [autoRun, setAutoRun] = useState<AutoRunState>(DEFAULT_AUTO_RUN);
+  const [backendAutoRuns, setBackendAutoRuns] = useState<AutoRunState[]>([]);
   const [trackerTicketId, setTrackerTicketId] = useState<string | null>(null);
   const [taskCreatedPopup, setTaskCreatedPopup] = useState<TaskCreatedPopupInfo | null>(null);
 
@@ -243,6 +245,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const autoRunRef = useRef(autoRun);
   autoRunRef.current = autoRun;
   const autoRunBusyRef = useRef(false);
+  const backendDrivenRef = useRef(false);
+  const localPauseOverrideRef = useRef<{ ticketId: string; untilMs: number } | null>(null);
+  const lastNotifiedBackendStateRef = useRef<Record<string, string>>({});
   const jiraAutoSyncedOnBootRef = useRef(false);
 
   const notify = useCallback((level: EventLevel, title: string, message: string) => {
@@ -696,25 +701,115 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
+      const rawAutoRuns = Array.isArray(json.data.autoRunTickets)
+        ? (json.data.autoRunTickets as Array<Record<string, unknown>>)
+        : [];
+      const mappedAutoRuns: AutoRunState[] = rawAutoRuns.map((r) => ({
+        ticketId: String(r.ticketId || ''),
+        status: (r.status as AutoRunStatus) || 'idle',
+        lastMessage: r.lastMessage ? String(r.lastMessage) : null,
+        stepsExecuted: Number(r.stepsExecuted ?? 0),
+        startedAt: r.startedAt ? String(r.startedAt) : null,
+      }));
+      setBackendAutoRuns(mappedAutoRuns);
+
+      const currentAuto = autoRunRef.current;
+      const pauseOverride = localPauseOverrideRef.current;
+      const isLocallyPausedRecently = Boolean(
+        pauseOverride && Date.now() < pauseOverride.untilMs
+      );
+      const matchingBackend = currentAuto.ticketId
+        ? mappedAutoRuns.find((r) => r.ticketId === currentAuto.ticketId)
+        : undefined;
+      const activeBackendRun = mappedAutoRuns.find((r) => r.status === 'running');
+
+      if (
+        matchingBackend &&
+        (!isLocallyPausedRecently || pauseOverride?.ticketId !== matchingBackend.ticketId)
+      ) {
+        if (
+          matchingBackend.status === 'running' ||
+          (currentAuto.status === 'running' && backendDrivenRef.current)
+        ) {
+          backendDrivenRef.current = true;
+          setAutoRun(matchingBackend);
+          if (matchingBackend.ticketId && matchingBackend.status !== 'running') {
+            const ticketIdKey = matchingBackend.ticketId;
+            const notifyKey = `${ticketIdKey}:${matchingBackend.status}`;
+            if (lastNotifiedBackendStateRef.current[ticketIdKey] !== notifyKey) {
+              lastNotifiedBackendStateRef.current[ticketIdKey] = notifyKey;
+              if (matchingBackend.status === 'completed') {
+                notify(
+                  'SUCCESS',
+                  'Task Completed!',
+                  matchingBackend.lastMessage || 'All pipeline steps passed.'
+                );
+              } else if (matchingBackend.status === 'waiting_human') {
+                notify(
+                  'WARNING',
+                  'Human Action Required',
+                  matchingBackend.lastMessage || 'Awaiting human action.'
+                );
+              }
+            }
+          }
+        }
+      } else if (
+        activeBackendRun &&
+        (currentAuto.status === 'idle' ||
+          currentAuto.status === 'completed' ||
+          currentAuto.status === 'stopped') &&
+        (!isLocallyPausedRecently || pauseOverride?.ticketId !== activeBackendRun.ticketId)
+      ) {
+        backendDrivenRef.current = true;
+        setAutoRun(activeBackendRun);
+        const runningTicket = liveTickets.find((item) => item.id === activeBackendRun.ticketId);
+        if (runningTicket && lastNotifiedBackendStateRef.current[runningTicket.id] !== 'auto_started') {
+          lastNotifiedBackendStateRef.current[runningTicket.id] = 'auto_started';
+          setState((prev) => ({
+            ...prev,
+            simulation: {
+              ...prev.simulation,
+              activeTicketId: runningTicket.id,
+              mode: 'auto',
+              playbackState: 'running',
+            },
+          }));
+          setTaskCreatedPopup({
+            ticketId: runningTicket.id,
+            ticketKey: runningTicket.key,
+            title: runningTicket.title,
+            autoStarted: true,
+          });
+        }
+      }
+
       return { tickets: liveTickets, jiraConnected };
     } catch {
       // Ignore network errors in offline/test environments
       return null;
     }
-  }, []);
+  }, [notify]);
+
+  const anyBackendAutoRunning = useMemo(
+    () => backendAutoRuns.some((r) => r.status === 'running'),
+    [backendAutoRuns]
+  );
 
   useEffect(() => {
     if (!hydrated) return;
     refreshProdStatus();
     if (state.appMode !== 'prod') return;
 
+    const pollMs =
+      autoRun.status === 'running' || anyBackendAutoRunning ? 1_500 : 10_000;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void refreshProdStatus();
       }
-    }, 15_000);
+    }, pollMs);
     return () => window.clearInterval(timer);
-  }, [hydrated, state.appMode, refreshProdStatus]);
+  }, [hydrated, state.appMode, autoRun.status, anyBackendAutoRunning, refreshProdStatus]);
 
   const setRole = useCallback(
     (role: UserRole) => {
@@ -908,6 +1003,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      localPauseOverrideRef.current = null;
+      const isProdMode = current.appMode === 'prod';
+      backendDrivenRef.current = isProdMode;
+
       setState((prev) => ({
         ...prev,
         simulation: {
@@ -921,13 +1020,47 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       setAutoRun({
         ticketId: targetId,
         status: 'running',
-        lastMessage:
-          current.appMode === 'prod'
-            ? 'Auto-running live pipeline steps (A1 → A5)...'
-            : 'Auto-running pipeline steps (A1 → A5)...',
+        lastMessage: isProdMode
+          ? 'Auto-running live pipeline steps (A1 → A5)...'
+          : 'Auto-running pipeline steps (A1 → A5)...',
         stepsExecuted: 0,
         startedAt: new Date().toISOString(),
       });
+
+      if (isProdMode) {
+        void fetch(`/api/prod/tickets/${encodeURIComponent(targetId)}/auto-start`, {
+          method: 'POST',
+        })
+          .then(async (res) => {
+            if (!res.ok) {
+              if (res.status === 404) {
+                backendDrivenRef.current = false;
+                setAutoRun((prev) => ({
+                  ...prev,
+                  lastMessage: 'Running live pipeline steps (A1 → A5)...',
+                }));
+              }
+              return;
+            }
+            const json = await res.json().catch(() => null);
+            if (json?.ok && json.data?.started === false) {
+              const reason = String(json.data?.reason || '');
+              if (reason.startsWith('waiting_human')) {
+                setAutoRun((prev) => ({
+                  ...prev,
+                  status: 'waiting_human',
+                  lastMessage: 'Waiting for human action before continuing.',
+                }));
+              } else if (reason === 'skipped_in_test' || reason === 'disabled_by_env') {
+                backendDrivenRef.current = false;
+              }
+            }
+            await refreshProdStatus();
+          })
+          .catch(() => {
+            backendDrivenRef.current = false;
+          });
+      }
 
       notify(
         'INFO',
@@ -935,10 +1068,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         'All steps will execute automatically. You can Pause or Stop anytime.'
       );
     },
-    [notify]
+    [notify, refreshProdStatus]
   );
 
   const pauseAutoRun = useCallback(() => {
+    const activeTargetId = autoRunRef.current.ticketId;
+    if (activeTargetId) {
+      localPauseOverrideRef.current = {
+        ticketId: activeTargetId,
+        untilMs: Date.now() + 3000,
+      };
+    }
     setAutoRun((prev) =>
       prev.ticketId
         ? {
@@ -952,8 +1092,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       ...prev,
       simulation: { ...prev.simulation, playbackState: 'paused' },
     }));
+    if (stateRef.current.appMode === 'prod' && activeTargetId) {
+      void fetch(`/api/prod/tickets/${encodeURIComponent(activeTargetId)}/pause`, {
+        method: 'POST',
+      })
+        .then(() => refreshProdStatus())
+        .catch(() => {});
+    }
     notify('INFO', 'Pipeline Paused', 'Execution paused. Click Start / Resume or run single steps manually.');
-  }, [notify]);
+  }, [notify, refreshProdStatus]);
 
   const resumeAutoRun = useCallback(
     (ticketId?: string) => {
@@ -962,6 +1109,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         notify('WARNING', 'No Task Selected', 'Select a task to resume.');
         return;
       }
+      localPauseOverrideRef.current = null;
+      const isProdMode = stateRef.current.appMode === 'prod';
+      backendDrivenRef.current = isProdMode;
+
       setState((prev) => ({
         ...prev,
         simulation: {
@@ -978,9 +1129,26 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         stepsExecuted: prev.ticketId === targetId ? prev.stepsExecuted : 0,
         startedAt: prev.startedAt ?? new Date().toISOString(),
       }));
+
+      if (isProdMode) {
+        void fetch(`/api/prod/tickets/${encodeURIComponent(targetId)}/auto-start`, {
+          method: 'POST',
+        })
+          .then(async (res) => {
+            if (!res.ok && res.status === 404) {
+              backendDrivenRef.current = false;
+              return;
+            }
+            await refreshProdStatus();
+          })
+          .catch(() => {
+            backendDrivenRef.current = false;
+          });
+      }
+
       notify('INFO', 'Pipeline Resumed', 'Continuing automatic step-by-step execution.');
     },
-    [notify]
+    [notify, refreshProdStatus]
   );
 
   const stopAutoRun = useCallback(() => {
@@ -1006,9 +1174,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     resumeAutoRun();
   }, [resumeAutoRun]);
 
-  // Autonomous Sequential Step Runner (supports BOTH Prod Mode and Demo Mode)
+  // Autonomous Sequential Step Runner (supports BOTH Prod Mode fallback and Demo Mode)
   useEffect(() => {
     if (autoRun.status !== 'running' || !autoRun.ticketId) return;
+    if (stateRef.current.appMode === 'prod' && backendDrivenRef.current) return;
 
     const targetTicketId = autoRun.ticketId;
     let cancelled = false;
@@ -1286,12 +1455,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       if (current.appMode === 'prod') {
         void executeProdStep(ticketId, answers).then((r) => {
           if (r.ok && shouldResume) {
-            setAutoRun((prev) => ({
-              ...prev,
-              status: 'running',
-              stepsExecuted: prev.stepsExecuted + 1,
-              lastMessage: 'Clarification received — resumed automatic execution.',
-            }));
+            startAutoRun(ticketId);
           }
         });
         return { state: current, ok: true, level: 'INFO', message: 'Submitting clarification answers to PostgreSQL...' };
@@ -1315,7 +1479,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       notify(res.level, res.ok ? 'Clarification Submitted' : 'Clarification Error', res.message);
       return res;
     },
-    [executeProdStep, notify]
+    [executeProdStep, notify, startAutoRun]
   );
 
   const triggerClarificationTimer = useCallback(
@@ -1379,6 +1543,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                   a.status === 'Pending'
               );
               if (!remainingPending && !isTerminal) {
+                backendDrivenRef.current = true;
                 setState((prev) => ({
                   ...prev,
                   simulation: {
@@ -1396,6 +1561,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                   startedAt: prev.startedAt ?? new Date().toISOString(),
                   lastMessage: 'Approval granted — continuing automatic code & delivery pipeline...',
                 }));
+                void fetch(
+                  `/api/prod/tickets/${encodeURIComponent(targetApproval.ticketId)}/auto-start`,
+                  { method: 'POST' }
+                )
+                  .then(() => refreshProdStatus())
+                  .catch(() => {});
               }
             }
           })
@@ -1532,10 +1703,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           : [];
         const msg =
           importedCount > 0
-            ? `Auto-synced ${importedCount} new issue(s) from Jira Cloud (${importedKeys.join(', ')}).`
+            ? `Auto-synced & started ${importedCount} new issue(s) from Jira Cloud (${importedKeys.join(', ')}).`
             : `Scanned ${scanned} Jira issue(s) — all already up to date in PostgreSQL.`;
         if (!silent || importedCount > 0) {
-          notify('SUCCESS', importedCount > 0 ? 'Jira Auto-Synced' : 'Jira Sync Complete', msg);
+          notify('SUCCESS', importedCount > 0 ? 'Jira Auto-Synced & Started' : 'Jira Sync Complete', msg);
         }
         return { ok: true, message: msg, importedCount, scanned, importedKeys, importedTicketIds };
       } catch (err) {
@@ -1550,7 +1721,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [notify, refreshProdStatus]
   );
 
-  // Automatic Jira Sync on Prod load + periodic background sync so Jira issues appear automatically without manual clicks
+  // Automatic Jira Sync on Prod load + periodic background sync so Jira issues appear & auto-start without manual clicks
   useEffect(() => {
     if (!hydrated || state.appMode !== 'prod' || !prodLive.jira.connected) return;
 
@@ -1563,7 +1734,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       if (document.visibilityState === 'visible' && !autoRunBusyRef.current) {
         void syncJiraTickets(undefined, { silent: true });
       }
-    }, 45_000);
+    }, 20_000);
 
     return () => window.clearInterval(timer);
   }, [hydrated, state.appMode, prodLive.jira.connected, syncJiraTickets]);
@@ -2060,6 +2231,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     toasts,
     dismissToast,
     autoRun,
+    backendAutoRuns,
     autoLaunching,
     jiraAutoSyncing,
     trackerTicketId,

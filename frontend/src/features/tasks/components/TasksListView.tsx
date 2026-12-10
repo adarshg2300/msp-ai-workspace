@@ -39,6 +39,7 @@ export function TasksListView() {
     tenantProjects,
     tenantApprovals,
     autoRun,
+    backendAutoRuns,
     selectActiveTicket,
     startAutoRun,
     pauseAutoRun,
@@ -423,11 +424,15 @@ export function TasksListView() {
             </thead>
             <tbody className="divide-y divide-slate-100">
               {paginated.map((ticket) => {
+                const ticketProject = tenantProjects.find((p) => p.id === ticket.projectId);
                 const progress = computeTaskProgress(
                   ticket,
-                  tenantApprovals.filter((a) => a.ticketId === ticket.id)
+                  tenantApprovals.filter((a) => a.ticketId === ticket.id),
+                  ticketProject
                 );
-                const isRunning = autoRun.ticketId === ticket.id && autoRun.status === 'running';
+                const isRunning =
+                  (autoRun.ticketId === ticket.id && autoRun.status === 'running') ||
+                  backendAutoRuns.some((r) => r.ticketId === ticket.id && r.status === 'running');
                 const isPaused = autoRun.ticketId === ticket.id && autoRun.status === 'paused';
 
                 return (

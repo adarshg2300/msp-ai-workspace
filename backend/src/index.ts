@@ -25,6 +25,8 @@ import {
 import { POST as postProdTicket } from '@/routes/prod/tickets';
 import { DELETE as deleteProdTicketById } from '@/routes/prod/ticketById';
 import { POST as postProdTicketStep } from '@/routes/prod/ticketStep';
+import { POST as postProdTicketAutoStart } from '@/routes/prod/ticketAutoStart';
+import { POST as postProdTicketPause } from '@/routes/prod/ticketPause';
 import { POST as postProdTicketStop } from '@/routes/prod/ticketStop';
 import { POST as postProdSyncJira } from '@/routes/prod/syncJira';
 import {
@@ -235,6 +237,20 @@ export async function routeRequest(request: Request): Promise<Response> {
   if (prodTicketStepMatch && method === 'POST') {
     return postProdTicketStep(request, {
       params: { id: decodeURIComponent(prodTicketStepMatch[1]) },
+    });
+  }
+
+  const prodTicketAutoStartMatch = pathname.match(/^\/api\/prod\/tickets\/([^/]+)\/auto-start$/);
+  if (prodTicketAutoStartMatch && method === 'POST') {
+    return postProdTicketAutoStart(request, {
+      params: { id: decodeURIComponent(prodTicketAutoStartMatch[1]) },
+    });
+  }
+
+  const prodTicketPauseMatch = pathname.match(/^\/api\/prod\/tickets\/([^/]+)\/pause$/);
+  if (prodTicketPauseMatch && method === 'POST') {
+    return postProdTicketPause(request, {
+      params: { id: decodeURIComponent(prodTicketPauseMatch[1]) },
     });
   }
 

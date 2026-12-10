@@ -6,6 +6,7 @@ import {
   listProjects,
 } from '@/server/repositories/mspRepository';
 import { redactSecretsInText, validateExternalHttpsUrl } from '@/server/security/secretVault';
+import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
 
 export interface JiraSyncResult {
   ok: true;
@@ -37,7 +38,7 @@ export interface JiraAutoSyncStatus {
 
 const autoSyncState: JiraAutoSyncStatus = {
   enabled: false,
-  intervalMs: Number(process.env.JIRA_AUTO_SYNC_INTERVAL_MS || 45_000),
+  intervalMs: Number(process.env.JIRA_AUTO_SYNC_INTERVAL_MS || 20_000),
   syncing: false,
   lastSyncedAt: null,
   lastImportedCount: 0,
@@ -505,6 +506,11 @@ export async function syncJiraIssuesForTenant(
             totalImported += 1;
             allImportedKeys.push(issueKey);
             allImportedTicketIds.push(created.ticket.id);
+            if (created.ticket.aiEligible) {
+              await scheduleTicketAutoRun(tenantId, created.ticket.id, {
+                actor: 'Jira Auto-Sync',
+              });
+            }
           } else {
             allFailedKeys.push(`${issueKey} (${created.message})`);
           }
@@ -547,13 +553,13 @@ export async function syncJiraIssuesForTenant(
 
 /**
  * Starts a clean background poller on the standalone backend server so Jira tickets
- * automatically appear in PostgreSQL for BOTH env-configured and UI-configured projects.
+ * automatically appear in PostgreSQL and auto-start for BOTH env-configured and UI-configured projects.
  */
 export function startJiraAutoSyncPoller(tenantId = 'tenant-msp-default'): void {
   if (autoSyncTimer) return;
   if (process.env.JIRA_AUTO_SYNC_ENABLED === 'false') return;
 
-  const intervalMs = Math.max(15_000, Number(process.env.JIRA_AUTO_SYNC_INTERVAL_MS || 45_000));
+  const intervalMs = Math.max(10_000, Number(process.env.JIRA_AUTO_SYNC_INTERVAL_MS || 20_000));
   autoSyncState.intervalMs = intervalMs;
 
   // Initial sync shortly after backend boot (only runs network calls if Jira is configured)
@@ -564,7 +570,7 @@ export function startJiraAutoSyncPoller(tenantId = 'tenant-msp-default'): void {
       return syncJiraIssuesForTenant(tenantId).then((res) => {
         if (res.ok && res.importedCount > 0) {
           console.log(
-            `[msp-backend][jira-auto-sync] Boot sync imported ${res.importedCount} issue(s): ${res.importedKeys.join(', ')}`
+            `[msp-backend][jira-auto-sync] Boot sync imported & auto-started ${res.importedCount} issue(s): ${res.importedKeys.join(', ')}`
           );
         }
       });
@@ -578,7 +584,7 @@ export function startJiraAutoSyncPoller(tenantId = 'tenant-msp-default'): void {
       return syncJiraIssuesForTenant(tenantId).then((res) => {
         if (res.ok && res.importedCount > 0) {
           console.log(
-            `[msp-backend][jira-auto-sync] Imported ${res.importedCount} new Jira issue(s): ${res.importedKeys.join(', ')}`
+            `[msp-backend][jira-auto-sync] Imported & auto-started ${res.importedCount} new Jira issue(s): ${res.importedKeys.join(', ')}`
           );
         }
       });

@@ -18,6 +18,7 @@ import {
   type DbTransitionRecord,
 } from '@/server/repositories/mspRepository';
 import { getVaultSecurityStatus } from '@/server/security/secretVault';
+import { getAutoRunSnapshots } from '@/server/workflow/autoRunner';
 
 export const dynamic = 'force-dynamic';
 
@@ -180,6 +181,7 @@ export async function GET(request: Request) {
       approvals,
       agentRuns,
       events,
+      autoRunTickets: getAutoRunSnapshots(ctx.tenantId),
     });
   } catch (err) {
     return errorJson(

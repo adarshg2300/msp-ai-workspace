@@ -1,6 +1,7 @@
 import { requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { errorJson, okJson } from '@/server/http/response';
-import { decideApprovalRecord } from '@/server/repositories/mspRepository';
+import { decideApprovalRecord, getTicketDetail } from '@/server/repositories/mspRepository';
+import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
 
 export const dynamic = 'force-dynamic';
 
@@ -38,6 +39,24 @@ export async function POST(
     if (!result.ok) {
       return errorJson(result.code, result.message, result.status);
     }
+
+    if (body.decision === 'Approved') {
+      const detail = await getTicketDetail(auth.ctx.tenantId, result.approval.ticketId).catch(
+        () => null
+      );
+      const hasPending = Boolean(detail?.approvals.some((a) => a.status === 'Pending'));
+      if (
+        detail &&
+        !hasPending &&
+        detail.ticket.aiEligible &&
+        ['READY_FOR_DEV', 'DEVELOPING', 'VERIFIED'].includes(detail.ticket.state)
+      ) {
+        await scheduleTicketAutoRun(auth.ctx.tenantId, detail.ticket.id, {
+          actor: auth.ctx.actor,
+        });
+      }
+    }
+
     return okJson({ approval: result.approval });
   } catch (err) {
     return errorJson(

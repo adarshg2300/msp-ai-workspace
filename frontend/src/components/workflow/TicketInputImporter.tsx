@@ -239,7 +239,15 @@ export function TicketInputImporter({
   open: boolean;
   onClose: () => void;
 }) {
-  const { state, tenantProjects, createTask, refreshProdStatus, selectActiveTicket } = useWorkspace();
+  const {
+    state,
+    tenantProjects,
+    createTask,
+    refreshProdStatus,
+    selectActiveTicket,
+    startAutoRun,
+    showTaskCreatedPopup,
+  } = useWorkspace();
   const isProd = state.appMode === 'prod';
   const connectedProjects = tenantProjects.filter((p) =>
     isProd
@@ -295,6 +303,11 @@ export function TicketInputImporter({
       return;
     }
 
+    const projectWorkingBranch =
+      selectedProject.integrationConfig?.workingBranch?.trim() ||
+      selectedProject.repositories[0]?.defaultBranch?.trim() ||
+      'develop';
+
     if (isProd) {
       setSubmitting(true);
       try {
@@ -316,13 +329,14 @@ export function TicketInputImporter({
               selectedProject.integrationConfig?.githubRepo ||
               selectedProject.repositories[0]?.fullName ||
               '',
-            targetBranch: 'develop',
+            targetBranch: projectWorkingBranch,
             expectedBehaviour:
               parsed.acceptanceCriteria[0] ||
-              'Implement cleanly with tests and merge into develop.',
+              `Implement cleanly with tests and merge into ${projectWorkingBranch}.`,
             rawAcceptanceCriteria: parsed.acceptanceCriteria,
             relevantModules: parsed.modules,
             syncToJira: false,
+            autoStart: parsed.aiEligible,
           }),
         });
         const json = await res.json();
@@ -331,8 +345,18 @@ export function TicketInputImporter({
           return;
         }
         await refreshProdStatus();
-        if (json.data?.ticket?.id) {
-          selectActiveTicket(json.data.ticket.id);
+        const created = json.data?.ticket as { id?: string; ticketKey?: string; key?: string } | undefined;
+        if (created?.id) {
+          selectActiveTicket(created.id);
+          showTaskCreatedPopup({
+            ticketId: created.id,
+            ticketKey: created.ticketKey || created.key || selectedProject.key,
+            title: parsed.title,
+            autoStarted: parsed.aiEligible,
+          });
+          if (parsed.aiEligible) {
+            startAutoRun(created.id);
+          }
         }
         setRawText('');
         onClose();
@@ -364,7 +388,7 @@ export function TicketInputImporter({
       priority: parsed.priority,
       reporter: parsed.reporter,
       expectedBehaviour:
-        parsed.acceptanceCriteria[0] || 'Implement cleanly with unit tests and merge into develop.',
+        parsed.acceptanceCriteria[0] || `Implement cleanly with unit tests and merge into ${projectWorkingBranch}.`,
       acceptanceCriteria: parsed.acceptanceCriteria,
       relevantModules: parsed.modules,
       technicalNotes: `Imported via ${parsed.parseMode}`,
@@ -372,7 +396,7 @@ export function TicketInputImporter({
       attachments: [],
       aiEligible: parsed.aiEligible,
       riskReview: parsed.risk,
-      targetBranch: 'develop',
+      targetBranch: projectWorkingBranch,
       scenarioId: effectiveScenario,
       runIntegrationTests: true,
       runE2eTests: true,

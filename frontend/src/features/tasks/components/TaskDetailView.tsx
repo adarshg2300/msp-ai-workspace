@@ -56,6 +56,7 @@ export function TaskDetailView() {
     state,
     prodActionLoading,
     tenantTickets,
+    tenantProjects,
     tenantApprovals,
     tenantEvents,
     autoRun,
@@ -74,6 +75,12 @@ export function TaskDetailView() {
     () => tenantTickets.find((t) => t.id === ticketId),
     [tenantTickets, ticketId]
   );
+
+  const ticketProject = useMemo(
+    () => (ticket ? tenantProjects.find((p) => p.id === ticket.projectId) : undefined),
+    [ticket, tenantProjects]
+  );
+  const protectedBranch = ticketProject?.integrationConfig?.protectedBranch || 'master';
 
   const [activeTab, setActiveTab] = useState<TabName>('Overview');
   const [selectedStage, setSelectedStage] = useState<WorkflowState>(ticket?.state ?? 'NEW');
@@ -110,7 +117,8 @@ export function TaskDetailView() {
   const relatedEvents = tenantEvents.filter((e) => e.ticketId === ticket.id);
   const progress = computeTaskProgress(
     ticket,
-    tenantApprovals.filter((a) => a.ticketId === ticket.id)
+    tenantApprovals.filter((a) => a.ticketId === ticket.id),
+    ticketProject
   );
   const isRunning = autoRun.ticketId === ticket.id && autoRun.status === 'running';
   const isPaused = autoRun.ticketId === ticket.id && autoRun.status === 'paused';
@@ -285,7 +293,11 @@ export function TaskDetailView() {
               <MetaField label="Repository" value={ticket.repositoryName || 'Not assigned'} mono />
               <MetaField label="Current Branch" value={ticket.branch ?? 'Not branched yet'} mono />
               <MetaField label="Current Commit SHA" value={ticket.headSha ?? '—'} mono />
-              <MetaField label="Target Branch" value="develop (master protected)" mono />
+              <MetaField
+                label="Target Branch"
+                value={`${ticket.targetBranch || 'develop'} (${protectedBranch} protected)`}
+                mono
+              />
               <MetaField
                 label="Current Agent"
                 value={ticket.currentAgent ? `${ticket.currentAgent} — ${AGENT_DEFINITIONS[ticket.currentAgent].name}` : 'None (Idle / Complete)'}
@@ -734,7 +746,7 @@ export function TaskDetailView() {
                       <span>{latestImpl.branch}</span>
                       <span>→</span>
                       <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-bold text-emerald-800">
-                        develop
+                        {latestImpl.pull_request.base_branch || ticket.targetBranch || 'develop'}
                       </span>
                       <span>· Head SHA: <strong>{ticket.headSha}</strong></span>
                     </div>
@@ -779,7 +791,8 @@ export function TaskDetailView() {
                 <Lock className="h-4 w-4 shrink-0 text-red-600" />
                 <span>
                   <strong>Master Branch Protection:</strong> Even after A5 merges this PR into{' '}
-                  <code>develop</code>, releasing to <code>master</code> is physically blocked for all AI bots and requires human Release Manager + CODEOWNERS approval.
+                  <code>{latestImpl.pull_request.base_branch || ticket.targetBranch || 'develop'}</code>, releasing to{' '}
+                  <code>{protectedBranch}</code> is physically blocked for all AI bots and requires human Release Manager + CODEOWNERS approval.
                 </span>
               </div>
             </div>

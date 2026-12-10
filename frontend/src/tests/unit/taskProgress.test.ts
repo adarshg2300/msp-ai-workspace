@@ -45,4 +45,95 @@ describe('computeTaskProgress (Human Task Tracker & Pass/Fail status)', () => {
     const a3 = snap.stages.find((s) => s.id === 'a3');
     expect(a3?.status).toBe('FAIL');
   });
+
+  it('passes Target Branch Guardrail for custom project working branch such as dev and updates stage labels', () => {
+    const seed = createInitialSeedState();
+    const baseProject = seed.projects[0];
+    const customProject = {
+      ...baseProject,
+      integrationConfig: {
+        githubRepo: 'acme/app',
+        githubWebhookSecret: '',
+        jiraSiteUrl: '',
+        jiraProjectKey: 'DAP',
+        jiraWebhookSecret: '',
+        aiProvider: 'inherit' as const,
+        workingBranch: 'dev',
+        protectedBranch: 'main',
+      },
+      repositories: [
+        {
+          ...baseProject.repositories[0],
+          defaultBranch: 'dev',
+          protectedBranches: ['main', 'master', 'dev'],
+        },
+      ],
+    };
+
+    let state = startDemoScenario(seed, 'happy_path').state;
+    const ticketId = state.simulation.activeTicketId!;
+    state = {
+      ...state,
+      tickets: state.tickets.map((t) =>
+        t.id === ticketId ? { ...t, key: 'DAP-1', targetBranch: 'dev' } : t
+      ),
+    };
+    for (let i = 0; i < 10; i++) {
+      state = stepTicketWorkflow(state, ticketId).state;
+    }
+    const devTicket = state.tickets.find((t) => t.id === ticketId)!;
+
+    const snap = computeTaskProgress(devTicket, [], customProject);
+    const intake = snap.stages.find((s) => s.id === 'intake')!;
+    const branchCheck = intake.checks.find((c) => c.id === 'branch-lock')!;
+
+    expect(intake.status).toBe('PASS');
+    expect(intake.summary).toContain('-> target dev');
+    expect(branchCheck.status).toBe('PASS');
+    expect(branchCheck.label).toContain('dev only');
+    expect(branchCheck.detail).toContain('Locked to dev');
+    expect(snap.failedChecks).toBe(0);
+    expect(snap.currentStageTitle).toBe('Merged to dev');
+  });
+
+  it('fails Target Branch Guardrail when ticket targets master/main or mismatches project working branch', () => {
+    const seed = createInitialSeedState();
+    const baseTicket = seed.tickets[0];
+    const baseProject = seed.projects[0];
+
+    const masterSnap = computeTaskProgress(
+      { ...baseTicket, targetBranch: 'master', state: 'ANALYZING' },
+      []
+    );
+    const masterIntake = masterSnap.stages.find((s) => s.id === 'intake')!;
+    expect(masterIntake.status).toBe('FAIL');
+    expect(masterIntake.checks.find((c) => c.id === 'branch-lock')?.status).toBe('FAIL');
+
+    const customProject = {
+      ...baseProject,
+      integrationConfig: {
+        githubRepo: 'acme/app',
+        githubWebhookSecret: '',
+        jiraSiteUrl: '',
+        jiraProjectKey: 'DAP',
+        jiraWebhookSecret: '',
+        aiProvider: 'inherit' as const,
+        workingBranch: 'dev',
+        protectedBranch: 'main',
+      },
+      repositories: [
+        {
+          ...baseProject.repositories[0],
+          defaultBranch: 'dev',
+          protectedBranches: ['main', 'master', 'dev'],
+        },
+      ],
+    };
+    const mismatchSnap = computeTaskProgress(
+      { ...baseTicket, targetBranch: 'develop', state: 'ANALYZING' },
+      [],
+      customProject
+    );
+    expect(mismatchSnap.stages.find((s) => s.id === 'intake')?.status).toBe('FAIL');
+  });
 });

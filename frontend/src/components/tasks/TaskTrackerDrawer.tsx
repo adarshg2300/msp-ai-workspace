@@ -85,6 +85,7 @@ export function TaskTrackerDrawer() {
     state,
     prodActionLoading,
     tenantTickets,
+    tenantProjects,
     tenantApprovals,
     tenantEvents,
     autoRun,
@@ -133,6 +134,15 @@ export function TaskTrackerDrawer() {
     [ticket, tenantApprovals]
   );
 
+  const ticketProject = useMemo(
+    () =>
+      ticket
+        ? tenantProjects.find((p) => p.id === ticket.projectId) ??
+          state.projects.find((p) => p.id === ticket.projectId)
+        : undefined,
+    [ticket, tenantProjects, state.projects]
+  );
+
   const pendingApprovals = useMemo(
     () => ticketApprovals.filter((a) => a.status === 'Pending'),
     [ticketApprovals]
@@ -144,8 +154,8 @@ export function TaskTrackerDrawer() {
   );
 
   const progress = useMemo(
-    () => (ticket ? computeTaskProgress(ticket, ticketApprovals) : null),
-    [ticket, ticketApprovals]
+    () => (ticket ? computeTaskProgress(ticket, ticketApprovals, ticketProject) : null),
+    [ticket, ticketApprovals, ticketProject]
   );
 
   if (!trackerTicketId || !ticket || !progress) return null;
@@ -221,7 +231,7 @@ export function TaskTrackerDrawer() {
                 <span className="font-mono">{ticket.repositoryName || 'No repository'}</span>
                 <span>·</span>
                 <span className="inline-flex items-center gap-1 font-mono text-emerald-700">
-                  <GitBranch className="h-3 w-3" /> {ticket.branch || 'develop (target)'}
+                  <GitBranch className="h-3 w-3" /> {ticket.branch || `${ticket.targetBranch || 'develop'} (target)`}
                 </span>
                 {ticket.pullRequestNumber && (
                   <>

@@ -224,11 +224,11 @@ export function evaluateMergeGates(input: MergeGateEvaluationInput): {
 
   checks.push({
     id: 'branch_up_to_date',
-    label: 'Branch is up-to-date with develop',
+    label: `Branch is up-to-date with ${expectedTarget}`,
     passed: input.branchUpToDate,
     detail: input.branchUpToDate
-      ? 'Feature branch contains latest develop HEAD.'
-      : 'develop moved forward; rebase and full re-verification required.',
+      ? `Feature branch contains latest ${expectedTarget} HEAD.`
+      : `${expectedTarget} moved forward; rebase and full re-verification required.`,
   });
 
   checks.push({

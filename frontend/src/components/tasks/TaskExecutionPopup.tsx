@@ -22,6 +22,7 @@ export function TaskExecutionPopup() {
   const {
     state,
     tenantTickets,
+    tenantProjects,
     tenantApprovals,
     autoRun,
     trackerTicketId,
@@ -53,9 +54,18 @@ export function TaskExecutionPopup() {
     [ticket, tenantApprovals]
   );
 
+  const ticketProject = useMemo(
+    () =>
+      ticket
+        ? tenantProjects.find((p) => p.id === ticket.projectId) ??
+          state.projects.find((p) => p.id === ticket.projectId)
+        : undefined,
+    [ticket, tenantProjects, state.projects]
+  );
+
   const progress = useMemo(
-    () => (ticket ? computeTaskProgress(ticket, ticketApprovals) : null),
-    [ticket, ticketApprovals]
+    () => (ticket ? computeTaskProgress(ticket, ticketApprovals, ticketProject) : null),
+    [ticket, ticketApprovals, ticketProject]
   );
 
   // Hide floating popup while the full side tracker drawer is already open for this ticket

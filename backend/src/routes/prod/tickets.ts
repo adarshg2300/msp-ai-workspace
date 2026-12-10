@@ -8,6 +8,7 @@ import {
   listProjects,
 } from '@/server/repositories/mspRepository';
 import { redactSecretsInText, validateExternalHttpsUrl } from '@/server/security/secretVault';
+import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
 
 export const dynamic = 'force-dynamic';
 
@@ -27,6 +28,7 @@ interface ProdCreateTicketBody {
   relevantModules?: string[];
   syncToJira?: boolean;
   jiraIssueType?: string;
+  autoStart?: boolean;
 }
 
 async function tryCreateJiraIssue(params: {
@@ -242,12 +244,21 @@ export async function POST(request: Request) {
       return errorJson(result.code, result.message, result.status);
     }
 
+    const shouldAutoStart = body.autoStart !== false && result.ticket.aiEligible;
+    const autoRunRes = shouldAutoStart
+      ? await scheduleTicketAutoRun(auth.ctx.tenantId, result.ticket.id, {
+          actor: auth.ctx.actor,
+        })
+      : { started: false, autoRun: undefined };
+
     return okJson(
       {
         ticket: result.ticket,
         syncedToJira: Boolean(jiraIssueUrl),
         jiraIssueUrl,
         jiraSyncNotice,
+        autoStarted: autoRunRes.started,
+        autoRun: autoRunRes.autoRun ?? null,
       },
       201
     );

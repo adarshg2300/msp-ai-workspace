@@ -14,6 +14,7 @@ import {
   recordDeliveryIfNew,
   verifyHmacSha256,
 } from '@/server/webhooks/verifySignature';
+import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
 
 interface JiraWebhookPayload {
   webhookEvent?: string;
@@ -168,6 +169,7 @@ export async function POST(request: Request) {
 
   // Persist real incoming Jira issues routed to their matched project in PostgreSQL
   let syncedToDb = false;
+  let autoStarted = false;
   if (isDatabaseConfigured() && ticketKey !== 'UNKNOWN') {
     try {
       const existing = await getTicketDetail('tenant-msp-default', ticketKey);
@@ -195,6 +197,12 @@ export async function POST(request: Request) {
               : ''),
         });
         syncedToDb = created.ok;
+        if (created.ok && created.ticket.aiEligible && !labels.includes('ai:stop')) {
+          const autoRes = await scheduleTicketAutoRun('tenant-msp-default', created.ticket.id, {
+            actor: actor || 'Jira Webhook',
+          });
+          autoStarted = autoRes.started;
+        }
       } else {
         await dbQuery(
           `INSERT INTO activity_events (tenant_id, ticket_id, ticket_key, agent_id, level, summary, technical_log)
@@ -228,12 +236,13 @@ export async function POST(request: Request) {
 
   return okJson({
     decision: 'ACCEPTED',
-    action: labels.includes('ai-eligible') ? 'START_WORKFLOW' : 'SIGNAL_TICKET',
+    action: labels.includes('ai-eligible') || autoStarted ? 'START_WORKFLOW' : 'SIGNAL_TICKET',
     deliveryId,
     ticketKey,
     projectKey: projectTag,
     event: eventName,
     syncedToDb,
+    autoStarted,
     temporalCommand: `start_workflow("TicketWorkflow", id="ticket-${ticketKey}")`,
   });
 }

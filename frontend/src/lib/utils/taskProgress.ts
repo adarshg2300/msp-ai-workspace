@@ -1,4 +1,5 @@
-import type { ApprovalRequest, Ticket, WorkflowState } from '@/domain/models/types';
+import type { ApprovalRequest, Project, Ticket, WorkflowState } from '@/domain/models/types';
+import { validateBranchTarget } from '@/domain/state-machine/workflowMachine';
 
 export type StageTrackStatus = 'PASS' | 'FAIL' | 'RUNNING' | 'ACTION' | 'STOPPED' | 'PENDING';
 
@@ -57,13 +58,35 @@ const STATE_TO_STEP_INDEX: Record<WorkflowState, number> = {
 
 export function computeTaskProgress(
   ticket: Ticket,
-  ticketApprovals: ApprovalRequest[] = []
+  ticketApprovals: ApprovalRequest[] = [],
+  project?: Project
 ): TaskProgressSnapshot {
   const latestSpec = ticket.requirementSpecs[ticket.requirementSpecs.length - 1];
   const latestImpl = ticket.implementationReports[ticket.implementationReports.length - 1];
   const latestTest = ticket.testReports[ticket.testReports.length - 1];
   const latestReview = ticket.reviewReports[ticket.reviewReports.length - 1];
   const latestMerge = ticket.mergeResults[ticket.mergeResults.length - 1];
+
+  const rawTargetBranch = (ticket.targetBranch || '').trim();
+  const projectWorkingBranch = (
+    project?.integrationConfig?.workingBranch ||
+    project?.repositories[0]?.defaultBranch ||
+    rawTargetBranch ||
+    'develop'
+  ).trim();
+  const protectedBranch = (project?.integrationConfig?.protectedBranch || 'master').trim();
+  const targetBranch = rawTargetBranch || projectWorkingBranch;
+  const branchCheck = validateBranchTarget(rawTargetBranch, {
+    allowedTargetBranch: project ? projectWorkingBranch : targetBranch,
+    protectedBranch,
+  });
+  const branchAllowed = branchCheck.allowed;
+  const protectedLabel =
+    protectedBranch.toLowerCase() === 'master'
+      ? 'master/main'
+      : protectedBranch.toLowerCase() === 'main'
+      ? 'main/master'
+      : `${protectedBranch}/master/main`;
 
   const isMerged = ticket.state === 'MERGED_TO_DEVELOP';
   const isStopped = ticket.state === 'STOPPED';
@@ -96,16 +119,25 @@ export function computeTaskProgress(
     stepNum: 1,
     title: 'Ticket Intake & Guardrails',
     agent: 'Orchestrator',
-    status: isStopped && !intakePassed ? 'STOPPED' : intakePassed ? 'PASS' : 'RUNNING',
+    status:
+      isStopped && !intakePassed
+        ? 'STOPPED'
+        : !branchAllowed
+        ? 'FAIL'
+        : intakePassed
+        ? 'PASS'
+        : 'RUNNING',
     summary: intakePassed
-      ? `Validated ${ticket.key} (${ticket.category}, ${ticket.risk.toUpperCase()} risk) -> target develop`
+      ? `Validated ${ticket.key} (${ticket.category}, ${ticket.risk.toUpperCase()} risk) -> target ${targetBranch}`
       : `Queued in NEW state — ready to launch A1 Requirement Analysis`,
     checks: [
       {
         id: 'branch-lock',
-        label: 'Target Branch Guardrail (develop only)',
-        status: ticket.targetBranch === 'develop' ? 'PASS' : 'FAIL',
-        detail: ticket.targetBranch === 'develop' ? 'Locked to develop; master forbidden' : `Invalid branch: ${ticket.targetBranch}`,
+        label: `Target Branch Guardrail (${targetBranch || 'working'} only)`,
+        status: branchAllowed ? 'PASS' : 'FAIL',
+        detail: branchAllowed
+          ? `Locked to ${targetBranch}; ${protectedLabel} forbidden`
+          : branchCheck.reason || `Invalid branch: ${ticket.targetBranch || 'empty'}`,
       },
       {
         id: 'ai-scope',
@@ -425,12 +457,12 @@ export function computeTaskProgress(
     : [
         {
           id: 'a5-pending',
-          label: '9 Deterministic Merge Gates → develop',
+          label: `9 Deterministic Merge Gates → ${targetBranch}`,
           status: ticket.state === 'MERGING' ? 'RUNNING' : 'PENDING',
           detail:
             ticket.state === 'MERGING'
               ? 'Verifying all 9 deterministic gates...'
-              : 'Waiting for A5 Merge Gate (develop only)',
+              : `Waiting for A5 Merge Gate (${targetBranch} only)`,
         },
       ];
 
@@ -440,7 +472,7 @@ export function computeTaskProgress(
   const a5Stage: StageTrackEntry = {
     id: 'a5',
     stepNum: 7,
-    title: 'Merge Gate → develop',
+    title: `Merge Gate → ${targetBranch}`,
     agent: 'Agent A5',
     status: a5Status,
     summary: latestMerge
@@ -475,7 +507,7 @@ export function computeTaskProgress(
     currentStepNum,
     totalSteps: stages.length,
     percent,
-    currentStageTitle: isMerged ? 'Merged to develop' : currentStageObj?.title ?? ticket.state,
+    currentStageTitle: isMerged ? `Merged to ${targetBranch}` : currentStageObj?.title ?? ticket.state,
     isTerminal,
     isMerged,
     isWaitingHuman,
