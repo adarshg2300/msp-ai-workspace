@@ -4,6 +4,7 @@ import React, { useMemo } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   ExternalLink,
   Loader2,
   PanelRightOpen,
@@ -15,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useWorkspace } from '@/hooks/useWorkspace';
+import { useLiveExecutionTiming } from '@/hooks/useLiveExecutionTiming';
 import { computeTaskProgress } from '@/lib/utils/taskProgress';
 import { cn } from '@/lib/utils/format';
 
@@ -67,6 +69,8 @@ export function TaskExecutionPopup() {
     () => (ticket ? computeTaskProgress(ticket, ticketApprovals, ticketProject) : null),
     [ticket, ticketApprovals, ticketProject]
   );
+
+  const timing = useLiveExecutionTiming(ticket, autoRun);
 
   // Hide floating popup while the full side tracker drawer is already open for this ticket
   if (!targetTicketId || !ticket || !progress) return null;
@@ -126,17 +130,17 @@ export function TaskExecutionPopup() {
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-800">
                   <CheckCircle2 className="h-3 w-3" /> ALL STEPS PASSED
                 </span>
+              ) : isError || (progress.hasFailure && !isWaitingHuman) ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-800">
+                  <XCircle className="h-3 w-3" /> FAILED / BLOCKED
+                </span>
               ) : isWaitingHuman ? (
                 <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-900">
-                  <AlertTriangle className="h-3 w-3" /> HUMAN ACTION NEEDED
+                  <AlertTriangle className="h-3 w-3" /> {progress.hasFailure ? 'ESCALATED' : 'HUMAN ACTION NEEDED'}
                 </span>
               ) : isPaused ? (
                 <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-900">
                   <Pause className="h-3 w-3" /> PAUSED
-                </span>
-              ) : isError ? (
-                <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-800">
-                  <XCircle className="h-3 w-3" /> BLOCKED / ERROR
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 rounded-full bg-neutral-100 px-2 py-0.5 font-mono text-[10px] font-bold text-neutral-800">
@@ -149,6 +153,16 @@ export function TaskExecutionPopup() {
               <span className="font-mono text-[10px] text-neutral-500">
                 Step {progress.currentStepNum}/{progress.totalSteps}
               </span>
+              {(isRunning || timing.elapsedSec > 0) && (
+                <span
+                  data-testid="popup-live-timing"
+                  className="inline-flex items-center gap-1 rounded bg-neutral-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-neutral-700"
+                >
+                  <Clock className="h-2.5 w-2.5 text-blue-600" />
+                  {timing.elapsedLabel}
+                  {isRunning && timing.remainingLabel ? ` · ${timing.remainingLabel}` : ''}
+                </span>
+              )}
             </div>
 
             <div className="mt-1.5 truncate text-xs font-bold text-neutral-900">
@@ -227,10 +241,16 @@ export function TaskExecutionPopup() {
           )}
         </div>
 
-        {(autoRun.ticketId === ticket.id && autoRun.lastMessage) && (
-          <p className="mt-2 line-clamp-2 rounded-lg bg-neutral-50 px-2.5 py-1.5 text-[11px] text-neutral-600">
-            {autoRun.lastMessage}
+        {progress.hasFailure && progress.failureReason ? (
+          <p className="mt-2 line-clamp-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-800">
+            {progress.failureReason}
           </p>
+        ) : (
+          timing.phaseText && (
+            <p className="mt-2 line-clamp-2 rounded-lg bg-neutral-50 px-2.5 py-1.5 text-[11px] text-neutral-600">
+              {timing.phaseText}
+            </p>
+          )
         )}
 
         {/* Controls Row */}

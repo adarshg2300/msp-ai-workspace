@@ -2,6 +2,10 @@ import type { PriorityLevel, TicketCategory } from '@/domain/models/types';
 import { dbQuery, isDatabaseConfigured } from '@/server/db/pool';
 import { errorJson, okJson } from '@/server/http/response';
 import {
+  extractJiraRequirementSections,
+  parseJiraDescription,
+} from '@/server/jira/adfParser';
+import {
   createTicket,
   getProjectByKey,
   getProjectDecryptedSecrets,
@@ -33,20 +37,6 @@ interface JiraWebhookPayload {
   user?: { displayName?: string; accountId?: string };
   actor?: { displayName?: string };
   comment?: { author?: { displayName?: string } };
-}
-
-function extractDescriptionText(desc: unknown, fallback: string): string {
-  if (typeof desc === 'string' && desc.trim()) return desc.trim();
-  if (desc && typeof desc === 'object') {
-    try {
-      const json = JSON.stringify(desc);
-      const matches = Array.from(json.matchAll(/"text":"([^"]+)"/g)).map((m) => m[1]);
-      if (matches.length > 0) return matches.join(' ');
-    } catch {
-      // fall through
-    }
-  }
-  return fallback;
 }
 
 function mapJiraPriority(name?: string): PriorityLevel {
@@ -177,15 +167,21 @@ export async function POST(request: Request) {
         const targetProject =
           matchedProject || (await listProjects('tenant-msp-default').catch(() => []))[0] || null;
         const title = payload.issue?.fields?.summary || `Jira Ticket ${ticketKey}`;
-        const description = extractDescriptionText(
+        const parsedDesc = parseJiraDescription(
           payload.issue?.fields?.description,
           `Imported automatically from Jira Cloud webhook (${eventName}).`
         );
+        const sections = extractJiraRequirementSections(parsedDesc);
         const created = await createTicket('tenant-msp-default', actor || 'Jira Webhook', {
           projectId: targetProject?.id,
           ticketKey,
           title,
-          description,
+          description: sections.description,
+          expectedBehaviour: sections.expectedBehaviour || undefined,
+          rawAcceptanceCriteria:
+            sections.rawAcceptanceCriteria.length > 0
+              ? sections.rawAcceptanceCriteria
+              : undefined,
           category: mapJiraIssueType(payload.issue?.fields?.issuetype?.name),
           priority: mapJiraPriority(payload.issue?.fields?.priority?.name),
           targetBranch: targetProject?.integrationConfig.workingBranch?.trim() || 'develop',

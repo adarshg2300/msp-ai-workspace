@@ -27,6 +27,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useWorkspace } from '@/hooks/useWorkspace';
+import { useLiveExecutionTiming } from '@/hooks/useLiveExecutionTiming';
 import { computeTaskProgress, type StageTrackStatus } from '@/lib/utils/taskProgress';
 import { cn, formatCurrency, formatDateTime, formatDurationMs, formatTimeShort } from '@/lib/utils/format';
 import {
@@ -157,6 +158,8 @@ export function TaskTrackerDrawer() {
     () => (ticket ? computeTaskProgress(ticket, ticketApprovals, ticketProject) : null),
     [ticket, ticketApprovals, ticketProject]
   );
+
+  const timing = useLiveExecutionTiming(ticket, autoRun);
 
   if (!trackerTicketId || !ticket || !progress) return null;
 
@@ -420,13 +423,24 @@ export function TaskTrackerDrawer() {
           {activeTab === 'track' && (
             <>
               <div className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm">
-                <div className="flex items-center justify-between text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-neutral-900">
                     Live Execution Progress ({progress.percent}%)
                   </span>
-                  <span className="font-mono text-[11px] text-neutral-500">
-                    Loops {ticket.loopCount}/{ticket.maxLoops} · {formatCurrency(ticket.estimatedCostUsd)}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-neutral-500">
+                    {(isThisAutoRunning || timing.elapsedSec > 0) && (
+                      <span className="inline-flex items-center gap-1 rounded bg-neutral-100 px-2 py-0.5 font-semibold text-neutral-700">
+                        <Clock className="h-3 w-3 text-blue-600" />
+                        {timing.elapsedLabel}
+                        {isThisAutoRunning && timing.remainingLabel
+                          ? ` · ${timing.remainingLabel}`
+                          : ''}
+                      </span>
+                    )}
+                    <span>
+                      Loops {ticket.loopCount}/{ticket.maxLoops} · {formatCurrency(ticket.estimatedCostUsd)}
+                    </span>
+                  </div>
                 </div>
 
                 {/* 7-Stage Segmented Bar */}
@@ -485,10 +499,16 @@ export function TaskTrackerDrawer() {
                   </div>
                 </div>
 
-                {autoRun.ticketId === ticket.id && autoRun.lastMessage && (
-                  <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50/60 px-3 py-2 text-[11px] text-blue-900">
-                    <strong className="font-semibold">Latest Status:</strong> {autoRun.lastMessage}
+                {progress.hasFailure && progress.failureReason ? (
+                  <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] font-medium text-rose-800">
+                    <strong className="font-semibold">Failure / Escalation:</strong> {progress.failureReason}
                   </div>
+                ) : (
+                  timing.phaseText && (
+                    <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50/60 px-3 py-2 text-[11px] text-blue-900">
+                      <strong className="font-semibold">Latest Status:</strong> {timing.phaseText}
+                    </div>
+                  )
                 )}
               </div>
 

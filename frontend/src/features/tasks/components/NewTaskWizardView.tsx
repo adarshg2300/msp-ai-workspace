@@ -196,6 +196,8 @@ export function NewTaskWizardView() {
         const created = json.data?.ticket as { id?: string; ticketKey?: string; key?: string } | undefined;
         const createdId = created?.id;
         const createdKey = created?.ticketKey || created?.key || customTicketKey.trim() || 'TASK';
+        const backendAutoStarted = Boolean(json.data?.autoStarted);
+        const backendAutoRun = json.data?.autoRun as Partial<import('@/hooks/useWorkspace').AutoRunState> | null | undefined;
         if (createdId) {
           selectActiveTicket(createdId);
           showTaskCreatedPopup({
@@ -208,7 +210,16 @@ export function NewTaskWizardView() {
             jiraSyncNotice: json.data?.jiraSyncNotice ?? null,
           });
           if (autoStartOnCreate && form.aiEligible) {
-            startAutoRun(createdId);
+            startAutoRun(
+              createdId,
+              backendAutoStarted && backendAutoRun
+                ? {
+                    ...backendAutoRun,
+                    ticketId: createdId,
+                    status: 'running',
+                  }
+                : undefined
+            );
           }
           router.push(form.aiEligible ? '/workflow' : `/tasks/${createdId}`);
         } else {

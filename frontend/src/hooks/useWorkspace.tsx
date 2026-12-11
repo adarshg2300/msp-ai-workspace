@@ -106,6 +106,13 @@ export interface AutoRunState {
   lastMessage: string | null;
   stepsExecuted: number;
   startedAt: string | null;
+  updatedAt?: string | null;
+  currentState?: string | null;
+  currentAgent?: string | null;
+  currentPhase?: string | null;
+  stageStartedAt?: string | null;
+  estimatedStageSec?: number | null;
+  estimatedTotalRemainingSec?: number | null;
 }
 
 export interface TaskCreatedPopupInfo {
@@ -148,7 +155,7 @@ interface WorkspaceContextValue {
   jiraAutoSyncing: boolean;
   trackerTicketId: string | null;
   taskCreatedPopup: TaskCreatedPopupInfo | null;
-  startAutoRun: (ticketId?: string) => void;
+  startAutoRun: (ticketId?: string, preloadedAutoRun?: Partial<AutoRunState>) => void;
   startAutoPipeline: (ticketId?: string) => Promise<void>;
   pauseAutoRun: () => void;
   resumeAutoRun: (ticketId?: string) => void;
@@ -710,6 +717,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         lastMessage: r.lastMessage ? String(r.lastMessage) : null,
         stepsExecuted: Number(r.stepsExecuted ?? 0),
         startedAt: r.startedAt ? String(r.startedAt) : null,
+        updatedAt: r.updatedAt ? String(r.updatedAt) : null,
+        currentState: r.currentState ? String(r.currentState) : null,
+        currentAgent: r.currentAgent ? String(r.currentAgent) : null,
+        currentPhase: r.currentPhase ? String(r.currentPhase) : null,
+        stageStartedAt: r.stageStartedAt ? String(r.stageStartedAt) : null,
+        estimatedStageSec:
+          typeof r.estimatedStageSec === 'number' ? r.estimatedStageSec : null,
+        estimatedTotalRemainingSec:
+          typeof r.estimatedTotalRemainingSec === 'number'
+            ? r.estimatedTotalRemainingSec
+            : null,
       }));
       setBackendAutoRuns(mappedAutoRuns);
 
@@ -729,9 +747,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       ) {
         if (
           matchingBackend.status === 'running' ||
-          (currentAuto.status === 'running' && backendDrivenRef.current)
+          (currentAuto.status === 'running' && backendDrivenRef.current) ||
+          (currentAuto.status !== 'paused' && matchingBackend.status !== 'paused')
         ) {
-          backendDrivenRef.current = true;
+          if (matchingBackend.status === 'running') {
+            backendDrivenRef.current = true;
+          }
           setAutoRun(matchingBackend);
           if (matchingBackend.ticketId && matchingBackend.status !== 'running') {
             const ticketIdKey = matchingBackend.ticketId;
@@ -750,8 +771,39 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                   'Human Action Required',
                   matchingBackend.lastMessage || 'Awaiting human action.'
                 );
+              } else if (matchingBackend.status === 'error') {
+                notify(
+                  'ERROR',
+                  'Pipeline Error',
+                  matchingBackend.lastMessage || 'Execution encountered an error.'
+                );
               }
             }
+          }
+        }
+      } else if (currentAuto.status === 'running' && backendDrivenRef.current && currentAuto.ticketId) {
+        const linkedTicket = liveTickets.find((item) => item.id === currentAuto.ticketId);
+        if (linkedTicket) {
+          if (TERMINAL_WORKFLOW_STATES.has(linkedTicket.state)) {
+            setAutoRun((prev) => ({
+              ...prev,
+              status: linkedTicket.state === 'MERGED_TO_DEVELOP' ? 'completed' : 'stopped',
+              estimatedStageSec: 0,
+              estimatedTotalRemainingSec: 0,
+              lastMessage:
+                linkedTicket.state === 'MERGED_TO_DEVELOP'
+                  ? `Merged ${linkedTicket.key} into ${linkedTicket.targetBranch}.`
+                  : `Stopped in ${linkedTicket.state}.`,
+            }));
+          } else if (HUMAN_WAIT_STATES.has(linkedTicket.state)) {
+            setAutoRun((prev) => ({
+              ...prev,
+              status: 'waiting_human',
+              estimatedStageSec: 0,
+              estimatedTotalRemainingSec: 0,
+              lastMessage:
+                linkedTicket.escalationSummary || `Waiting for human action (${linkedTicket.state}).`,
+            }));
           }
         }
       } else if (
@@ -802,7 +854,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     if (state.appMode !== 'prod') return;
 
     const pollMs =
-      autoRun.status === 'running' || anyBackendAutoRunning ? 1_500 : 10_000;
+      autoRun.status === 'running' || anyBackendAutoRunning ? 1_000 : 10_000;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void refreshProdStatus();
@@ -995,7 +1047,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const startAutoRun = useCallback(
-    (ticketId?: string) => {
+    (ticketId?: string, preloadedAutoRun?: Partial<AutoRunState>) => {
       const current = stateRef.current;
       const targetId = ticketId ?? current.simulation.activeTicketId;
       if (!targetId) {
@@ -1007,6 +1059,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const isProdMode = current.appMode === 'prod';
       backendDrivenRef.current = isProdMode;
 
+      const hasPreloadedRunning = Boolean(
+        isProdMode &&
+          preloadedAutoRun &&
+          preloadedAutoRun.status === 'running' &&
+          (!preloadedAutoRun.ticketId || preloadedAutoRun.ticketId === targetId)
+      );
+
       setState((prev) => ({
         ...prev,
         simulation: {
@@ -1017,49 +1076,65 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         },
       }));
 
+      const nowIso = new Date().toISOString();
       setAutoRun({
         ticketId: targetId,
         status: 'running',
-        lastMessage: isProdMode
-          ? 'Auto-running live pipeline steps (A1 → A5)...'
-          : 'Auto-running pipeline steps (A1 → A5)...',
-        stepsExecuted: 0,
-        startedAt: new Date().toISOString(),
+        lastMessage:
+          preloadedAutoRun?.lastMessage ||
+          (isProdMode
+            ? 'Auto-running live pipeline steps (A1 → A5)...'
+            : 'Auto-running pipeline steps (A1 → A5)...'),
+        stepsExecuted: preloadedAutoRun?.stepsExecuted ?? 0,
+        startedAt: preloadedAutoRun?.startedAt ?? nowIso,
+        updatedAt: preloadedAutoRun?.updatedAt ?? nowIso,
+        currentState: preloadedAutoRun?.currentState ?? null,
+        currentAgent: preloadedAutoRun?.currentAgent ?? null,
+        currentPhase: preloadedAutoRun?.currentPhase ?? null,
+        stageStartedAt: preloadedAutoRun?.stageStartedAt ?? nowIso,
+        estimatedStageSec: preloadedAutoRun?.estimatedStageSec ?? null,
+        estimatedTotalRemainingSec: preloadedAutoRun?.estimatedTotalRemainingSec ?? null,
       });
 
       if (isProdMode) {
-        void fetch(`/api/prod/tickets/${encodeURIComponent(targetId)}/auto-start`, {
-          method: 'POST',
-        })
-          .then(async (res) => {
-            if (!res.ok) {
-              if (res.status === 404) {
-                backendDrivenRef.current = false;
-                setAutoRun((prev) => ({
-                  ...prev,
-                  lastMessage: 'Running live pipeline steps (A1 → A5)...',
-                }));
-              }
-              return;
-            }
-            const json = await res.json().catch(() => null);
-            if (json?.ok && json.data?.started === false) {
-              const reason = String(json.data?.reason || '');
-              if (reason.startsWith('waiting_human')) {
-                setAutoRun((prev) => ({
-                  ...prev,
-                  status: 'waiting_human',
-                  lastMessage: 'Waiting for human action before continuing.',
-                }));
-              } else if (reason === 'skipped_in_test' || reason === 'disabled_by_env') {
-                backendDrivenRef.current = false;
-              }
-            }
-            await refreshProdStatus();
+        if (hasPreloadedRunning) {
+          void refreshProdStatus();
+        } else {
+          void fetch(`/api/prod/tickets/${encodeURIComponent(targetId)}/auto-start`, {
+            method: 'POST',
           })
-          .catch(() => {
-            backendDrivenRef.current = false;
-          });
+            .then(async (res) => {
+              if (!res.ok) {
+                if (res.status === 404) {
+                  backendDrivenRef.current = false;
+                  setAutoRun((prev) => ({
+                    ...prev,
+                    lastMessage: 'Running live pipeline steps (A1 → A5)...',
+                  }));
+                }
+                return;
+              }
+              const json = await res.json().catch(() => null);
+              if (json?.ok && json.data?.started === false) {
+                const reason = String(json.data?.reason || '');
+                if (reason.startsWith('waiting_human')) {
+                  setAutoRun((prev) => ({
+                    ...prev,
+                    status: 'waiting_human',
+                    estimatedStageSec: 0,
+                    estimatedTotalRemainingSec: 0,
+                    lastMessage: 'Waiting for human action before continuing.',
+                  }));
+                } else if (reason === 'skipped_in_test' || reason === 'disabled_by_env') {
+                  backendDrivenRef.current = false;
+                }
+              }
+              await refreshProdStatus();
+            })
+            .catch(() => {
+              backendDrivenRef.current = false;
+            });
+        }
       }
 
       notify(

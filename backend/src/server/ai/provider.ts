@@ -9,6 +9,7 @@ export interface AiCompletionRequest {
   systemPrompt: string;
   userPrompt: string;
   maxOutputTokens?: number;
+  jsonMode?: boolean;
   providerOverride?: AiProviderKind | 'inherit';
   modelOverride?: string;
   apiKeyOverride?: string;
@@ -21,6 +22,7 @@ export interface AiCompletionResponse {
   inputTokens: number;
   outputTokens: number;
   estimatedCostUsd: number;
+  finishReason?: string;
 }
 
 export function getActiveAiProvider(override?: AiProviderKind | 'inherit'): AiProviderKind {
@@ -66,12 +68,72 @@ export function selectOptimizedModel(
   return 'deterministic-local-v1';
 }
 
+const AI_FETCH_TIMEOUT_MS = 45_000;
+
+function aiTimeoutSignal(): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(AI_FETCH_TIMEOUT_MS)
+    : undefined;
+}
+
+async function callGroqChatCompletion(params: {
+  apiKey: string;
+  model: string;
+  maxTokens: number;
+  systemPrompt: string;
+  userPrompt: string;
+  jsonMode?: boolean;
+}): Promise<AiCompletionResponse> {
+  const sendReq = (withJsonFormat: boolean) =>
+    fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      signal: aiTimeoutSignal(),
+      body: JSON.stringify({
+        model: params.model,
+        max_tokens: params.maxTokens,
+        temperature: 0.2,
+        ...(withJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+        messages: [
+          { role: 'system', content: params.systemPrompt },
+          { role: 'user', content: params.userPrompt },
+        ],
+      }),
+    });
+
+  let res = await sendReq(Boolean(params.jsonMode));
+  if (!res.ok && res.status === 400 && params.jsonMode) {
+    res = await sendReq(false);
+  }
+  if (!res.ok) {
+    const errBody = redactSecretsInText(await res.text(), [params.apiKey]);
+    throw new Error(`Groq API error (${res.status}): ${errBody.slice(0, 300)}`);
+  }
+
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number };
+  };
+  return {
+    provider: 'groq',
+    model: params.model,
+    text: json.choices?.[0]?.message?.content ?? '',
+    inputTokens: json.usage?.prompt_tokens ?? 0,
+    outputTokens: json.usage?.completion_tokens ?? 0,
+    estimatedCostUsd: 0,
+    finishReason: json.choices?.[0]?.finish_reason,
+  };
+}
+
 export async function runCostOptimizedCompletion(
   req: AiCompletionRequest
 ): Promise<AiCompletionResponse> {
   const provider = getActiveAiProvider(req.providerOverride);
   const model = selectOptimizedModel(provider, req.agentId, req.risk, req.modelOverride);
-  const maxTokens = Math.min(req.maxOutputTokens ?? 1200, 4096);
+  const maxTokens = Math.min(Math.max(16, req.maxOutputTokens ?? 1200), 8192);
   const overrideKey = (req.apiKeyOverride || '').trim();
 
   if (provider === 'none') {
@@ -82,6 +144,7 @@ export async function runCostOptimizedCompletion(
       inputTokens: 0,
       outputTokens: 0,
       estimatedCostUsd: 0,
+      finishReason: 'stop',
     };
   }
 
@@ -93,62 +156,66 @@ export async function runCostOptimizedCompletion(
       );
     }
 
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: req.systemPrompt }] },
-          contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
-          generationConfig: { maxOutputTokens: maxTokens, temperature: 0.2 },
-        }),
+    const sendGemini = (withJsonMime: boolean) =>
+      fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          signal: aiTimeoutSignal(),
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: req.systemPrompt }] },
+            contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
+            generationConfig: {
+              maxOutputTokens: maxTokens,
+              temperature: 0.2,
+              ...(withJsonMime ? { responseMimeType: 'application/json' } : {}),
+            },
+          }),
+        }
+      );
+
+    let res = await sendGemini(Boolean(req.jsonMode));
+    if (!res.ok && res.status === 400 && req.jsonMode) {
+      const firstErr = await res.text();
+      if (/responsemimetype|json/i.test(firstErr)) {
+        res = await sendGemini(false);
+      } else {
+        const redacted = redactSecretsInText(firstErr, [apiKey]);
+        throw new Error(`Gemini API error (400): ${redacted.slice(0, 300)}`);
       }
-    );
+    }
+
     if (!res.ok) {
       const errBody = redactSecretsInText(await res.text(), [apiKey]);
       // Automatic fallback if Gemini is geo-restricted and global Groq key is configured
       const fallbackGroqKey = !overrideKey ? process.env.GROQ_API_KEY?.trim() : '';
       if (fallbackGroqKey) {
         const groqModel = selectOptimizedModel('groq', req.agentId, req.risk);
-        const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${fallbackGroqKey}`,
-          },
-          body: JSON.stringify({
+        try {
+          return await callGroqChatCompletion({
+            apiKey: fallbackGroqKey,
             model: groqModel,
-            max_tokens: maxTokens,
-            temperature: 0.2,
-            messages: [
-              { role: 'system', content: req.systemPrompt },
-              { role: 'user', content: req.userPrompt },
-            ],
-          }),
-        });
-        if (groqRes.ok) {
-          const groqJson = (await groqRes.json()) as {
-            choices?: Array<{ message?: { content?: string } }>;
-            usage?: { prompt_tokens?: number; completion_tokens?: number };
-          };
-          return {
-            provider: 'groq',
-            model: groqModel,
-            text: groqJson.choices?.[0]?.message?.content ?? '',
-            inputTokens: groqJson.usage?.prompt_tokens ?? 0,
-            outputTokens: groqJson.usage?.completion_tokens ?? 0,
-            estimatedCostUsd: 0,
-          };
+            maxTokens,
+            systemPrompt: req.systemPrompt,
+            userPrompt: req.userPrompt,
+            jsonMode: req.jsonMode,
+          });
+        } catch {
+          // surface original Gemini error below
         }
       }
       throw new Error(`Gemini API error (${res.status}): ${errBody.slice(0, 300)}`);
     }
+
     const json = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      candidates?: Array<{
+        finishReason?: string;
+        content?: { parts?: Array<{ text?: string }> };
+      }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
     };
     const text = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') || '';
@@ -161,6 +228,7 @@ export async function runCostOptimizedCompletion(
       inputTokens,
       outputTokens,
       estimatedCostUsd: 0, // Free tier on Google AI Studio
+      finishReason: json.candidates?.[0]?.finishReason,
     };
   }
 
@@ -172,38 +240,14 @@ export async function runCostOptimizedCompletion(
       );
     }
 
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: maxTokens,
-        temperature: 0.2,
-        messages: [
-          { role: 'system', content: req.systemPrompt },
-          { role: 'user', content: req.userPrompt },
-        ],
-      }),
-    });
-    if (!res.ok) {
-      const errBody = redactSecretsInText(await res.text(), [apiKey]);
-      throw new Error(`Groq API error (${res.status}): ${errBody.slice(0, 300)}`);
-    }
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    return {
-      provider: 'groq',
+    return callGroqChatCompletion({
+      apiKey,
       model,
-      text: json.choices?.[0]?.message?.content ?? '',
-      inputTokens: json.usage?.prompt_tokens ?? 0,
-      outputTokens: json.usage?.completion_tokens ?? 0,
-      estimatedCostUsd: 0, // Free tier on Groq
-    };
+      maxTokens,
+      systemPrompt: req.systemPrompt,
+      userPrompt: req.userPrompt,
+      jsonMode: req.jsonMode,
+    });
   }
 
   // Anthropic with prompt caching enabled to reduce repeated context cost by up to 90%
@@ -222,6 +266,7 @@ export async function runCostOptimizedCompletion(
       'anthropic-version': '2023-06-01',
       'anthropic-beta': 'prompt-caching-2024-07-31',
     },
+    signal: aiTimeoutSignal(),
     body: JSON.stringify({
       model,
       max_tokens: maxTokens,
@@ -240,6 +285,7 @@ export async function runCostOptimizedCompletion(
     throw new Error(`Anthropic API error (${res.status}): ${errBody.slice(0, 300)}`);
   }
   const json = (await res.json()) as {
+    stop_reason?: string;
     content?: Array<{ text?: string }>;
     usage?: { input_tokens?: number; output_tokens?: number };
   };
@@ -255,6 +301,7 @@ export async function runCostOptimizedCompletion(
     inputTokens,
     outputTokens,
     estimatedCostUsd,
+    finishReason: json.stop_reason,
   };
 }
 

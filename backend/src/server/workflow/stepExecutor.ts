@@ -24,12 +24,10 @@ import {
   computeLineDiff,
   executeGithubBranchCommitAndPr,
   fetchRepoFileContent,
-  findMatchingRepoFiles,
+  hasOpenPullRequestForBranch,
   isSafeRepoPath,
-  listRepoFiles,
   mergeGithubPullRequestToDevelop,
   normalizeGithubRepoSlug,
-  selectCompactRepoTree,
   type FilePatchOp,
   type PlannedFileEdit,
   type RepoFileContent,
@@ -48,6 +46,13 @@ import {
   type DbContractRecord,
 } from '@/server/repositories/mspRepository';
 import { redactSecretsInText } from '@/server/security/secretVault';
+import {
+  detectUnsafeFullFileOverwrite,
+  extractJsonObject,
+  isDocumentationPath,
+  loadRepoContextForTicket,
+  validateImplementationArtifacts,
+} from '@/server/workflow/agentHelpers';
 
 function slugify(text: string): string {
   return text
@@ -57,24 +62,10 @@ function slugify(text: string): string {
     .slice(0, 32) || 'task';
 }
 
-function tryExtractJson(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  const firstBrace = candidate.indexOf('{');
-  const lastBrace = candidate.lastIndexOf('}');
-  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) return null;
-  try {
-    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
 function buildImplementationDiffContext(
   contracts: DbContractRecord[],
-  maxChars = 6000
-): { summary: string; filePaths: string[] } {
+  maxChars = 10000
+): { summary: string; filePaths: string[]; latestImpl?: ImplementationReport } {
   const latestImplContract = [...contracts]
     .reverse()
     .find((c) => c.contractKind === 'ImplementationReport');
@@ -91,6 +82,7 @@ function buildImplementationDiffContext(
   const sections: string[] = [
     `Branch: ${impl.branch} -> ${impl.pull_request?.base_branch || 'develop'} (SHA: ${impl.head_sha})`,
     `PR Title: ${impl.pull_request?.title || 'N/A'}`,
+    `Implementation Summary: ${impl.implementation_summary}`,
     `Tests Written: ${(impl.tests_written || []).join(', ') || 'None'}`,
     `Diff Budget: ${filePaths.length}/${impl.diff_budget?.files_limit ?? 25} files, ${totalLinesChanged}/${impl.diff_budget?.lines_limit ?? 800} lines (within_budget=${String(impl.diff_budget?.within_budget ?? true)})`,
   ];
@@ -100,7 +92,8 @@ function buildImplementationDiffContext(
     const header = `\n--- ${fc.path} (${fc.status}, +${fc.added_lines}/-${fc.removed_lines}) ---\n`;
     const remaining = maxChars - usedChars - header.length;
     if (remaining <= 120) break;
-    const preview = (fc.diff_preview || '(no diff preview)').slice(0, remaining);
+    const perFileLimit = Math.min(remaining, 3800);
+    const preview = (fc.diff_preview || '(no diff preview)').slice(0, perFileLimit);
     sections.push(header + preview);
     usedChars += header.length + preview.length;
   }
@@ -108,7 +101,30 @@ function buildImplementationDiffContext(
   return {
     summary: sections.join('\n'),
     filePaths,
+    latestImpl: impl,
   };
+}
+
+function formatRepoFilesForPrompt(
+  files: RepoFileContent[],
+  defaultLimit = 16000,
+  secondaryLimit = 8000
+): string {
+  if (files.length === 0) {
+    return 'No existing file content matched automatically; use the Repository Files list below to specify exact repo paths to create or modify.';
+  }
+  return files
+    .map((f, idx) => {
+      const isSecondary =
+        idx >= 6 && /\.(css|scss|md|txt)$/i.test(f.path);
+      const limit = isSecondary ? secondaryLimit : defaultLimit;
+      const truncated = f.content.length > limit;
+      const body = truncated
+        ? `${f.content.slice(0, limit)}\n/* ... truncated (${f.content.length - limit} more chars) ... */`
+        : f.content;
+      return `--- FILE: ${f.path} (${f.content.split('\n').length} lines) ---\n${body}\n--- END FILE: ${f.path} ---`;
+    })
+    .join('\n\n');
 }
 
 async function fetchRealGithubBranchSha(
@@ -147,6 +163,7 @@ async function runLiveAgent(params: {
   systemPrompt: string;
   userPrompt: string;
   maxOutputTokens?: number;
+  jsonMode?: boolean;
   providerOverride?: AiProviderKind | 'inherit';
   modelOverride?: string;
   apiKeyOverride?: string;
@@ -158,6 +175,7 @@ async function runLiveAgent(params: {
   outputTokens: number;
   estimatedCostUsd: number;
   durationMs: number;
+  finishReason?: string;
   error?: string;
 }> {
   const start = Date.now();
@@ -170,6 +188,7 @@ async function runLiveAgent(params: {
       systemPrompt: params.systemPrompt,
       userPrompt: params.userPrompt,
       maxOutputTokens: params.maxOutputTokens ?? 1200,
+      jsonMode: params.jsonMode,
       providerOverride: params.providerOverride,
       modelOverride: params.modelOverride,
       apiKeyOverride: params.apiKeyOverride,
@@ -223,6 +242,7 @@ export async function executeProdTicketStep(params: {
   ticketIdOrKey: string;
   actor: string;
   clarificationAnswers?: Record<string, string>;
+  onProgress?: (phase: string) => void;
 }): Promise<StepExecutionResult> {
   const okJson = (data: Record<string, unknown>): StepExecutionResult => ({ ok: true, data });
   const errorJson = (code: string, message: string, status = 400): StepExecutionResult => ({
@@ -233,6 +253,9 @@ export async function executeProdTicketStep(params: {
   });
 
   const { tenantId, ticketIdOrKey, actor } = params;
+  const reportProgress = (phase: string): void => {
+    params.onProgress?.(phase);
+  };
   const body = { clarificationAnswers: params.clarificationAnswers };
 
   try {
@@ -445,54 +468,117 @@ export async function executeProdTicketStep(params: {
       }
 
       const githubTokenConfiguredForA1 = Boolean(projectGithubToken && repoName.includes('/'));
-      const a1RepoFiles = githubTokenConfiguredForA1
-        ? await listRepoFiles(repoName, targetBranch, projectGithubToken)
-        : [];
-      const compactRepoTree = selectCompactRepoTree(a1RepoFiles, 180);
-      const keywordMatchedCandidates = findMatchingRepoFiles(
-        a1RepoFiles,
-        [ticket.title, ticket.description, ticket.expectedBehaviour, ...(ticket.relevantModules || [])]
-          .filter(Boolean)
-          .join('\n'),
-        6
-      );
+      const a1SearchHint = [
+        ticket.title,
+        ticket.description,
+        ticket.expectedBehaviour,
+        ...(ticket.relevantModules || []),
+      ]
+        .filter(Boolean)
+        .join('\n');
 
-      const aiRes = await runLiveAgent({
+      const a1Context = await loadRepoContextForTicket({
+        repoName,
+        candidateRefs: [targetBranch, protectedBranch, 'main', 'master'],
+        githubToken: githubTokenConfiguredForA1 ? projectGithubToken : '',
+        searchHintText: a1SearchHint,
+        maxFiles: 9,
+        maxTotalChars: 34_000,
+        perFileCharsCap: 4500,
+        maxTreeEntries: 200,
+        onProgress: reportProgress,
+      });
+
+      const a1RepoFiles = a1Context.repoFiles;
+      const compactRepoTree = a1Context.compactTree;
+      const keywordMatchedCandidates = a1Context.matchedPaths;
+      const a1FileContextBlock = formatRepoFilesForPrompt(a1Context.fetchedFiles, 4500, 2500);
+
+      const a1SystemPrompt = [
+        'You are Agent A1 (Requirement Analysis Agent) in an autonomous software delivery pipeline.',
+        'Inspect the Repository Files list AND the actual file contents below carefully before designing the specification.',
+        'Identify the EXACT framework, routing convention (e.g. Next.js App Router src/app/.../page.tsx vs Pages Router vs React Router vs backend API), data models, and styling pattern from package.json and existing files.',
+        `Target working branch is "${targetBranch}" ONLY (protected master branch "${protectedBranch}" is strictly forbidden).`,
+        'Respond strictly with a valid JSON object containing keys: summary (string), clarity_score (0..1 number), risk ("low"|"medium"|"high"), acceptance_criteria (array of {id,given,when,then}), affected_paths (array of {path,action,module,reason} where action is "modify" or "create"), implementation_outline (array of specific steps naming exact files/components/types), test_plan (array of strings), out_of_scope (array of strings).',
+        'CRITICAL: Every "modify" path in affected_paths MUST exist verbatim in Repository Files. Every "create" path MUST follow the repository actual folder structure and file extensions.',
+        claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
+        businessRules ? `Business Rules:\n${businessRules}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const a1UserPrompt = [
+        `Ticket: ${ticket.ticketKey}`,
+        `Title: ${ticket.title}`,
+        `Category: ${ticket.category}`,
+        `Description:\n${ticket.description}`,
+        `Expected Behaviour:\n${ticket.expectedBehaviour || 'Not specified'}`,
+        `Raw Acceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}`,
+        `Modules Hint: ${JSON.stringify(ticket.relevantModules)}`,
+        keywordMatchedCandidates.length > 0
+          ? `Top Candidate Repo Files (auto-matched from QA keywords):\n${keywordMatchedCandidates.map((p) => `- ${p}`).join('\n')}`
+          : '',
+        compactRepoTree.length > 0
+          ? `Repository Files (${repoName}@${a1Context.resolvedRef}, showing ${compactRepoTree.length}/${a1RepoFiles.length}):\n${compactRepoTree.join('\n')}`
+          : `Repository: ${repoName || project?.name || 'workspace'} (${a1Context.treeError || 'file tree unavailable — infer clean standard paths'}).`,
+        a1Context.fetchedFiles.length > 0
+          ? `Inspected Repository File Contents:\n${a1FileContextBlock}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      reportProgress(
+        a1Context.fetchedFiles.length > 0
+          ? `Agent A1 analyzing ${a1Context.fetchedFiles.length} repo files with AI...`
+          : 'Agent A1 analyzing requirements with AI...'
+      );
+      let aiRes = await runLiveAgent({
         agentId: 'A1',
         risk: ticket.risk,
         providerOverride: projectAiProvider,
         modelOverride: projectAiModel,
         apiKeyOverride: projectAiApiKey,
-        maxOutputTokens: 1400,
-        systemPrompt: [
-          'You are Agent A1 (Requirement Analysis Agent) in an autonomous software delivery pipeline.',
-          'QA engineers write tickets in plain English WITHOUT knowing file paths. Your job is to inspect the Repository Files list below and choose the EXACT real file path(s) in `affected_paths` that must be modified or created.',
-          `Target working branch is "${targetBranch}" ONLY (protected master branch "${protectedBranch}" is strictly forbidden).`,
-          'Respond strictly with a JSON object containing keys: summary (string), clarity_score (0..1 number), risk ("low"|"medium"|"high"), acceptance_criteria (array of {id,given,when,then}), affected_paths (array of {path,module,reason}), implementation_outline (array of strings), test_plan (array of strings), out_of_scope (array of strings).',
-          claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
-          businessRules ? `Business Rules:\n${businessRules}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        userPrompt: [
-          `Ticket: ${ticket.ticketKey}`,
-          `Title: ${ticket.title}`,
-          `Description: ${ticket.description}`,
-          `Expected Behaviour: ${ticket.expectedBehaviour || 'Not specified'}`,
-          `Raw Acceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}`,
-          `Modules Hint: ${JSON.stringify(ticket.relevantModules)}`,
-          keywordMatchedCandidates.length > 0
-            ? `Top Candidate Repo Files (auto-matched from QA keywords):\n${keywordMatchedCandidates.map((p) => `- ${p}`).join('\n')}`
-            : '',
-          compactRepoTree.length > 0
-            ? `Repository Files (${repoName}@${targetBranch}, showing ${compactRepoTree.length}/${a1RepoFiles.length}):\n${compactRepoTree.join('\n')}`
-            : `Repository: ${repoName || project?.name || 'workspace'} (file tree unavailable — infer clean standard paths).`,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
+        maxOutputTokens: 2400,
+        jsonMode: true,
+        systemPrompt: a1SystemPrompt,
+        userPrompt: a1UserPrompt,
       });
 
-      const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
+      let totalA1In = aiRes.inputTokens;
+      let totalA1Out = aiRes.outputTokens;
+      let totalA1Cost = aiRes.estimatedCostUsd;
+      let totalA1Ms = aiRes.durationMs;
+      let a1Turns = 1;
+
+      let extractRes = aiRes.text
+        ? extractJsonObject(aiRes.text)
+        : { ok: false as const, reason: aiRes.error || 'Empty AI response' };
+
+      if (aiRes.provider !== 'none' && !aiRes.error && !extractRes.ok) {
+        a1Turns += 1;
+        const retryRes = await runLiveAgent({
+          agentId: 'A1',
+          risk: ticket.risk,
+          providerOverride: projectAiProvider,
+          modelOverride: projectAiModel,
+          apiKeyOverride: projectAiApiKey,
+          maxOutputTokens: 2800,
+          jsonMode: true,
+          systemPrompt: a1SystemPrompt,
+          userPrompt: `${a1UserPrompt}\n\nRETRY NOTICE: Your previous response was not valid JSON (${extractRes.reason}). Output ONLY a single compact, valid JSON object with no markdown commentary.`,
+        });
+        totalA1In += retryRes.inputTokens;
+        totalA1Out += retryRes.outputTokens;
+        totalA1Cost += retryRes.estimatedCostUsd;
+        totalA1Ms += retryRes.durationMs;
+        aiRes = retryRes;
+        extractRes = retryRes.text
+          ? extractJsonObject(retryRes.text)
+          : { ok: false as const, reason: retryRes.error || 'Empty AI retry response' };
+      }
+
+      const parsed = extractRes.ok ? extractRes.data : null;
       const specVersion = contracts.filter((c) => c.contractKind === 'RequirementSpec').length + 1;
 
       const rawAcs = Array.isArray(parsed?.acceptance_criteria) && parsed.acceptance_criteria.length > 0
@@ -518,20 +604,39 @@ export async function executeProdTicketStep(params: {
             },
           ];
 
+      const existingRepoSet = new Set(a1RepoFiles);
       const parsedAffected =
         Array.isArray(parsed?.affected_paths) && parsed.affected_paths.length > 0
           ? (parsed.affected_paths as Array<Record<string, unknown>>)
               .map((a) => ({
                 path: String(a.path || '').trim().replace(/^\/+/, ''),
+                action: String(a.action || '').trim().toLowerCase(),
                 module: String(a.module || ticket.relevantModules[0] || 'core'),
                 reason: String(a.reason || 'Scoped by A1 requirement analysis'),
               }))
-              .filter((a) => Boolean(a.path) && isSafeRepoPath(a.path))
+              .filter((a) => {
+                if (!a.path || !isSafeRepoPath(a.path)) return false;
+                // If repo tree was scanned and A1 marked a nonexistent path as "modify", filter it out unless it was explicitly "create"
+                if (existingRepoSet.size > 0 && a.action === 'modify' && !existingRepoSet.has(a.path)) {
+                  return false;
+                }
+                return true;
+              })
+              .map(({ path, module, reason }) => ({ path, module, reason }))
           : [];
 
       const rawAffected =
         parsedAffected.length > 0
           ? parsedAffected
+          : a1Context.fetchedFiles.length > 0
+          ? a1Context.fetchedFiles
+              .filter((f) => !isDocumentationPath(f.path))
+              .slice(0, 5)
+              .map((f) => ({
+                path: f.path,
+                module: f.path.split('/')[0] || 'core',
+                reason: `Auto-discovered from repository context for ${ticket.ticketKey}`,
+              }))
           : keywordMatchedCandidates.length > 0
           ? keywordMatchedCandidates.slice(0, 4).map((p) => ({
               path: p,
@@ -591,24 +696,26 @@ export async function executeProdTicketStep(params: {
         stage: 'ANALYZING',
         status: safeA1Error ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
-        turnsUsed: 1,
+        turnsUsed: a1Turns,
         maxTurns: 40,
-        inputTokens: aiRes.inputTokens,
-        outputTokens: aiRes.outputTokens,
-        estimatedCostUsd: aiRes.estimatedCostUsd,
+        inputTokens: totalA1In,
+        outputTokens: totalA1Out,
+        estimatedCostUsd: Number(totalA1Cost.toFixed(4)),
         inputSummary: `${ticket.ticketKey} (${ticket.title})`,
         outputSummary: safeA1Error
           ? `AI provider fallback: ${safeA1Error.slice(0, 180)}`
           : `RequirementSpec v${specVersion} generated (${rawAffected.length} target file(s), clarity ${clarityScore}) via ${aiRes.provider}:${aiRes.model}`,
         errorMessage: safeA1Error,
         logs: [
-          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)}`,
-          `Repo Tree Scanned: ${a1RepoFiles.length} total / ${compactRepoTree.length} sent to A1`,
+          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA1Cost.toFixed(4)}`,
+          `Repo Tree Scanned: ${a1RepoFiles.length} total / ${compactRepoTree.length} sent to A1 (ref: ${a1Context.resolvedRef || targetBranch})`,
+          `Inspected Files (${a1Context.fetchedFiles.length}): ${a1Context.fetchedFiles.map((f) => f.path).join(', ') || 'none'}`,
+          ...(a1Context.treeError ? [`Repo Tree Note: ${redactSecretsInText(a1Context.treeError, knownSecrets)}`] : []),
           `Discovered Target Paths: ${rawAffected.map((a) => a.path).join(', ')}`,
-          `Tokens: ${aiRes.inputTokens} in / ${aiRes.outputTokens} out · Duration: ${aiRes.durationMs}ms`,
+          `Tokens: ${totalA1In} in / ${totalA1Out} out · Duration: ${totalA1Ms}ms`,
           ...(safeA1Error ? [`Warning: ${safeA1Error}`] : ['Validated RequirementSpec JSONB stored in PostgreSQL']),
         ],
-        durationMs: aiRes.durationMs,
+        durationMs: totalA1Ms,
       });
 
       await storeValidatedContract(tenantId, ticket.id, {
@@ -673,7 +780,7 @@ export async function executeProdTicketStep(params: {
       });
     }
 
-    // 7. DEVELOPING -> Run REAL A2 Development (read files -> edit -> NEW GitHub branch, commit & PR targeting project workingBranch) -> CI
+    // 7. DEVELOPING -> Run REAL A2 Development (read files + imports -> patch/create -> self-repair -> NEW GitHub branch, commit & PR targeting workingBranch) -> CI
     if (ticket.state === 'DEVELOPING') {
       const requestedBranch = ticket.branch || `ai/${ticket.ticketKey}-${slugify(ticket.title)}`;
       const implVersion = contracts.filter((c) => c.contractKind === 'ImplementationReport').length + 1;
@@ -681,8 +788,20 @@ export async function executeProdTicketStep(params: {
       const latestSpec = latestSpecContract?.payload as RequirementSpec | undefined;
 
       const githubTokenConfigured = Boolean(projectGithubToken && repoName.includes('/'));
+      const aiActive = getActiveAiProvider(projectAiProvider) !== 'none';
+      const isDocTask = ticket.category === 'Documentation task';
 
-      // 7a. Inspect real repository tree on `targetBranch` and fetch candidate target file(s)
+      const hasPriorOpenPr =
+        githubTokenConfigured && implVersion > 1
+          ? await hasOpenPullRequestForBranch(
+              repoName,
+              requestedBranch,
+              targetBranch,
+              projectGithubToken
+            )
+          : false;
+
+      // 7a. Inspect real repository tree (using active PR branch on retry, else targetBranch with fallback) and fetch candidate files + local imports
       const a1PriorityPaths = (latestSpec?.affected || [])
         .map((a) => a.path)
         .filter((p) => Boolean(p) && isSafeRepoPath(p));
@@ -696,16 +815,32 @@ export async function executeProdTicketStep(params: {
         .filter(Boolean)
         .join('\n');
 
-      const repoFiles = githubTokenConfigured
-        ? await listRepoFiles(repoName, targetBranch, projectGithubToken)
-        : [];
-      const compactA2Tree = selectCompactRepoTree(repoFiles, 120);
-      const matchedPaths = findMatchingRepoFiles(repoFiles, searchHintText, 4, a1PriorityPaths);
-      const fetchedFiles: RepoFileContent[] = [];
-      for (const p of matchedPaths) {
-        const fc = await fetchRepoFileContent(repoName, p, targetBranch, projectGithubToken);
-        if (fc) fetchedFiles.push(fc);
-      }
+      const candidateRefs = [
+        ...(hasPriorOpenPr ? [requestedBranch] : []),
+        targetBranch,
+        protectedBranch,
+        'main',
+        'master',
+      ];
+      reportProgress('Agent A2 preparing code & file context...');
+      const a2Context = await loadRepoContextForTicket({
+        repoName,
+        candidateRefs,
+        githubToken: githubTokenConfigured ? projectGithubToken : '',
+        searchHintText,
+        priorityPaths: a1PriorityPaths,
+        maxFiles: 14,
+        maxTotalChars: 75_000,
+        perFileCharsCap: 16_000,
+        maxTreeEntries: 240,
+        onProgress: reportProgress,
+      });
+
+      const repoFiles = a2Context.repoFiles;
+      const compactA2Tree = a2Context.compactTree;
+      const matchedPaths = a2Context.matchedPaths;
+      const contextFiles: RepoFileContent[] = [...a2Context.fetchedFiles];
+      const readRef = a2Context.resolvedRef || targetBranch;
 
       // Include previous review/test remediation feedback if this is a retry loop
       const latestReview = [...contracts]
@@ -730,138 +865,252 @@ export async function executeProdTicketStep(params: {
         );
       }
 
-      const fileContextBlock =
-        fetchedFiles.length > 0
-          ? fetchedFiles
-              .map(
-                (f) =>
-                  `--- FILE: ${f.path} (${f.content.split('\n').length} lines) ---\n${f.content.slice(0, 16000)}\n--- END FILE: ${f.path} ---`
-              )
-              .join('\n\n')
-          : 'No existing file content matched automatically; use the Repository Files list below to specify exact repo paths to create or modify.';
+      const a2SystemPrompt = [
+        `You are Agent A2 (Senior Development Agent). Target branch is "${targetBranch}" ONLY (never "${protectedBranch}"/master/main).`,
+        'Return strictly a single valid JSON object with keys:',
+        '{ "implementation_summary": string, "requested_files"?: string[], "edits": [{ "path": string, "action": "modify"|"create", "patches"?: [{ "search": string, "replace": string }], "content"?: string, "summary": string }], "tests_written": string[] }.',
+        'CRITICAL IMPLEMENTATION RULES:',
+        '- You MUST implement the complete feature or fix in actual repository source code files (pages, components, routes, types, data, styles).',
+        '- NEVER emit docs/ai-changes/*.md or documentation-only edits unless the ticket category itself is "Documentation task".',
+        '- For existing files ("action": "modify"): ALWAYS prefer "patches": [{ "search": "<exact verbatim lines from Matched Repo Files>", "replace": "<updated lines>" }] so untouched code stays intact and output never truncates.',
+        '- Never use placeholder comments like "// ... existing code" or truncated snippets inside "content".',
+        '- For brand-new files ("action": "create"): provide the complete, production-ready file text in "content", matching the repo framework, TypeScript types, Next.js config (e.g., generateStaticParams for dynamic routes when output="export"), and existing CSS/theme classes.',
+        '- If you need to read another existing file from Repository File Tree Reference before editing, add its exact path to "requested_files".',
+        claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
+        businessRules ? `Business Rules:\n${businessRules}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
-      const aiRes = await runLiveAgent({
-        agentId: 'A2',
-        risk: ticket.risk,
-        providerOverride: projectAiProvider,
-        modelOverride: projectAiModel,
-        apiKeyOverride: projectAiApiKey,
-        maxOutputTokens: 3200,
-        systemPrompt: [
-          `You are Agent A2 (Development Agent). Target branch is "${targetBranch}" ONLY (never "${protectedBranch}"/master/main).`,
-          'Return strictly valid JSON with keys:',
-          '{ "implementation_summary": string, "edits": [{ "path": string, "action": "modify"|"create", "patches"?: [{ "search": string, "replace": string }], "content"?: string, "summary": string }], "tests_written": string[] }.',
-          'IMPORTANT (Accuracy & Cost Optimization):',
-          '- For existing files ("action": "modify"), PREFER "patches": [{ "search": "<exact verbatim lines from the file>", "replace": "<updated lines>" }] so large files are NEVER truncated and untouched logic stays intact.',
-          '- For brand-new files ("action": "create"), provide full file text in "content".',
-          '- Make minimal, accurate edits that strictly fulfill the QA ticket and Acceptance Criteria.',
-          claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
-          businessRules ? `Business Rules:\n${businessRules}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        userPrompt: [
+      const buildA2UserPrompt = (retryFeedback?: string) =>
+        [
           `Ticket: ${ticket.ticketKey}`,
           `Title: ${ticket.title}`,
-          `Description: ${ticket.description}`,
-          `Expected Behaviour: ${ticket.expectedBehaviour || 'N/A'}`,
+          `Category: ${ticket.category}`,
+          `Description:\n${ticket.description}`,
+          `Expected Behaviour:\n${ticket.expectedBehaviour || 'N/A'}`,
           latestSpec ? `RequirementSpec Summary: ${latestSpec.summary}` : '',
+          latestSpec?.affected?.length
+            ? `A1 Planned Affected Paths:\n${latestSpec.affected.map((a) => `- ${a.path} (${a.module}): ${a.reason}`).join('\n')}`
+            : '',
+          latestSpec?.implementation_outline?.length
+            ? `A1 Implementation Outline:\n${latestSpec.implementation_outline.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
+            : '',
           latestSpec?.acceptance_criteria?.length
             ? `Acceptance Criteria:\n${latestSpec.acceptance_criteria.map((ac) => `- ${ac.id}: GIVEN ${ac.given} WHEN ${ac.when} THEN ${ac.then}`).join('\n')}`
             : '',
           remediationNotes.length > 0
             ? `Remediation Feedback from Previous Loop (MUST FIX):\n${remediationNotes.join('\n')}`
             : '',
+          retryFeedback
+            ? `SELF-REPAIR FEEDBACK (FIX IN THIS RESPONSE):\n${retryFeedback}`
+            : '',
           `Feature Branch: ${requestedBranch} -> Target Branch: ${targetBranch} (Protected Master: ${protectedBranch})`,
-          `Repository: ${repoName}`,
-          `Matched Repo Files:\n${fileContextBlock}`,
+          `Repository: ${repoName} (inspected ref: ${readRef})`,
+          `Matched Repo Files:\n${formatRepoFilesForPrompt(contextFiles, 16000, 9000)}`,
           compactA2Tree.length > 0
-            ? `Repository File Tree Reference (${compactA2Tree.length} files):\n${compactA2Tree.join('\n')}`
+            ? `Repository File Tree Reference (${compactA2Tree.length}/${repoFiles.length} files):\n${compactA2Tree.join('\n')}`
+            : a2Context.treeError
+            ? `Repository Tree Warning: ${redactSecretsInText(a2Context.treeError, knownSecrets)}`
             : '',
         ]
           .filter(Boolean)
-          .join('\n\n'),
-      });
+          .join('\n\n');
 
-      const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
-      const plannedEdits: PlannedFileEdit[] = [];
-      const editModeNotes: string[] = [];
+      let totalA2In = 0;
+      let totalA2Out = 0;
+      let totalA2Cost = 0;
+      let totalA2Ms = 0;
+      let a2Turns = 0;
+      let lastAiRes: Awaited<ReturnType<typeof runLiveAgent>> | null = null;
+      let parsed: Record<string, unknown> | null = null;
+      let plannedEdits: PlannedFileEdit[] = [];
+      let editModeNotes: string[] = [];
+      let retryFeedback = '';
+      const maxAttempts = aiActive ? 2 : 1;
 
-      // 7b. Apply AI-generated targeted patches (preferred) or full-file content edits
-      if (Array.isArray(parsed?.edits) && parsed.edits.length > 0) {
-        for (const rawEdit of parsed.edits as Array<Record<string, unknown>>) {
-          const editPath = String(rawEdit.path || '').trim().replace(/^\/+/, '');
-          if (!editPath || !isSafeRepoPath(editPath)) continue;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        a2Turns = attempt;
+        reportProgress(
+          attempt === 1
+            ? `Agent A2 generating code edits (${contextFiles.length} context files)...`
+            : 'Agent A2 running self-repair pass to fix JSON/patch format...'
+        );
+        const aiRes = await runLiveAgent({
+          agentId: 'A2',
+          risk: ticket.risk,
+          providerOverride: projectAiProvider,
+          modelOverride: projectAiModel,
+          apiKeyOverride: projectAiApiKey,
+          maxOutputTokens: 8192,
+          jsonMode: true,
+          systemPrompt: a2SystemPrompt,
+          userPrompt: buildA2UserPrompt(retryFeedback || undefined),
+        });
+        lastAiRes = aiRes;
+        totalA2In += aiRes.inputTokens;
+        totalA2Out += aiRes.outputTokens;
+        totalA2Cost += aiRes.estimatedCostUsd;
+        totalA2Ms += aiRes.durationMs;
 
-          const existing =
-            fetchedFiles.find((f) => f.path === editPath) ||
-            (githubTokenConfigured
-              ? await fetchRepoFileContent(repoName, editPath, targetBranch, projectGithubToken)
-              : null);
+        if (aiRes.error) {
+          retryFeedback = `AI provider error: ${redactSecretsInText(aiRes.error, knownSecrets)}`;
+          break;
+        }
 
-          const rawPatches = Array.isArray(rawEdit.patches)
-            ? (rawEdit.patches as Array<Record<string, unknown>>)
-                .filter((p) => typeof p?.search === 'string' && typeof p?.replace === 'string')
-                .map((p): FilePatchOp => ({ search: String(p.search), replace: String(p.replace) }))
-            : [];
-          const fullContent = typeof rawEdit.content === 'string' ? rawEdit.content : '';
+        const extractRes = aiRes.text
+          ? extractJsonObject(aiRes.text)
+          : { ok: false as const, reason: 'Empty response from AI provider' };
 
-          if (existing && rawPatches.length > 0) {
-            const patchRes = applyFilePatches(existing.content, rawPatches);
-            if (patchRes.ok && patchRes.content !== existing.content) {
-              plannedEdits.push({
+        if (!extractRes.ok) {
+          parsed = null;
+          plannedEdits = [];
+          const hitTokenLimit =
+            aiRes.finishReason === 'MAX_TOKENS' || aiRes.finishReason === 'length';
+          retryFeedback = hitTokenLimit
+            ? 'Previous JSON output hit the output token limit and was truncated. Keep existing-file edits as concise targeted "patches" ({search, replace}) instead of outputting full existing files, and write clean complete code for new files.'
+            : `Previous response was not valid JSON (${extractRes.reason}). Respond ONLY with a single valid JSON object.`;
+          continue;
+        }
+
+        parsed = extractRes.data;
+        const candidateEdits: PlannedFileEdit[] = [];
+        const attemptNotes: string[] = [];
+        const attemptProblems: string[] = [];
+
+        // Fetch any extra files A2 asked to inspect on attempt 1 in parallel
+        if (attempt === 1 && githubTokenConfigured && Array.isArray(parsed.requested_files)) {
+          const reqPaths = parsed.requested_files
+            .map((p) => String(p || '').trim().replace(/^\/+/, ''))
+            .filter(
+              (p) =>
+                p &&
+                isSafeRepoPath(p) &&
+                !contextFiles.some((cf) => cf.path === p)
+            )
+            .slice(0, 4);
+          if (reqPaths.length > 0) {
+            reportProgress(`Fetching ${reqPaths.length} requested repo file(s)...`);
+            const fetchedExtra = await Promise.all(
+              reqPaths.map((rp) =>
+                fetchRepoFileContent(repoName, rp, readRef, projectGithubToken)
+              )
+            );
+            for (const fc of fetchedExtra) {
+              if (fc) {
+                contextFiles.push(fc);
+                attemptNotes.push(`Fetched requested context file: ${fc.path}`);
+              }
+            }
+          }
+        }
+
+        if (Array.isArray(parsed.edits) && parsed.edits.length > 0) {
+          for (const rawEdit of parsed.edits as Array<Record<string, unknown>>) {
+            const editPath = String(rawEdit.path || '').trim().replace(/^\/+/, '');
+            if (!editPath || !isSafeRepoPath(editPath)) continue;
+
+            let existing = contextFiles.find((f) => f.path === editPath) || null;
+            if (!existing && githubTokenConfigured) {
+              existing = await fetchRepoFileContent(repoName, editPath, readRef, projectGithubToken);
+              if (existing) contextFiles.push(existing);
+            }
+
+            const rawPatches = Array.isArray(rawEdit.patches)
+              ? (rawEdit.patches as Array<Record<string, unknown>>)
+                  .filter((p) => typeof p?.search === 'string' && typeof p?.replace === 'string')
+                  .map((p): FilePatchOp => ({ search: String(p.search), replace: String(p.replace) }))
+              : [];
+            const fullContent = typeof rawEdit.content === 'string' ? rawEdit.content : '';
+
+            if (existing && rawPatches.length > 0) {
+              const patchRes = applyFilePatches(existing.content, rawPatches);
+              if (patchRes.ok && patchRes.content !== existing.content) {
+                candidateEdits.push({
+                  path: editPath,
+                  action: 'modify',
+                  oldContent: existing.content,
+                  newContent: patchRes.content,
+                  summary: String(rawEdit.summary || ticket.title),
+                });
+                attemptNotes.push(`${editPath}: patch-mode (${patchRes.appliedCount} patch(es) applied)`);
+                continue;
+              }
+              if (patchRes.failedPatches.length > 0 && !fullContent.trim()) {
+                attemptProblems.push(
+                  `Patch failed on "${editPath}": ${patchRes.failedPatches.join('; ')}. Copy exact verbatim lines from Matched Repo Files.`
+                );
+                continue;
+              }
+            }
+
+            if (fullContent.trim()) {
+              if (existing) {
+                const unsafeReason = detectUnsafeFullFileOverwrite(existing.content, fullContent);
+                if (unsafeReason) {
+                  attemptProblems.push(`Rejected unsafe overwrite on "${editPath}": ${unsafeReason}. Use targeted "patches" instead.`);
+                  continue;
+                }
+              }
+              candidateEdits.push({
                 path: editPath,
-                action: 'modify',
-                oldContent: existing.content,
-                newContent: patchRes.content,
+                action: existing ? 'modify' : 'create',
+                oldContent: existing?.content || '',
+                newContent: fullContent,
                 summary: String(rawEdit.summary || ticket.title),
               });
-              editModeNotes.push(`${editPath}: patch-mode (${patchRes.appliedCount} patch(es) applied)`);
-              continue;
-            }
-            if (patchRes.failedPatches.length > 0) {
-              editModeNotes.push(
-                `${editPath}: patch fallback (${patchRes.failedPatches.join('; ').slice(0, 120)})`
-              );
+              attemptNotes.push(`${editPath}: ${existing ? 'full-file modify' : 'create'}`);
             }
           }
+        }
 
-          if (fullContent.trim()) {
-            plannedEdits.push({
-              path: editPath,
-              action: existing ? 'modify' : 'create',
-              oldContent: existing?.content || '',
-              newContent: fullContent,
-              summary: String(rawEdit.summary || ticket.title),
-            });
-            editModeNotes.push(`${editPath}: ${existing ? 'full-file modify' : 'create'}`);
-          }
+        const codeEdits = candidateEdits.filter((e) => !isDocumentationPath(e.path));
+        if (aiActive && !isDocTask && codeEdits.length === 0) {
+          attemptProblems.push(
+            candidateEdits.length > 0
+              ? 'Only documentation (.md) edits were produced. You MUST implement the requested feature/fix directly in repository source code files.'
+              : 'No valid file edits were produced in "edits". Provide concrete patches or new files implementing the ticket.'
+          );
+        }
+
+        plannedEdits = aiActive && !isDocTask ? codeEdits : candidateEdits;
+        editModeNotes = attemptNotes;
+
+        if (plannedEdits.length > 0 && attemptProblems.length === 0) {
+          break;
+        }
+
+        if (attempt < maxAttempts && attemptProblems.length > 0) {
+          retryFeedback = attemptProblems.join('\n');
+          continue;
         }
       }
 
-      // 7c. Deterministic fallback when AI is unavailable/geo-blocked or returned no edits
-      if (plannedEdits.length === 0 && fetchedFiles.length > 0) {
+      const aiRes = lastAiRes!;
+
+      // 7c. Deterministic comment fallback ONLY when AI provider is 'none' (offline $0.00 mode)
+      if (!aiActive && plannedEdits.length === 0 && contextFiles.length > 0) {
         const deterministic = buildDeterministicCommentEdit(
           `${ticket.title}\n${ticket.description}\n${ticket.expectedBehaviour || ''}`,
-          fetchedFiles[0]
+          contextFiles[0]
         );
         if (deterministic) {
           plannedEdits.push(deterministic);
-          editModeNotes.push(`${fetchedFiles[0].path}: deterministic-fallback`);
+          editModeNotes.push(`${contextFiles[0].path}: deterministic-fallback`);
         }
       }
 
-      // 7d. Structured implementation & delivery artifact fallback so A2 ALWAYS generates reviewable code & PR artifacts
       const formattedAcceptanceCriteria =
         latestSpec?.acceptance_criteria?.map(
           (ac) => `${ac.id}: GIVEN ${ac.given}, WHEN ${ac.when}, THEN ${ac.then}`
         ) ?? ticket.rawAcceptanceCriteria;
 
-      if (plannedEdits.length === 0) {
+      // 7d. Offline deterministic delivery record fallback ONLY in AI_PROVIDER=none mode (or explicit Documentation task)
+      if (plannedEdits.length === 0 && (!aiActive || isDocTask)) {
         const safeSlug = slugify(ticket.title);
         const modPath = `docs/ai-changes/${ticket.ticketKey}.md`;
         const existingNote = githubTokenConfigured
-          ? await fetchRepoFileContent(repoName, modPath, targetBranch, projectGithubToken)
+          ? await fetchRepoFileContent(repoName, modPath, readRef, projectGithubToken)
           : null;
 
         const safeNoteAiErr = aiRes.error
@@ -903,7 +1152,83 @@ export async function executeProdTicketStep(params: {
         });
       }
 
+      // Guardrail: when real AI is active for a non-documentation ticket, NEVER pretend a doc-only/empty edit succeeded
+      const hasValidCodeChanges = isDocTask
+        ? plannedEdits.length > 0
+        : plannedEdits.some((e) => !isDocumentationPath(e.path));
+
+      if (aiActive && !hasValidCodeChanges) {
+        const failureDetail = redactSecretsInText(
+          retryFeedback ||
+            aiRes.error ||
+            'Agent A2 did not produce valid source code edits after retry.',
+          knownSecrets
+        );
+        const run = await recordAgentRun(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A2',
+          stage: 'DEVELOPING',
+          status: 'Failed',
+          model: `${aiRes.provider}:${aiRes.model}`,
+          turnsUsed: a2Turns,
+          maxTurns: 120,
+          inputTokens: totalA2In,
+          outputTokens: totalA2Out,
+          estimatedCostUsd: Number(totalA2Cost.toFixed(4)),
+          inputSummary: `Spec for ${ticket.ticketKey} on branch ${requestedBranch} -> ${targetBranch}`,
+          outputSummary: `A2 failed to generate code implementation: ${failureDetail.slice(0, 180)}`,
+          errorMessage: failureDetail,
+          logs: [
+            `Branch: ${requestedBranch} -> ${targetBranch} (ref inspected: ${readRef})`,
+            `Inspected context files: ${contextFiles.map((f) => f.path).join(', ') || 'none'}`,
+            ...(editModeNotes.length > 0 ? [`Edit Modes: ${editModeNotes.join(' | ')}`] : []),
+            `Failure Detail: ${failureDetail}`,
+            `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA2Cost.toFixed(4)} · ${totalA2In}/${totalA2Out} tokens · ${totalA2Ms}ms`,
+          ],
+          durationMs: totalA2Ms,
+        });
+
+        await updateTicketExecutionFields(tenantId, ticket.id, {
+          escalationSummary: `A2 could not generate valid code changes: ${failureDetail}`,
+        });
+        await logActivityEvent(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A2',
+          level: 'ERROR',
+          summary: `${ticket.ticketKey}: A2 refused doc-only/empty fallback and escalated (${failureDetail.slice(0, 180)})`,
+        });
+        await createApprovalRecord(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          ticketTitle: ticket.title,
+          approvalType: 'Escalation decision',
+          risk: ticket.risk,
+          requestingAgent: 'A2',
+          reason: `A2 could not produce valid code edits for ${ticket.ticketKey}: ${failureDetail.slice(0, 260)}`,
+          artifacts: [`RequirementSpec v${latestSpec?.version ?? 1}`],
+        });
+        const esc = await transitionTicketState(tenantId, ticket.id, {
+          toState: 'ESCALATED',
+          reason: `A2 failed to produce valid code edits: ${failureDetail.slice(0, 220)}`,
+          actor: 'A2',
+          agentId: null,
+        });
+        if (!esc.ok) return errorJson(esc.code, esc.message, esc.status);
+        return okJson({
+          ticket: esc.ticket,
+          agentRun: run,
+          message: `A2 failed to generate valid code changes and escalated ${ticket.ticketKey} (no fake docs-only commit pushed).`,
+        });
+      }
+
       // 7e. Execute REAL GitHub NEW feature branch creation, file commit(s), and Pull Request targeting `targetBranch` with full Title & Description
+      if (githubTokenConfigured && plannedEdits.length > 0) {
+        reportProgress(
+          `Committing ${plannedEdits.length} file edit(s) & opening PR to ${targetBranch}...`
+        );
+      }
       const ghExec =
         githubTokenConfigured && plannedEdits.length > 0
           ? await executeGithubBranchCommitAndPr({
@@ -921,6 +1246,76 @@ export async function executeProdTicketStep(params: {
               edits: plannedEdits,
             })
           : null;
+
+      if (ghExec && (!ghExec.ok || (aiActive && ghExec.filesCommitted.length === 0))) {
+        const ghErr = redactSecretsInText(
+          ghExec.error || 'GitHub execution committed 0 files.',
+          knownSecrets
+        );
+        const run = await recordAgentRun(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A2',
+          stage: 'DEVELOPING',
+          status: 'Failed',
+          model: `${aiRes.provider}:${aiRes.model}`,
+          turnsUsed: a2Turns,
+          maxTurns: 120,
+          inputTokens: totalA2In,
+          outputTokens: totalA2Out,
+          estimatedCostUsd: Number(totalA2Cost.toFixed(4)),
+          inputSummary: `Spec for ${ticket.ticketKey} on branch ${requestedBranch} -> ${targetBranch}`,
+          outputSummary: `GitHub execution failed: ${ghErr.slice(0, 180)}`,
+          errorMessage: ghErr,
+          logs: [
+            `Branch: ${requestedBranch} -> ${targetBranch} (protected master: ${protectedBranch})`,
+            ...(editModeNotes.length > 0 ? [`Edit Modes: ${editModeNotes.join(' | ')}`] : []),
+            ...ghExec.logs.map((l) => redactSecretsInText(l, knownSecrets)),
+            `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA2Cost.toFixed(4)} · ${totalA2In}/${totalA2Out} tokens`,
+          ],
+          durationMs: totalA2Ms,
+        });
+
+        await updateTicketExecutionFields(tenantId, ticket.id, {
+          escalationSummary: `GitHub execution failed: ${ghErr}`,
+        });
+        await logActivityEvent(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A2',
+          level: 'ERROR',
+          summary: `${ticket.ticketKey}: GitHub branch/commit failed (${ghErr.slice(0, 180)})`,
+        });
+        await createApprovalRecord(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          ticketTitle: ticket.title,
+          approvalType: 'Escalation decision',
+          risk: ticket.risk,
+          requestingAgent: 'A2',
+          reason: `GitHub execution failed for ${ticket.ticketKey}: ${ghErr.slice(0, 260)}`,
+          artifacts: ['GitHub Branch/Commit Failure'],
+        });
+        const esc = await transitionTicketState(tenantId, ticket.id, {
+          toState: 'ESCALATED',
+          reason: `GitHub branch/commit failed: ${ghErr.slice(0, 220)}`,
+          actor: 'A2',
+          agentId: null,
+        });
+        if (!esc.ok) return errorJson(esc.code, esc.message, esc.status);
+        return okJson({
+          ticket: esc.ticket,
+          agentRun: run,
+          github: {
+            ok: ghExec.ok,
+            branch: ghExec.branch,
+            headSha: ghExec.headSha,
+            filesCommitted: [],
+            error: ghErr,
+          },
+          message: `GitHub execution failed for ${ticket.ticketKey}: ${ghErr}`,
+        });
+      }
 
       const finalBranch = ghExec?.branch || requestedBranch;
       const realSha =
@@ -949,23 +1344,6 @@ export async function executeProdTicketStep(params: {
                 added_lines: diff.added,
                 removed_lines: diff.removed,
                 diff_preview: diff.preview,
-              };
-            })
-          : Array.isArray(parsed?.files) && parsed.files.length > 0
-          ? (parsed.files as Array<Record<string, unknown>>).map((f) => {
-              const preview = String(f.diff_preview || '');
-              const lines = preview.split('\n');
-              const added = lines.filter((l) => l.startsWith('+')).length;
-              const removed = lines.filter((l) => l.startsWith('-')).length;
-              return {
-                path: String(f.path || 'src/index.ts'),
-                status: (f.status === 'added' || f.status === 'deleted' ? f.status : 'modified') as
-                  | 'added'
-                  | 'modified'
-                  | 'deleted',
-                added_lines: added,
-                removed_lines: removed,
-                diff_preview: preview || `// Changes planned for ${ticket.ticketKey}`,
               };
             })
           : [];
@@ -1047,39 +1425,36 @@ export async function executeProdTicketStep(params: {
       };
 
       const committedToGithub = Boolean(ghExec?.ok && ghExec.filesCommitted.length > 0);
-      const safeGhError = ghExec?.error ? redactSecretsInText(ghExec.error, knownSecrets) : null;
       const safeA2AiError = aiRes.error ? redactSecretsInText(aiRes.error, knownSecrets) : null;
       const run = await recordAgentRun(tenantId, {
         ticketId: ticket.id,
         ticketKey: ticket.ticketKey,
         agentId: 'A2',
         stage: 'DEVELOPING',
-        status: committedToGithub ? 'Completed' : safeA2AiError || safeGhError ? 'Failed' : 'Completed',
+        status: committedToGithub ? 'Completed' : safeA2AiError ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
-        turnsUsed: 1,
+        turnsUsed: a2Turns,
         maxTurns: 120,
-        inputTokens: aiRes.inputTokens,
-        outputTokens: aiRes.outputTokens,
-        estimatedCostUsd: aiRes.estimatedCostUsd,
+        inputTokens: totalA2In,
+        outputTokens: totalA2Out,
+        estimatedCostUsd: Number(totalA2Cost.toFixed(4)),
         inputSummary: `Spec for ${ticket.ticketKey} on branch ${finalBranch} -> ${targetBranch}`,
         outputSummary: committedToGithub
           ? `Committed ${ghExec!.filesCommitted.map((f) => f.path).join(', ')} (${realSha.slice(0, 12)})${ghExec!.prNumber ? ` · PR #${ghExec!.prNumber} -> ${targetBranch}` : ''}`
-          : safeGhError
-          ? `GitHub execution error: ${safeGhError.slice(0, 180)}`
           : safeA2AiError
           ? `A2 provider warning: ${safeA2AiError.slice(0, 180)}`
           : `ImplementationReport v${implVersion} recorded on SHA ${realSha.slice(0, 12)} -> ${targetBranch}`,
-        errorMessage: safeGhError ?? (committedToGithub ? null : safeA2AiError),
+        errorMessage: committedToGithub ? null : safeA2AiError,
         logs: [
-          `Branch: ${finalBranch} -> ${targetBranch} (protected master: ${protectedBranch})`,
+          `Branch: ${finalBranch} -> ${targetBranch} (protected master: ${protectedBranch}, ref inspected: ${readRef})`,
           `Commit SHA: ${realSha}`,
-          `Matched files: ${matchedPaths.length > 0 ? matchedPaths.join(', ') : 'none'}`,
+          `Inspected Context Files (${contextFiles.length}): ${contextFiles.map((f) => f.path).join(', ') || 'none'}`,
           ...(editModeNotes.length > 0 ? [`Edit Modes: ${editModeNotes.join(' | ')}`] : []),
           ...(ghExec?.logs || []).map((l) => redactSecretsInText(l, knownSecrets)),
           ...(safeA2AiError ? [`AI Provider Note: ${safeA2AiError.slice(0, 200)}`] : []),
-          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)} · ${aiRes.inputTokens}/${aiRes.outputTokens} tokens`,
+          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA2Cost.toFixed(4)} · ${totalA2In}/${totalA2Out} tokens · ${totalA2Ms}ms`,
         ],
-        durationMs: aiRes.durationMs,
+        durationMs: totalA2Ms,
       });
 
       await updateTicketExecutionFields(tenantId, ticket.id, {
@@ -1125,6 +1500,7 @@ export async function executeProdTicketStep(params: {
 
     // 8. CI -> TESTING
     if (ticket.state === 'CI') {
+      reportProgress('Running CI validation checks...');
       const tr = await transitionTicketState(tenantId, ticket.id, {
         toState: 'TESTING',
         reason: `CI checks passed on ${ticket.headSha || 'HEAD'}; launching A3 Independent Testing.`,
@@ -1138,44 +1514,126 @@ export async function executeProdTicketStep(params: {
       });
     }
 
-    // 9. TESTING -> Run REAL A3 Verification against actual code diff & A1 acceptance criteria -> IN_REVIEW
+    // 9. TESTING -> Run REAL A3 Verification against actual code diff, committed files & A1 acceptance criteria -> IN_REVIEW
     if (ticket.state === 'TESTING') {
       const headSha = ticket.headSha || crypto.createHash('sha1').update(ticket.id).digest('hex').slice(0, 10);
       const iteration = contracts.filter((c) => c.contractKind === 'TestReport').length + 1;
       const latestSpecContract = [...contracts].reverse().find((c) => c.contractKind === 'RequirementSpec');
       const latestSpec = latestSpecContract?.payload as RequirementSpec | undefined;
       const acList = latestSpec?.acceptance_criteria ?? [];
-      const diffCtx = buildImplementationDiffContext(contracts, 5000);
+      const diffCtx = buildImplementationDiffContext(contracts, 10000);
+      const aiActive = getActiveAiProvider(projectAiProvider) !== 'none';
+      const githubTokenConfigured = Boolean(projectGithubToken && repoName.includes('/'));
 
-      const aiRes = await runLiveAgent({
+      let branchFiles: RepoFileContent[] = [];
+      if (githubTokenConfigured && ticket.branch) {
+        const snapshotPaths = diffCtx.filePaths.filter((p) => !isDocumentationPath(p)).slice(0, 4);
+        if (snapshotPaths.length > 0) {
+          reportProgress(`Agent A3 inspecting ${snapshotPaths.length} committed branch file(s)...`);
+          const fetched = await Promise.all(
+            snapshotPaths.map((fp) =>
+              fetchRepoFileContent(repoName, fp, ticket.branch!, projectGithubToken)
+            )
+          );
+          branchFiles = fetched.filter((fc): fc is RepoFileContent => Boolean(fc));
+        }
+      }
+
+      const artifactCheck = validateImplementationArtifacts({
+        filesChanged: diffCtx.latestImpl?.files_changed || [],
+        ticketCategory: ticket.category,
+        aiActive,
+        fileContents: branchFiles.map((f) => ({ path: f.path, content: f.content })),
+      });
+
+      const a3SystemPrompt = [
+        'You are Agent A3 (Independent Testing Agent). Inspect the actual code diff and changed files below against the QA ticket and Acceptance Criteria.',
+        'Respond strictly with a single valid JSON object: { "verdict": "PASS"|"FAIL", "regression_check": string, "missing_tests": string[], "failures": [{ "test": string, "error": string, "file": string, "likely_cause": string, "suggested_fix": string }] }.',
+        'Return verdict="FAIL" if the implementation only contains documentation/markdown for a code ticket, misses a required acceptance criterion, has syntax/type bugs, or leaves placeholders/broken routes.',
+        testingGuide ? `Testing Guide:\n${testingGuide}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const a3UserPrompt = [
+        `Ticket: ${ticket.ticketKey}`,
+        `Title: ${ticket.title}`,
+        `Category: ${ticket.category}`,
+        `Description:\n${ticket.description}`,
+        `Expected Behaviour:\n${ticket.expectedBehaviour || 'N/A'}`,
+        acList.length > 0
+          ? `Acceptance Criteria:\n${acList.map((ac) => `- ${ac.id}: GIVEN ${ac.given} WHEN ${ac.when} THEN ${ac.then}`).join('\n')}`
+          : `Raw Acceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}`,
+        `Head SHA: ${headSha}`,
+        `Actual Implementation Diff:\n${diffCtx.summary}`,
+        branchFiles.length > 0
+          ? `Committed Branch File Snapshots (${ticket.branch}):\n${formatRepoFilesForPrompt(branchFiles, 8000, 4000)}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      reportProgress('Agent A3 verifying code diff & acceptance criteria...');
+      let aiRes = await runLiveAgent({
         agentId: 'A3',
         risk: ticket.risk,
         providerOverride: projectAiProvider,
         modelOverride: projectAiModel,
         apiKeyOverride: projectAiApiKey,
-        maxOutputTokens: 1200,
-        systemPrompt: [
-          'You are Agent A3 (Independent Testing Agent). Inspect the actual code diff below against the QA ticket and Acceptance Criteria.',
-          'Respond strictly with a JSON object: { "verdict": "PASS"|"FAIL", "regression_check": string, "missing_tests": string[], "failures": [{ "test": string, "error": string, "file": string, "likely_cause": string, "suggested_fix": string }] }.',
-          'Only return verdict="FAIL" if the actual code diff breaks functionality, misses a required acceptance criterion, or introduces a clear bug.',
-          testingGuide ? `Testing Guide:\n${testingGuide}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        userPrompt: [
-          `Ticket: ${ticket.ticketKey}`,
-          `Title: ${ticket.title}`,
-          `Description: ${ticket.description}`,
-          acList.length > 0
-            ? `Acceptance Criteria:\n${acList.map((ac) => `- ${ac.id}: GIVEN ${ac.given} WHEN ${ac.when} THEN ${ac.then}`).join('\n')}`
-            : `Raw Acceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}`,
-          `Head SHA: ${headSha}`,
-          `Actual Implementation Diff:\n${diffCtx.summary}`,
-        ].join('\n\n'),
+        maxOutputTokens: 2000,
+        jsonMode: true,
+        systemPrompt: a3SystemPrompt,
+        userPrompt: a3UserPrompt,
       });
 
-      const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
-      const verdict = parsed?.verdict === 'FAIL' ? 'FAIL' : 'PASS';
+      let totalA3In = aiRes.inputTokens;
+      let totalA3Out = aiRes.outputTokens;
+      let totalA3Cost = aiRes.estimatedCostUsd;
+      let totalA3Ms = aiRes.durationMs;
+      let a3Turns = 1;
+
+      let extractRes = aiRes.text
+        ? extractJsonObject(aiRes.text)
+        : { ok: false as const, reason: aiRes.error || 'Empty AI response' };
+
+      if (aiActive && !aiRes.error && !extractRes.ok) {
+        a3Turns += 1;
+        const retryRes = await runLiveAgent({
+          agentId: 'A3',
+          risk: ticket.risk,
+          providerOverride: projectAiProvider,
+          modelOverride: projectAiModel,
+          apiKeyOverride: projectAiApiKey,
+          maxOutputTokens: 2000,
+          jsonMode: true,
+          systemPrompt: a3SystemPrompt,
+          userPrompt: `${a3UserPrompt}\n\nRETRY NOTICE: Previous output was invalid JSON (${extractRes.reason}). Output ONLY valid JSON.`,
+        });
+        totalA3In += retryRes.inputTokens;
+        totalA3Out += retryRes.outputTokens;
+        totalA3Cost += retryRes.estimatedCostUsd;
+        totalA3Ms += retryRes.durationMs;
+        aiRes = retryRes;
+        extractRes = retryRes.text
+          ? extractJsonObject(retryRes.text)
+          : { ok: false as const, reason: retryRes.error || 'Empty AI retry response' };
+      }
+
+      const parsed = extractRes.ok ? extractRes.data : null;
+      const aiVerdictRaw = typeof parsed?.verdict === 'string' ? parsed.verdict.toUpperCase() : '';
+      const aiInvalidOrErrored =
+        aiActive && (Boolean(aiRes.error) || !parsed || (aiVerdictRaw !== 'PASS' && aiVerdictRaw !== 'FAIL'));
+
+      const verdict: 'PASS' | 'FAIL' = !artifactCheck.valid
+        ? 'FAIL'
+        : aiActive
+        ? aiInvalidOrErrored || aiVerdictRaw === 'FAIL'
+          ? 'FAIL'
+          : 'PASS'
+        : aiVerdictRaw === 'FAIL'
+        ? 'FAIL'
+        : 'PASS';
+
       const threshold = project?.workflowSettings.coverageThreshold ?? 0.8;
 
       const parsedFailures = Array.isArray(parsed?.failures)
@@ -1189,6 +1647,30 @@ export async function executeProdTicketStep(params: {
               suggested_fix: String(f.suggested_fix || 'Align implementation with acceptance criteria').trim(),
             }))
         : [];
+
+      for (const issue of artifactCheck.issues) {
+        parsedFailures.unshift({
+          test: 'verification::code-artifact-guard',
+          error: issue,
+          file: diffCtx.filePaths[0] || 'src/',
+          likely_cause: 'A2 implementation missed required code/syntax constraints.',
+          suggested_fix: 'Modify or create valid source code files that fulfill all Acceptance Criteria.',
+        });
+      }
+
+      if (aiInvalidOrErrored && parsedFailures.length === 0) {
+        parsedFailures.push({
+          test: 'verification::ai-verdict',
+          error: redactSecretsInText(
+            aiRes.error || (extractRes.ok ? 'Invalid verdict returned by A3' : extractRes.reason),
+            knownSecrets
+          ),
+          file: diffCtx.filePaths[0] || 'src/',
+          likely_cause: 'A3 verification did not produce a valid PASS/FAIL verdict.',
+          suggested_fix: 'Re-run verification or inspect diff manually.',
+        });
+      }
+
       const parsedMissingTests = Array.isArray(parsed?.missing_tests)
         ? parsed.missing_tests.map(String).filter((s) => s.trim().length > 0).slice(0, 6)
         : [];
@@ -1209,7 +1691,7 @@ export async function executeProdTicketStep(params: {
             passed: passedUnit,
             failed: failedUnit,
             skipped: 0,
-            duration_ms: Math.max(120, aiRes.durationMs),
+            duration_ms: Math.max(120, totalA3Ms),
           },
           {
             name: 'integration',
@@ -1227,8 +1709,13 @@ export async function executeProdTicketStep(params: {
           passed: verdict === 'PASS',
         })),
         regression_check:
+          (!artifactCheck.valid ? artifactCheck.issues.join('; ') : '') ||
           (typeof parsed?.regression_check === 'string' && parsed.regression_check.trim()) ||
-          (aiRes.text && !aiRes.error ? aiRes.text.slice(0, 400) : `A3 diff-grounded verification completed on commit ${headSha}.`),
+          (aiInvalidOrErrored
+            ? `A3 verification failed: ${parsedFailures[0]?.error || 'AI error'}`
+            : aiRes.text && !aiRes.error
+            ? aiRes.text.slice(0, 400)
+            : `A3 diff-grounded verification completed on commit ${headSha}.`),
         changed_line_coverage: Math.max(threshold, 0.85),
         coverage_threshold: threshold,
         flaky: [],
@@ -1243,22 +1730,24 @@ export async function executeProdTicketStep(params: {
         ticketKey: ticket.ticketKey,
         agentId: 'A3',
         stage: 'TESTING',
-        status: safeA3Error ? 'Failed' : 'Completed',
+        status: safeA3Error || aiInvalidOrErrored ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
-        turnsUsed: 1,
+        turnsUsed: a3Turns,
         maxTurns: 80,
-        inputTokens: aiRes.inputTokens,
-        outputTokens: aiRes.outputTokens,
-        estimatedCostUsd: aiRes.estimatedCostUsd,
+        inputTokens: totalA3In,
+        outputTokens: totalA3Out,
+        estimatedCostUsd: Number(totalA3Cost.toFixed(4)),
         inputSummary: `Diff-grounded test verification on ${headSha} (${diffCtx.filePaths.length} file(s))`,
         outputSummary: `TestReport #${iteration}: ${verdict} (${diffCtx.filePaths.length} file(s) checked, ${parsedFailures.length} failure(s))`,
-        errorMessage: safeA3Error,
+        errorMessage: safeA3Error || (aiInvalidOrErrored ? parsedFailures[0]?.error || null : null),
         logs: [
           `Commit SHA: ${headSha} · Diff Files Inspected: ${diffCtx.filePaths.join(', ') || 'none'}`,
-          `Verdict: ${verdict} · Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)}`,
-          `Tokens: ${aiRes.inputTokens} in / ${aiRes.outputTokens} out · ${aiRes.durationMs}ms`,
+          `Branch Snapshots Loaded: ${branchFiles.map((f) => f.path).join(', ') || 'none'}`,
+          `Static Guard: ${artifactCheck.valid ? 'PASS' : `FAIL (${artifactCheck.issues.join('; ')})`}`,
+          `Verdict: ${verdict} · Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA3Cost.toFixed(4)}`,
+          `Tokens: ${totalA3In} in / ${totalA3Out} out · ${totalA3Ms}ms`,
         ],
-        durationMs: aiRes.durationMs,
+        durationMs: totalA3Ms,
       });
 
       await storeValidatedContract(tenantId, ticket.id, {
@@ -1301,7 +1790,7 @@ export async function executeProdTicketStep(params: {
       });
     }
 
-    // 11. IN_REVIEW -> Run REAL A4 Independent Code Review on actual PR diff -> VERIFIED
+    // 11. IN_REVIEW -> Run REAL A4 Independent Code Review on actual PR diff & branch snapshots -> VERIFIED
     if (ticket.state === 'IN_REVIEW') {
       const headSha = ticket.headSha || crypto.createHash('sha1').update(ticket.id).digest('hex').slice(0, 10);
       const iteration = contracts.filter((c) => c.contractKind === 'ReviewReport').length + 1;
@@ -1311,44 +1800,111 @@ export async function executeProdTicketStep(params: {
       const latestTest = [...contracts]
         .reverse()
         .find((c) => c.contractKind === 'TestReport')?.payload as TestReport | undefined;
-      const diffCtx = buildImplementationDiffContext(contracts, 6000);
+      const diffCtx = buildImplementationDiffContext(contracts, 10000);
+      const aiActive = getActiveAiProvider(projectAiProvider) !== 'none';
+      const githubTokenConfigured = Boolean(projectGithubToken && repoName.includes('/'));
 
-      const aiRes = await runLiveAgent({
+      let branchFiles: RepoFileContent[] = [];
+      if (githubTokenConfigured && ticket.branch) {
+        const snapshotPaths = diffCtx.filePaths.filter((p) => !isDocumentationPath(p)).slice(0, 4);
+        if (snapshotPaths.length > 0) {
+          reportProgress(`Agent A4 fetching ${snapshotPaths.length} PR file(s) for review...`);
+          const fetched = await Promise.all(
+            snapshotPaths.map((fp) =>
+              fetchRepoFileContent(repoName, fp, ticket.branch!, projectGithubToken)
+            )
+          );
+          branchFiles = fetched.filter((fc): fc is RepoFileContent => Boolean(fc));
+        }
+      }
+
+      const artifactCheck = validateImplementationArtifacts({
+        filesChanged: diffCtx.latestImpl?.files_changed || [],
+        ticketCategory: ticket.category,
+        aiActive,
+        fileContents: branchFiles.map((f) => ({ path: f.path, content: f.content })),
+      });
+
+      const a4SystemPrompt = [
+        'You are Agent A4 (Independent Read-Only Code Review Agent). Inspect the actual PR diff and changed files below for correctness, security, scope compliance, and adherence to project business rules.',
+        `Target working branch is "${targetBranch}" (protected master "${protectedBranch}" must never be targeted).`,
+        'Respond strictly with a single valid JSON object:',
+        '{ "verdict": "APPROVE"|"REQUEST_CHANGES", "scope_compliant": boolean, "sast_summary": string, "findings": [{ "severity": "blocking"|"non-blocking", "category": "standards"|"architecture"|"best-practice"|"security"|"performance"|"scope"|"test-quality", "file": string, "line": number, "issue": string, "fix_hint": string }] }.',
+        'Use verdict="REQUEST_CHANGES" if there is any "blocking" finding (security bug, broken logic, missing requirement, doc-only diff for a code ticket, placeholder stubs, or syntax issue).',
+        businessRules ? `Business Rules:\n${businessRules}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const a4UserPrompt = [
+        `Ticket: ${ticket.ticketKey}`,
+        `Title: ${ticket.title}`,
+        `Category: ${ticket.category}`,
+        `Description:\n${ticket.description}`,
+        `Expected Behaviour:\n${ticket.expectedBehaviour || 'N/A'}`,
+        `Target Branch: ${targetBranch} (Protected Master: ${protectedBranch})`,
+        `Head SHA: ${headSha}`,
+        latestSpec?.acceptance_criteria?.length
+          ? `Acceptance Criteria:\n${latestSpec.acceptance_criteria.map((ac) => `- ${ac.id}: ${ac.then}`).join('\n')}`
+          : '',
+        latestTest
+          ? `A3 TestReport: ${latestTest.verdict} (coverage ${Math.round(latestTest.changed_line_coverage * 100)}%, ${latestTest.regression_check})`
+          : '',
+        `Actual PR Code Diff:\n${diffCtx.summary}`,
+        branchFiles.length > 0
+          ? `Committed Branch File Snapshots (${ticket.branch}):\n${formatRepoFilesForPrompt(branchFiles, 8000, 4000)}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      reportProgress('Agent A4 reviewing PR diff & security compliance...');
+      let aiRes = await runLiveAgent({
         agentId: 'A4',
         risk: ticket.risk,
         providerOverride: projectAiProvider,
         modelOverride: projectAiModel,
         apiKeyOverride: projectAiApiKey,
-        maxOutputTokens: 1400,
-        systemPrompt: [
-          'You are Agent A4 (Independent Read-Only Code Review Agent). Inspect the actual PR diff below for correctness, security, scope compliance, and adherence to project business rules.',
-          `Target working branch is "${targetBranch}" (protected master "${protectedBranch}" must never be targeted).`,
-          'Respond strictly with a JSON object:',
-          '{ "verdict": "APPROVE"|"REQUEST_CHANGES", "scope_compliant": boolean, "sast_summary": string, "findings": [{ "severity": "blocking"|"non-blocking", "category": "standards"|"architecture"|"best-practice"|"security"|"performance"|"scope"|"test-quality", "file": string, "line": number, "issue": string, "fix_hint": string }] }.',
-          'Use verdict="REQUEST_CHANGES" only if there is at least one "blocking" finding (security bug, broken logic, out-of-scope destructive edit, or missing requirement).',
-          businessRules ? `Business Rules:\n${businessRules}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        userPrompt: [
-          `Ticket: ${ticket.ticketKey}`,
-          `Title: ${ticket.title}`,
-          `Description: ${ticket.description}`,
-          `Target Branch: ${targetBranch} (Protected Master: ${protectedBranch})`,
-          `Head SHA: ${headSha}`,
-          latestSpec?.acceptance_criteria?.length
-            ? `Acceptance Criteria:\n${latestSpec.acceptance_criteria.map((ac) => `- ${ac.id}: ${ac.then}`).join('\n')}`
-            : '',
-          latestTest
-            ? `A3 TestReport: ${latestTest.verdict} (coverage ${Math.round(latestTest.changed_line_coverage * 100)}%, ${latestTest.regression_check})`
-            : '',
-          `Actual PR Code Diff:\n${diffCtx.summary}`,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
+        maxOutputTokens: 2000,
+        jsonMode: true,
+        systemPrompt: a4SystemPrompt,
+        userPrompt: a4UserPrompt,
       });
 
-      const parsed = aiRes.text ? tryExtractJson(aiRes.text) : null;
+      let totalA4In = aiRes.inputTokens;
+      let totalA4Out = aiRes.outputTokens;
+      let totalA4Cost = aiRes.estimatedCostUsd;
+      let totalA4Ms = aiRes.durationMs;
+      let a4Turns = 1;
+
+      let extractRes = aiRes.text
+        ? extractJsonObject(aiRes.text)
+        : { ok: false as const, reason: aiRes.error || 'Empty AI response' };
+
+      if (aiActive && !aiRes.error && !extractRes.ok) {
+        a4Turns += 1;
+        const retryRes = await runLiveAgent({
+          agentId: 'A4',
+          risk: ticket.risk,
+          providerOverride: projectAiProvider,
+          modelOverride: projectAiModel,
+          apiKeyOverride: projectAiApiKey,
+          maxOutputTokens: 2000,
+          jsonMode: true,
+          systemPrompt: a4SystemPrompt,
+          userPrompt: `${a4UserPrompt}\n\nRETRY NOTICE: Previous output was invalid JSON (${extractRes.reason}). Output ONLY valid JSON.`,
+        });
+        totalA4In += retryRes.inputTokens;
+        totalA4Out += retryRes.outputTokens;
+        totalA4Cost += retryRes.estimatedCostUsd;
+        totalA4Ms += retryRes.durationMs;
+        aiRes = retryRes;
+        extractRes = retryRes.text
+          ? extractJsonObject(retryRes.text)
+          : { ok: false as const, reason: retryRes.error || 'Empty AI retry response' };
+      }
+
+      const parsed = extractRes.ok ? extractRes.data : null;
       const validCategories = new Set([
         'standards',
         'architecture',
@@ -1381,11 +1937,48 @@ export async function executeProdTicketStep(params: {
             })
         : [];
 
+      for (const issue of artifactCheck.issues) {
+        parsedFindings.unshift({
+          id: `F${iteration}-G${parsedFindings.length + 1}`,
+          severity: 'blocking',
+          category: 'scope',
+          file: diffCtx.filePaths[0] || 'src/',
+          line: 1,
+          issue,
+          fix_hint: 'Implement actual source code edits covering the ticket requirements.',
+          resolved: false,
+        });
+      }
+
+      const aiVerdictRaw = typeof parsed?.verdict === 'string' ? parsed.verdict.toUpperCase() : '';
+      const aiInvalidOrErrored =
+        aiActive && (Boolean(aiRes.error) || !parsed || (aiVerdictRaw !== 'APPROVE' && aiVerdictRaw !== 'REQUEST_CHANGES'));
+
+      if (aiInvalidOrErrored && !parsedFindings.some((f) => f.severity === 'blocking')) {
+        parsedFindings.push({
+          id: `F${iteration}-ERR`,
+          severity: 'blocking',
+          category: 'best-practice',
+          file: diffCtx.filePaths[0] || 'src/',
+          line: 1,
+          issue: redactSecretsInText(
+            `A4 code review failed to verify diff: ${aiRes.error || (extractRes.ok ? 'Invalid verdict' : extractRes.reason)}`,
+            knownSecrets
+          ),
+          fix_hint: 'Retry code review after resolving AI provider / response error.',
+          resolved: false,
+        });
+      }
+
       const hasBlocking = parsedFindings.some((f) => f.severity === 'blocking');
-      const verdict =
-        parsed?.verdict === 'REQUEST_CHANGES' || hasBlocking ? 'REQUEST_CHANGES' : 'APPROVE';
+      const verdict: 'APPROVE' | 'REQUEST_CHANGES' = !artifactCheck.valid || aiInvalidOrErrored
+        ? 'REQUEST_CHANGES'
+        : aiVerdictRaw === 'REQUEST_CHANGES' || hasBlocking
+        ? 'REQUEST_CHANGES'
+        : 'APPROVE';
       const scopeCompliant =
-        typeof parsed?.scope_compliant === 'boolean' ? parsed.scope_compliant : true;
+        artifactCheck.valid &&
+        (typeof parsed?.scope_compliant === 'boolean' ? parsed.scope_compliant : true);
 
       const reviewPayload: ReviewReport = {
         version: iteration,
@@ -1395,6 +1988,7 @@ export async function executeProdTicketStep(params: {
         verdict,
         findings: parsedFindings,
         sast_summary:
+          (!artifactCheck.valid ? artifactCheck.issues.join('; ') : '') ||
           (typeof parsed?.sast_summary === 'string' && parsed.sast_summary.trim()) ||
           `A4 diff review on ${diffCtx.filePaths.length} file(s) (${headSha}): ${verdict} (${parsedFindings.length} finding(s)).`,
         scope_compliant: scopeCompliant,
@@ -1407,22 +2001,23 @@ export async function executeProdTicketStep(params: {
         ticketKey: ticket.ticketKey,
         agentId: 'A4',
         stage: 'IN_REVIEW',
-        status: safeA4Error ? 'Failed' : 'Completed',
+        status: safeA4Error || aiInvalidOrErrored ? 'Failed' : 'Completed',
         model: `${aiRes.provider}:${aiRes.model}`,
-        turnsUsed: 1,
+        turnsUsed: a4Turns,
         maxTurns: 60,
-        inputTokens: aiRes.inputTokens,
-        outputTokens: aiRes.outputTokens,
-        estimatedCostUsd: aiRes.estimatedCostUsd,
+        inputTokens: totalA4In,
+        outputTokens: totalA4Out,
+        estimatedCostUsd: Number(totalA4Cost.toFixed(4)),
         inputSummary: `Diff review of ${ticket.ticketKey} (${headSha}, ${diffCtx.filePaths.length} file(s))`,
         outputSummary: `ReviewReport #${iteration}: ${verdict} (${parsedFindings.length} finding(s))`,
-        errorMessage: safeA4Error,
+        errorMessage: safeA4Error || (aiInvalidOrErrored ? parsedFindings[0]?.issue || null : null),
         logs: [
           `Commit SHA: ${headSha} · Diff Files Reviewed: ${diffCtx.filePaths.join(', ') || 'none'}`,
+          `Branch Snapshots Loaded: ${branchFiles.map((f) => f.path).join(', ') || 'none'}`,
           `Verdict: ${verdict} · Findings: ${parsedFindings.length} (${hasBlocking ? 'blocking present' : '0 blocking'}) · Scope OK: ${scopeCompliant}`,
-          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${aiRes.estimatedCostUsd.toFixed(4)} · ${aiRes.inputTokens}/${aiRes.outputTokens} tokens · ${aiRes.durationMs}ms`,
+          `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA4Cost.toFixed(4)} · ${totalA4In}/${totalA4Out} tokens · ${totalA4Ms}ms`,
         ],
-        durationMs: aiRes.durationMs,
+        durationMs: totalA4Ms,
       });
 
       await storeValidatedContract(tenantId, ticket.id, {
@@ -1514,6 +2109,7 @@ export async function executeProdTicketStep(params: {
 
     // 13. MERGING -> Evaluate deterministic 9 Merge Gates -> Real GitHub PR Merge into targetBranch -> MERGED_TO_DEVELOP
     if (ticket.state === 'MERGING') {
+      reportProgress(`Agent A5 evaluating 9 merge gates & merging to ${targetBranch}...`);
       const headSha = ticket.headSha || crypto.createHash('sha1').update(ticket.id).digest('hex').slice(0, 10);
       const latestTestContract = [...contracts].reverse().find((c) => c.contractKind === 'TestReport');
       const latestReviewContract = [...contracts].reverse().find((c) => c.contractKind === 'ReviewReport');

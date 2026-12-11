@@ -6,6 +6,7 @@ import { POST as postProdAutoStart } from '@/routes/prod/ticketAutoStart';
 import { POST as postProdPause } from '@/routes/prod/ticketPause';
 import { getTicketDetail, resetMemoryStoreForTest } from '@/server/repositories/mspRepository';
 import {
+  estimateStageTiming,
   getAutoRunSnapshots,
   pauseTicketAutoRun,
   resetAutoRunnersForTest,
@@ -166,5 +167,65 @@ describe('Backend Auto-Runner, Per-Ticket Step Lock & Auto-Start Endpoints', () 
       { params: { id: 'MSP-1001' } }
     );
     expect(pauseRouteRes.status).toBe(200);
+  });
+
+  it('populates live sub-phase, currentAgent, and monotonically decreasing ETA estimates across pipeline stages', async () => {
+    const newEst = estimateStageTiming('NEW');
+    const a1Est = estimateStageTiming('ANALYZING');
+    const devEst = estimateStageTiming('DEVELOPING');
+    const testEst = estimateStageTiming('TESTING');
+    const mergeEst = estimateStageTiming('MERGING');
+
+    expect(newEst.remainingSec).toBeGreaterThan(a1Est.remainingSec);
+    expect(a1Est.remainingSec).toBeGreaterThan(devEst.remainingSec);
+    expect(devEst.remainingSec).toBeGreaterThan(testEst.remainingSec);
+    expect(testEst.remainingSec).toBeGreaterThan(mergeEst.remainingSec);
+    expect(devEst.agent).toBe('A2');
+
+    const projRes = await postProdProject(
+      new Request('http://localhost:3000/api/prod/projects', {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          projectKey: 'TIM',
+          name: 'Timing App',
+          integrationConfig: { githubRepo: 'acme/timing', workingBranch: 'develop', protectedBranch: 'main' },
+        }),
+      })
+    );
+    const project = (await projRes.json()).data.project;
+
+    const tktRes = await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectId: project.id,
+          ticketKey: 'TIM-1',
+          title: 'Track live timing',
+          description: 'Expose phase and ETA during run.',
+          risk: 'low',
+        }),
+      })
+    );
+    const createdTicket = (await tktRes.json()).data.ticket;
+
+    const run = await scheduleTicketAutoRun('tenant-msp-default', createdTicket.id, {
+      actor: 'Auto-Runner',
+      forceInTest: true,
+    });
+    expect(run.autoRun?.currentState).toBe('NEW');
+    expect(run.autoRun?.estimatedTotalRemainingSec).toBe(newEst.remainingSec);
+    expect(typeof run.autoRun?.stageStartedAt).toBe('string');
+
+    await waitForTicketAutoRun(createdTicket.id);
+
+    const finalSnap = getAutoRunSnapshots('tenant-msp-default').find(
+      (s) => s.ticketId === createdTicket.id
+    );
+    expect(finalSnap?.status).toBe('completed');
+    expect(finalSnap?.currentState).toBe('MERGED_TO_DEVELOP');
+    expect(finalSnap?.estimatedTotalRemainingSec).toBe(0);
+    expect(finalSnap?.currentPhase).toMatch(/Merged/i);
   });
 });

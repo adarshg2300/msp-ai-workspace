@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Clock,
   Code2,
   Copy,
   ExternalLink,
@@ -28,6 +29,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useWorkspace } from '@/hooks/useWorkspace';
+import { useLiveExecutionTiming } from '@/hooks/useLiveExecutionTiming';
 import { computeTaskProgress } from '@/lib/utils/taskProgress';
 import { cn, formatCurrency, formatDurationMs, formatTimeShort } from '@/lib/utils/format';
 import {
@@ -143,6 +145,8 @@ export function DashboardWorkbench() {
         : null,
     [selectedTicket, selectedApprovals, selectedProject]
   );
+
+  const timing = useLiveExecutionTiming(selectedTicket, autoRun);
 
   const latestSpec = selectedTicket?.requirementSpecs[selectedTicket.requirementSpecs.length - 1];
   const latestImpl =
@@ -641,9 +645,35 @@ export function DashboardWorkbench() {
                       ))}
                     </div>
 
-                    {autoRun.ticketId === selectedTicket.id && autoRun.lastMessage && (
-                      <div className="mt-2.5 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-[11px] font-medium text-blue-900">
-                        {autoRun.lastMessage}
+                    {((isSelectedRunning || timing.elapsedSec > 0) ||
+                      (progress.hasFailure && progress.failureReason) ||
+                      timing.phaseText) && (
+                      <div className="mt-2.5 space-y-1.5">
+                        {(isSelectedRunning || timing.elapsedSec > 0) && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="inline-flex items-center gap-1 rounded bg-neutral-100 px-2 py-0.5 font-mono font-semibold text-neutral-700">
+                              <Clock className="h-3 w-3 text-blue-600" />
+                              Elapsed {timing.elapsedLabel}
+                              {isSelectedRunning && timing.remainingLabel
+                                ? ` · ${timing.remainingLabel}`
+                                : ''}
+                            </span>
+                            <span className="font-mono text-[10px] text-neutral-500">
+                              Step {progress.currentStepNum}/{progress.totalSteps} · ✓ {progress.passedChecks} / ✕ {progress.failedChecks}
+                            </span>
+                          </div>
+                        )}
+                        {progress.hasFailure && progress.failureReason ? (
+                          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] font-medium text-rose-800">
+                            {progress.failureReason}
+                          </div>
+                        ) : (
+                          timing.phaseText && (
+                            <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-[11px] font-medium text-blue-900">
+                              {timing.phaseText}
+                            </div>
+                          )
+                        )}
                       </div>
                     )}
                   </div>

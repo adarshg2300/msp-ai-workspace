@@ -1,5 +1,9 @@
 import type { PriorityLevel, TicketCategory } from '@/domain/models/types';
 import {
+  extractJiraRequirementSections,
+  parseJiraDescription,
+} from '@/server/jira/adfParser';
+import {
   createTicket,
   getProjectDecryptedSecrets,
   getTicketDetail,
@@ -48,21 +52,6 @@ const autoSyncState: JiraAutoSyncStatus = {
 
 let autoSyncTimer: ReturnType<typeof setInterval> | null = null;
 let inflightSync: Promise<JiraSyncResult | JiraSyncFailure> | null = null;
-
-function extractAdfText(desc: unknown, fallback: string): string {
-  if (typeof desc === 'string' && desc.trim()) return desc.trim();
-  if (desc && typeof desc === 'object') {
-    try {
-      const matches = Array.from(JSON.stringify(desc).matchAll(/"text":"([^"]+)"/g)).map(
-        (m) => m[1]
-      );
-      if (matches.length > 0) return matches.join(' ');
-    } catch {
-      // fall through
-    }
-  }
-  return fallback;
-}
 
 function mapJiraPriority(name?: string): PriorityLevel {
   const n = (name || '').toLowerCase();
@@ -480,6 +469,12 @@ export async function syncJiraIssuesForTenant(
               ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
               : '';
 
+          const parsedDesc = parseJiraDescription(
+            issue.fields?.description,
+            `Synced automatically from Jira Cloud (${baseUrl}/browse/${issueKey}).`
+          );
+          const sections = extractJiraRequirementSections(parsedDesc);
+
           const created = await createTicket(
             tenantId,
             issue.fields?.reporter?.displayName || 'Jira Cloud Auto-Sync',
@@ -487,10 +482,12 @@ export async function syncJiraIssuesForTenant(
               projectId: targetProject?.id,
               ticketKey: issueKey,
               title: issue.fields?.summary || `Jira Issue ${issueKey}`,
-              description: extractAdfText(
-                issue.fields?.description,
-                `Synced automatically from Jira Cloud (${baseUrl}/browse/${issueKey}).`
-              ),
+              description: sections.description,
+              expectedBehaviour: sections.expectedBehaviour || undefined,
+              rawAcceptanceCriteria:
+                sections.rawAcceptanceCriteria.length > 0
+                  ? sections.rawAcceptanceCriteria
+                  : undefined,
               category: mapJiraIssueType(issue.fields?.issuetype?.name),
               priority: mapJiraPriority(issue.fields?.priority?.name),
               risk: 'low',

@@ -18,6 +18,12 @@ export interface AutoRunSnapshot {
   lastMessage: string;
   startedAt: string;
   updatedAt: string;
+  currentState?: string;
+  currentAgent?: string | null;
+  currentPhase?: string;
+  stageStartedAt?: string;
+  estimatedStageSec?: number;
+  estimatedTotalRemainingSec?: number;
 }
 
 interface AutoRunnerEntry extends AutoRunSnapshot {
@@ -28,6 +34,55 @@ interface AutoRunnerEntry extends AutoRunSnapshot {
 const TERMINAL_STATES = new Set(['MERGED_TO_DEVELOP', 'STOPPED', 'REJECTED', 'STALLED']);
 const HUMAN_WAIT_STATES = new Set(['NEEDS_INFO', 'SPEC_APPROVAL', 'ESCALATED']);
 const RETENTION_MS = 10 * 60_000;
+
+interface StageEstimateMeta {
+  agent: string | null;
+  phase: string;
+  stageSec: number;
+  remainingSec: number;
+}
+
+const PIPELINE_TIMING_SEQUENCE: Array<{
+  state: string;
+  agent: string | null;
+  phase: string;
+  stageSec: number;
+}> = [
+  { state: 'NEW', agent: null, phase: 'Initializing ticket intake...', stageSec: 1 },
+  { state: 'ANALYZING', agent: 'A1', phase: 'Agent A1 loading repository context...', stageSec: 8 },
+  { state: 'READY_FOR_DEV', agent: 'A2', phase: 'Preparing A2 development branch...', stageSec: 1 },
+  { state: 'DEVELOPING', agent: 'A2', phase: 'Agent A2 loading files & generating code...', stageSec: 14 },
+  { state: 'CI', agent: null, phase: 'Running CI build & validation checks...', stageSec: 1 },
+  { state: 'TESTING', agent: 'A3', phase: 'Agent A3 verifying code diff & ACs...', stageSec: 7 },
+  { state: 'TESTS_FAILED', agent: 'A2', phase: 'Returning failed tests to A2...', stageSec: 1 },
+  { state: 'IN_REVIEW', agent: 'A4', phase: 'Agent A4 reviewing PR & security...', stageSec: 7 },
+  { state: 'CHANGES_REQUESTED', agent: 'A2', phase: 'Returning requested review fixes to A2...', stageSec: 1 },
+  { state: 'VERIFIED', agent: 'A5', phase: 'Checking sign-offs & preparing merge...', stageSec: 1 },
+  { state: 'MERGING', agent: 'A5', phase: 'Agent A5 evaluating 9 merge gates...', stageSec: 3 },
+];
+
+export function estimateStageTiming(state: string): StageEstimateMeta {
+  const idx = PIPELINE_TIMING_SEQUENCE.findIndex((s) => s.state === state);
+  if (idx === -1) {
+    return {
+      agent: null,
+      phase: `Processing ${state}...`,
+      stageSec: 4,
+      remainingSec: 10,
+    };
+  }
+  const current = PIPELINE_TIMING_SEQUENCE[idx];
+  // Do not double-count retry transition states (`TESTS_FAILED` / `CHANGES_REQUESTED`) on normal path
+  const remainingSec = PIPELINE_TIMING_SEQUENCE.slice(idx)
+    .filter((s) => s.state === state || (s.state !== 'TESTS_FAILED' && s.state !== 'CHANGES_REQUESTED'))
+    .reduce((acc, s) => acc + s.stageSec, 0);
+  return {
+    agent: current.agent,
+    phase: current.phase,
+    stageSec: current.stageSec,
+    remainingSec,
+  };
+}
 
 const autoRunners = new Map<string, AutoRunnerEntry>();
 const activeExecutingIds = new Set<string>();
@@ -47,6 +102,12 @@ function toSnapshot(entry: AutoRunnerEntry): AutoRunSnapshot {
     lastMessage: entry.lastMessage,
     startedAt: entry.startedAt,
     updatedAt: entry.updatedAt,
+    currentState: entry.currentState,
+    currentAgent: entry.currentAgent,
+    currentPhase: entry.currentPhase,
+    stageStartedAt: entry.stageStartedAt,
+    estimatedStageSec: entry.estimatedStageSec,
+    estimatedTotalRemainingSec: entry.estimatedTotalRemainingSec,
   };
 }
 
@@ -72,19 +133,42 @@ async function runTicketPipelineLoop(
   const entry = autoRunners.get(ticketId);
   if (!entry) return;
 
-  const stepPauseMs = isTestRuntime() ? 5 : 250;
+  const stepPauseMs = isTestRuntime() ? 5 : 40;
 
   try {
     while (!entry.cancelRequested) {
+      const preDetail = await getTicketDetail(tenantId, ticketId).catch(() => null);
+      if (preDetail?.ticket) {
+        const meta = estimateStageTiming(preDetail.ticket.state);
+        const stageNow = new Date().toISOString();
+        entry.currentState = preDetail.ticket.state;
+        entry.currentAgent = meta.agent;
+        entry.currentPhase = meta.phase;
+        entry.lastMessage = meta.phase;
+        entry.stageStartedAt = stageNow;
+        entry.estimatedStageSec = meta.stageSec;
+        entry.estimatedTotalRemainingSec = meta.remainingSec;
+        entry.updatedAt = stageNow;
+      }
+
       const stepRes = await executeProdTicketStep({
         tenantId,
         ticketIdOrKey: ticketId,
         actor,
+        onProgress: (phase) => {
+          if (entry.cancelRequested || entry.status !== 'running') return;
+          entry.currentPhase = phase;
+          entry.lastMessage = phase;
+          entry.updatedAt = new Date().toISOString();
+        },
       });
 
       if (entry.cancelRequested) {
         if (entry.status !== 'stopped') {
           entry.status = 'paused';
+          entry.currentPhase = 'Paused by operator';
+          entry.estimatedStageSec = 0;
+          entry.estimatedTotalRemainingSec = 0;
           entry.lastMessage = 'Paused by operator.';
           entry.updatedAt = new Date().toISOString();
         }
@@ -95,6 +179,9 @@ async function runTicketPipelineLoop(
         const isHumanWait =
           stepRes.code === 'WAITING_FOR_HUMAN' || stepRes.code === 'WAITING_FOR_APPROVAL';
         entry.status = isHumanWait ? 'waiting_human' : 'error';
+        entry.currentPhase = isHumanWait ? 'Waiting for human approval/input' : 'Execution failed';
+        entry.estimatedStageSec = 0;
+        entry.estimatedTotalRemainingSec = 0;
         entry.lastMessage = stepRes.message;
         entry.updatedAt = new Date().toISOString();
         break;
@@ -103,6 +190,7 @@ async function runTicketPipelineLoop(
       entry.stepsExecuted += 1;
       const nextTicket = stepRes.data.ticket as DbTicketRecord | undefined;
       const nextState = nextTicket?.state;
+      entry.currentState = nextState ?? entry.currentState;
       entry.lastMessage = String(
         stepRes.data.message || `Advanced ${entry.ticketKey} to ${nextState ?? 'next stage'}.`
       );
@@ -110,11 +198,20 @@ async function runTicketPipelineLoop(
 
       if (nextState && TERMINAL_STATES.has(nextState)) {
         entry.status = nextState === 'MERGED_TO_DEVELOP' ? 'completed' : 'stopped';
+        entry.currentAgent = null;
+        entry.currentPhase = nextState === 'MERGED_TO_DEVELOP' ? 'Merged & completed' : `Stopped (${nextState})`;
+        entry.estimatedStageSec = 0;
+        entry.estimatedTotalRemainingSec = 0;
         break;
       }
 
       if (nextState && HUMAN_WAIT_STATES.has(nextState)) {
-        entry.status = 'waiting_human';
+        entry.status = nextState === 'ESCALATED' ? 'waiting_human' : 'waiting_human';
+        entry.currentAgent = null;
+        entry.currentPhase =
+          nextState === 'ESCALATED' ? 'Escalated — human intervention required' : `Waiting for human (${nextState})`;
+        entry.estimatedStageSec = 0;
+        entry.estimatedTotalRemainingSec = 0;
         break;
       }
 
@@ -128,6 +225,10 @@ async function runTicketPipelineLoop(
         );
         if (pendingSignoffs) {
           entry.status = 'waiting_human';
+          entry.currentAgent = null;
+          entry.currentPhase = 'Waiting for human QA & code-review sign-off';
+          entry.estimatedStageSec = 0;
+          entry.estimatedTotalRemainingSec = 0;
           entry.lastMessage = `Awaiting human QA & code-review sign-off for ${entry.ticketKey}.`;
           entry.updatedAt = new Date().toISOString();
           break;
@@ -139,6 +240,9 @@ async function runTicketPipelineLoop(
   } catch (err) {
     if (!entry.cancelRequested) {
       entry.status = 'error';
+      entry.currentPhase = 'Unexpected execution error';
+      entry.estimatedStageSec = 0;
+      entry.estimatedTotalRemainingSec = 0;
       entry.lastMessage =
         err instanceof Error ? err.message : 'Unexpected auto-runner execution error.';
       entry.updatedAt = new Date().toISOString();
@@ -218,15 +322,22 @@ export async function scheduleTicketAutoRun(
   }
 
   const now = new Date().toISOString();
+  const initialMeta = estimateStageTiming(ticket.state);
   const entry: AutoRunnerEntry = {
     ticketId: ticket.id,
     tenantId,
     ticketKey: ticket.ticketKey,
     status: 'running',
     stepsExecuted: existing?.stepsExecuted ?? 0,
-    lastMessage: `Auto-running live pipeline (A1 → A5) for ${ticket.ticketKey}...`,
+    lastMessage: initialMeta.phase || `Auto-running live pipeline (A1 → A5) for ${ticket.ticketKey}...`,
     startedAt: existing?.startedAt ?? now,
     updatedAt: now,
+    currentState: ticket.state,
+    currentAgent: initialMeta.agent,
+    currentPhase: initialMeta.phase,
+    stageStartedAt: now,
+    estimatedStageSec: initialMeta.stageSec,
+    estimatedTotalRemainingSec: initialMeta.remainingSec,
     cancelRequested: false,
   };
   autoRunners.set(ticket.id, entry);

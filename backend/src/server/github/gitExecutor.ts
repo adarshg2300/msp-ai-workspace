@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { redactSecretsInText } from '@/server/security/secretVault';
 
 export interface RepoFileContent {
@@ -53,6 +54,70 @@ export interface GithubMergeExecutionResult {
   alreadyMerged?: boolean;
   logs: string[];
   error?: string;
+}
+
+const GITHUB_FETCH_TIMEOUT_MS = 15_000;
+const GITHUB_READ_CACHE_TTL_MS = 45_000;
+
+interface CachedTreeEntry {
+  expiresAt: number;
+  value: { files: string[]; resolvedRef: string; truncated?: boolean; error?: string };
+}
+
+interface CachedFileEntry {
+  expiresAt: number;
+  value: RepoFileContent;
+}
+
+const repoTreeReadCache = new Map<string, CachedTreeEntry>();
+const repoFileReadCache = new Map<string, CachedFileEntry>();
+
+function isTestRuntimeEnv(): boolean {
+  return process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
+}
+
+function tokenFingerprint(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex').slice(0, 8);
+}
+
+function shouldUseReadCache(options?: { bypassCache?: boolean; forceCacheInTest?: boolean }): boolean {
+  if (options?.bypassCache) return false;
+  if (options?.forceCacheInTest) return true;
+  return !isTestRuntimeEnv();
+}
+
+export function invalidateGithubReadCache(repoFullName?: string): void {
+  if (!repoFullName) {
+    repoTreeReadCache.clear();
+    repoFileReadCache.clear();
+    return;
+  }
+  const clean = normalizeGithubRepoSlug(repoFullName).toLowerCase();
+  for (const key of repoTreeReadCache.keys()) {
+    if (key.toLowerCase().includes(`|${clean}@`)) {
+      repoTreeReadCache.delete(key);
+    }
+  }
+  for (const key of repoFileReadCache.keys()) {
+    if (key.toLowerCase().includes(`|${clean}@`)) {
+      repoFileReadCache.delete(key);
+    }
+  }
+}
+
+async function fetchGithub(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = GITHUB_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  if (init.signal) {
+    return fetch(url, init);
+  }
+  const signal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  return fetch(url, signal ? { ...init, signal } : init);
 }
 
 function getGithubToken(overrideToken?: string): string {
@@ -489,46 +554,135 @@ export async function verifyGithubCredentials(params: {
   }
 }
 
+export interface RepoTreeResult {
+  files: string[];
+  resolvedRef: string;
+  truncated?: boolean;
+  error?: string;
+}
+
+export async function listRepoFilesWithFallback(
+  repoFullName: string,
+  candidateRefs: string[],
+  githubTokenOverride = '',
+  options?: { bypassCache?: boolean; forceCacheInTest?: boolean }
+): Promise<RepoTreeResult> {
+  const token = getGithubToken(githubTokenOverride);
+  const repo = normalizeGithubRepoSlug(repoFullName);
+  if (!token || !repo) {
+    return { files: [], resolvedRef: candidateRefs[0] || '', error: 'Missing GitHub token or repo' };
+  }
+
+  const uniqueRefs = Array.from(new Set(candidateRefs.map((r) => r.trim()).filter(Boolean)));
+  const useCache = shouldUseReadCache(options);
+  const tokFp = useCache ? tokenFingerprint(token) : '';
+  const now = Date.now();
+  let lastError = '';
+
+  for (const ref of uniqueRefs) {
+    const cacheKey = `${tokFp}|${repo}@${ref}`;
+    if (useCache) {
+      const hit = repoTreeReadCache.get(cacheKey);
+      if (hit && hit.expiresAt > now) {
+        return hit.value;
+      }
+    }
+
+    const res = await fetchGithub(
+      `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+      {
+        headers: githubHeaders(token),
+        cache: 'no-store',
+      }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        truncated?: boolean;
+        tree?: Array<{ path?: string; type?: string }>;
+      };
+      const files = (json.tree ?? [])
+        .filter((entry) => entry.type === 'blob' && typeof entry.path === 'string')
+        .map((entry) => entry.path as string)
+        .filter((p) => !p.startsWith('node_modules/') && !p.startsWith('.next/'));
+      const value: RepoTreeResult = { files, resolvedRef: ref, truncated: Boolean(json.truncated) };
+      if (useCache) {
+        repoTreeReadCache.set(cacheKey, {
+          expiresAt: Date.now() + GITHUB_READ_CACHE_TTL_MS,
+          value,
+        });
+      }
+      return value;
+    }
+
+    const msg = redactSecretsInText(parseGithubErrorMessage(await res.text()), [token]);
+    lastError = `GitHub tree fetch for "${repo}@${ref}" failed (${res.status}): ${msg}`;
+    if (res.status === 401 || res.status === 403) {
+      return { files: [], resolvedRef: ref, error: lastError };
+    }
+  }
+
+  return {
+    files: [],
+    resolvedRef: uniqueRefs[0] || '',
+    error: lastError || `Could not read repository tree for ${repo}`,
+  };
+}
+
 export async function listRepoFiles(
   repoFullName: string,
   ref = 'develop',
   githubTokenOverride = ''
 ): Promise<string[]> {
+  const res = await listRepoFilesWithFallback(repoFullName, [ref], githubTokenOverride);
+  return res.files;
+}
+
+export async function hasOpenPullRequestForBranch(
+  repoFullName: string,
+  branchName: string,
+  baseBranch: string,
+  githubTokenOverride = ''
+): Promise<boolean> {
   const token = getGithubToken(githubTokenOverride);
   const repo = normalizeGithubRepoSlug(repoFullName);
-  if (!token || !repo) return [];
-
-  const res = await fetch(
-    `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
-    {
-      headers: githubHeaders(token),
-      cache: 'no-store',
-    }
-  );
-  if (!res.ok) return [];
-
-  const json = (await res.json()) as {
-    tree?: Array<{ path?: string; type?: string }>;
-  };
-
-  return (json.tree ?? [])
-    .filter((entry) => entry.type === 'blob' && typeof entry.path === 'string')
-    .map((entry) => entry.path as string)
-    .filter((p) => !p.startsWith('node_modules/') && !p.startsWith('.next/'));
+  if (!token || !repo || !branchName.trim() || !baseBranch.trim()) return false;
+  const owner = repo.split('/')[0];
+  try {
+    const res = await fetchGithub(
+      `https://api.github.com/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branchName.trim()}`)}&base=${encodeURIComponent(baseBranch.trim())}`,
+      { headers: githubHeaders(token), cache: 'no-store' }
+    );
+    if (!res.ok) return false;
+    const prs = (await res.json()) as Array<{ number?: number }>;
+    return prs.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 export async function fetchRepoFileContent(
   repoFullName: string,
   filePath: string,
   ref = 'develop',
-  githubTokenOverride = ''
+  githubTokenOverride = '',
+  options?: { bypassCache?: boolean; forceCacheInTest?: boolean }
 ): Promise<RepoFileContent | null> {
   const token = getGithubToken(githubTokenOverride);
   const repo = normalizeGithubRepoSlug(repoFullName);
   if (!token || !repo || !isSafeRepoPath(filePath)) return null;
 
-  const res = await fetch(
-    `https://api.github.com/repos/${repo}/contents/${encodeRepoPath(filePath)}?ref=${encodeURIComponent(ref)}`,
+  const cleanPath = filePath.trim().replace(/^\/+/, '');
+  const useCache = shouldUseReadCache(options);
+  const cacheKey = useCache ? `${tokenFingerprint(token)}|${repo}@${ref}:${cleanPath}` : '';
+  if (useCache) {
+    const hit = repoFileReadCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.value;
+    }
+  }
+
+  const res = await fetchGithub(
+    `https://api.github.com/repos/${repo}/contents/${encodeRepoPath(cleanPath)}?ref=${encodeURIComponent(ref)}`,
     {
       headers: githubHeaders(token),
       cache: 'no-store',
@@ -549,11 +703,18 @@ export async function fetchRepoFileContent(
       ? Buffer.from(json.content.replace(/\n/g, ''), 'base64').toString('utf8')
       : json.content;
 
-  return {
-    path: json.path || filePath,
+  const result: RepoFileContent = {
+    path: json.path || cleanPath,
     sha: json.sha,
     content: decoded,
   };
+  if (useCache) {
+    repoFileReadCache.set(cacheKey, {
+      expiresAt: Date.now() + GITHUB_READ_CACHE_TTL_MS,
+      value: result,
+    });
+  }
+  return result;
 }
 
 function normalizeExtStem(filename: string): string {
@@ -569,7 +730,7 @@ const SOURCE_DIR_PREFIXES = ['src/', 'app/', 'backend/', 'frontend/', 'lib/', 'a
  * Selects a compact, token-efficient list of source files from a repository tree
  * so Agent A1 can accurately map plain-English QA tickets to real repo paths without blowing up token cost.
  */
-export function selectCompactRepoTree(repoFiles: string[], maxEntries = 180): string[] {
+export function selectCompactRepoTree(repoFiles: string[], maxEntries = 220): string[] {
   const cleaned = repoFiles.filter((p) => {
     if (!isSafeRepoPath(p)) return false;
     if (BINARY_OR_NOISE_EXT.test(p)) return false;
@@ -597,6 +758,107 @@ export function selectCompactRepoTree(repoFiles: string[], maxEntries = 180): st
   });
 
   return prioritized.slice(0, maxEntries);
+}
+
+const KEY_CONTEXT_PRIORITY_PATTERNS = [
+  /^package\.json$/i,
+  /^next\.config\.(mjs|ts|js|cjs)$/i,
+  /^vite\.config\.(ts|js|mjs)$/i,
+  /^tsconfig\.json$/i,
+  /^(src\/)?app\/layout\.(tsx|jsx|ts|js)$/i,
+  /^(src\/)?app\/page\.(tsx|jsx|ts|js)$/i,
+  /^(src\/)?App\.(tsx|jsx|ts|js)$/i,
+  /^(src\/)?main\.(tsx|jsx|ts|js)$/i,
+  /^index\.html$/i,
+  /^claude\.md$/i,
+  /^(src\/)?app\/globals\.css$/i,
+  /^(src\/)?styles\/globals\.css$/i,
+];
+
+/**
+ * Identifies key project config, routing entry, and theme files so agents understand
+ * the target repository's exact framework, router mode, and styling conventions.
+ */
+export function selectKeyRepoContextFiles(repoFiles: string[]): string[] {
+  const selected: string[] = [];
+  for (const pattern of KEY_CONTEXT_PRIORITY_PATTERNS) {
+    const match = repoFiles.find((p) => pattern.test(p) && isSafeRepoPath(p));
+    if (match && !selected.includes(match)) {
+      selected.push(match);
+    }
+  }
+  return selected;
+}
+
+/**
+ * Resolves static local imports (relative `./`, `../`, `@/`, `~/`, `src/`) from a source file
+ * against the known repository file tree so agents automatically see imported data/types/components.
+ */
+export function extractLocalImportsFromContent(
+  filePath: string,
+  content: string,
+  repoFiles: string[]
+): string[] {
+  if (!content || repoFiles.length === 0) return [];
+  const fileSet = new Set(repoFiles);
+  const lowerToExact = new Map(repoFiles.map((f) => [f.toLowerCase(), f]));
+  const dirParts = filePath.split('/').slice(0, -1);
+
+  const importSpecs = new Set<string>();
+  const importRe =
+    /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = importRe.exec(content)) !== null) {
+    const spec = (match[1] || match[2] || '').trim();
+    if (spec) importSpecs.add(spec);
+  }
+
+  const candidateExtensions = ['', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.css', '.scss', '.json'];
+  const indexSuffixes = ['/index.ts', '/index.tsx', '/index.js', '/index.jsx'];
+  const resolved: string[] = [];
+
+  const tryResolvePath = (basePath: string): string | null => {
+    const clean = basePath.replace(/^\/+/, '');
+    for (const ext of candidateExtensions) {
+      const cand = `${clean}${ext}`;
+      if (fileSet.has(cand)) return cand;
+      const lower = lowerToExact.get(cand.toLowerCase());
+      if (lower) return lower;
+    }
+    for (const idx of indexSuffixes) {
+      const cand = `${clean}${idx}`;
+      if (fileSet.has(cand)) return cand;
+      const lower = lowerToExact.get(cand.toLowerCase());
+      if (lower) return lower;
+    }
+    return null;
+  };
+
+  for (const spec of importSpecs) {
+    const cleanSpec = spec.split(/[?#]/)[0];
+    if (cleanSpec.startsWith('./') || cleanSpec.startsWith('../')) {
+      const stack = [...dirParts];
+      for (const seg of cleanSpec.split('/')) {
+        if (!seg || seg === '.') continue;
+        if (seg === '..') {
+          if (stack.length > 0) stack.pop();
+        } else {
+          stack.push(seg);
+        }
+      }
+      const hit = tryResolvePath(stack.join('/'));
+      if (hit && hit !== filePath && !resolved.includes(hit)) resolved.push(hit);
+    } else if (cleanSpec.startsWith('@/') || cleanSpec.startsWith('~/')) {
+      const sub = cleanSpec.slice(2);
+      const hit = tryResolvePath(`src/${sub}`) || tryResolvePath(sub);
+      if (hit && hit !== filePath && !resolved.includes(hit)) resolved.push(hit);
+    } else if (cleanSpec.startsWith('src/')) {
+      const hit = tryResolvePath(cleanSpec);
+      if (hit && hit !== filePath && !resolved.includes(hit)) resolved.push(hit);
+    }
+  }
+
+  return resolved;
 }
 
 const QA_STOPWORDS = new Set([
@@ -774,6 +1036,40 @@ export interface ApplyPatchesResult {
   failedPatches: string[];
 }
 
+function stripAccidentalLinePrefix(line: string): string {
+  return line.replace(/^\s*\d+\s*[:|]\s?/, '');
+}
+
+function findUniqueTrimmedMatch(
+  currentLines: string[],
+  targetNonEmpty: string[]
+): { start: number; end: number } | null {
+  if (targetNonEmpty.length === 0) return null;
+  const matches: Array<{ start: number; end: number }> = [];
+
+  for (let start = 0; start < currentLines.length; start++) {
+    if (currentLines[start].trim() !== targetNonEmpty[0]) continue;
+    let curIdx = start;
+    let targetIdx = 0;
+    while (curIdx < currentLines.length && targetIdx < targetNonEmpty.length) {
+      const trimmed = currentLines[curIdx].trim();
+      if (trimmed === '') {
+        curIdx += 1;
+        continue;
+      }
+      if (trimmed !== targetNonEmpty[targetIdx]) break;
+      targetIdx += 1;
+      curIdx += 1;
+    }
+    if (targetIdx === targetNonEmpty.length) {
+      matches.push({ start, end: curIdx });
+      if (matches.length > 1) return null;
+    }
+  }
+
+  return matches.length === 1 ? matches[0] : null;
+}
+
 /**
  * Applies targeted search/replace patches onto an existing file cleanly.
  * Preserves all untouched lines (preventing truncation on large files) and cuts A2 output token cost.
@@ -786,6 +1082,7 @@ export function applyFilePatches(
     return { ok: false, content: originalContent, appliedCount: 0, failedPatches: ['No patches provided'] };
   }
 
+  const usesCrlf = originalContent.includes('\r\n');
   let current = originalContent.replace(/\r\n/g, '\n');
   let appliedCount = 0;
   const failedPatches: string[] = [];
@@ -814,6 +1111,7 @@ export function applyFilePatches(
     while (searchLines.length > 0 && searchLines[searchLines.length - 1] === '') searchLines.pop();
 
     let matchedStart = -1;
+    let matchedLen = searchLines.length;
     if (searchLines.length > 0 && searchLines.length <= currentLines.length) {
       for (let start = 0; start <= currentLines.length - searchLines.length; start++) {
         let allMatch = true;
@@ -830,9 +1128,22 @@ export function applyFilePatches(
       }
     }
 
+    // 3. Unique non-empty trimmed match (tolerates accidental blank-line differences or "12: " line numbers)
+    if (matchedStart === -1) {
+      const nonEmptyNormalized = rawSearch
+        .split('\n')
+        .map((l) => stripAccidentalLinePrefix(l).trim())
+        .filter((l) => l.length > 0);
+      const uniqueHit = findUniqueTrimmedMatch(currentLines, nonEmptyNormalized);
+      if (uniqueHit) {
+        matchedStart = uniqueHit.start;
+        matchedLen = uniqueHit.end - uniqueHit.start;
+      }
+    }
+
     if (matchedStart !== -1) {
       const replacementLines = rawReplace.split('\n');
-      currentLines.splice(matchedStart, searchLines.length, ...replacementLines);
+      currentLines.splice(matchedStart, matchedLen, ...replacementLines);
       current = currentLines.join('\n');
       appliedCount += 1;
     } else {
@@ -840,9 +1151,10 @@ export function applyFilePatches(
     }
   }
 
+  const finalContent = usesCrlf ? current.replace(/\n/g, '\r\n') : current;
   return {
     ok: appliedCount > 0 && failedPatches.length === 0,
-    content: current,
+    content: finalContent,
     appliedCount,
     failedPatches,
   };
@@ -933,26 +1245,147 @@ export function computeLineDiff(
   oldContent: string,
   newContent: string
 ): { added: number; removed: number; preview: string } {
-  const oldLines = oldContent ? oldContent.split('\n') : [];
-  const newLines = newContent ? newContent.split('\n') : [];
-
-  const oldSet = new Set(oldLines);
-  const newSet = new Set(newLines);
-
-  const removedLines = oldLines.filter((l) => !newSet.has(l));
-  const addedLines = newLines.filter((l) => !oldSet.has(l));
-
-  const previewLines: string[] = [];
-  for (const l of removedLines.slice(0, 12)) {
-    previewLines.push(`- ${l}`);
+  const normOld = oldContent ? oldContent.replace(/\r\n/g, '\n') : '';
+  const normNew = newContent ? newContent.replace(/\r\n/g, '\n') : '';
+  if (normOld === normNew) {
+    return { added: 0, removed: 0, preview: '// No line delta' };
   }
-  for (const l of addedLines.slice(0, 20)) {
-    previewLines.push(`+ ${l}`);
+
+  const oldLines = normOld ? normOld.split('\n') : [];
+  const newLines = normNew ? normNew.split('\n') : [];
+
+  // Trim identical prefix & suffix before LCS so large files diff quickly
+  let prefix = 0;
+  while (
+    prefix < oldLines.length &&
+    prefix < newLines.length &&
+    oldLines[prefix] === newLines[prefix]
+  ) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const midOld = oldLines.slice(prefix, oldLines.length - suffix);
+  const midNew = newLines.slice(prefix, newLines.length - suffix);
+  const ops: Array<{ kind: 'ctx' | 'add' | 'del'; line: string }> = [];
+
+  if (prefix > 0) {
+    const ctxStart = Math.max(0, prefix - 2);
+    for (let k = ctxStart; k < prefix; k++) {
+      ops.push({ kind: 'ctx', line: oldLines[k] });
+    }
+  }
+
+  let added = 0;
+  let removed = 0;
+
+  if (midOld.length * midNew.length <= 250_000) {
+    const m = midOld.length;
+    const n = midNew.length;
+    const dp = new Int32Array((m + 1) * (n + 1));
+    const width = n + 1;
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (midOld[i] === midNew[j]) {
+          dp[i * width + j] = dp[(i + 1) * width + (j + 1)] + 1;
+        } else {
+          const down = dp[(i + 1) * width + j];
+          const right = dp[i * width + (j + 1)];
+          dp[i * width + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midOld[i] === midNew[j]) {
+        ops.push({ kind: 'ctx', line: midOld[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * width + j] >= dp[i * width + (j + 1)]) {
+        ops.push({ kind: 'del', line: midOld[i] });
+        removed += 1;
+        i += 1;
+      } else {
+        ops.push({ kind: 'add', line: midNew[j] });
+        added += 1;
+        j += 1;
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: 'del', line: midOld[i] });
+      removed += 1;
+      i += 1;
+    }
+    while (j < n) {
+      ops.push({ kind: 'add', line: midNew[j] });
+      added += 1;
+      j += 1;
+    }
+  } else {
+    // Multiset fallback for huge rewrites
+    const oldCounts = new Map<string, number>();
+    for (const l of midOld) oldCounts.set(l, (oldCounts.get(l) ?? 0) + 1);
+    const newCounts = new Map<string, number>();
+    for (const l of midNew) newCounts.set(l, (newCounts.get(l) ?? 0) + 1);
+
+    for (const l of midOld) {
+      const nc = newCounts.get(l) ?? 0;
+      if (nc > 0) newCounts.set(l, nc - 1);
+      else {
+        removed += 1;
+        ops.push({ kind: 'del', line: l });
+      }
+    }
+    for (const l of midNew) {
+      const oc = oldCounts.get(l) ?? 0;
+      if (oc > 0) oldCounts.set(l, oc - 1);
+      else {
+        added += 1;
+        ops.push({ kind: 'add', line: l });
+      }
+    }
+  }
+
+  if (suffix > 0) {
+    const sufStart = oldLines.length - suffix;
+    const sufEnd = Math.min(oldLines.length, sufStart + 2);
+    for (let k = sufStart; k < sufEnd; k++) {
+      ops.push({ kind: 'ctx', line: oldLines[k] });
+    }
+  }
+
+  // Keep only relevant context around changes and format up to 4500 chars
+  const previewLines: string[] = [];
+  let chars = 0;
+  for (let idx = 0; idx < ops.length; idx++) {
+    const op = ops[idx];
+    if (op.kind === 'ctx') {
+      const nearChange =
+        (idx > 0 && ops[idx - 1].kind !== 'ctx') ||
+        (idx + 1 < ops.length && ops[idx + 1].kind !== 'ctx');
+      if (!nearChange) continue;
+    }
+    const prefixChar = op.kind === 'add' ? '+ ' : op.kind === 'del' ? '- ' : '  ';
+    const lineStr = `${prefixChar}${op.line}`;
+    if (chars + lineStr.length + 1 > 4500) {
+      previewLines.push('... (diff preview truncated)');
+      break;
+    }
+    previewLines.push(lineStr);
+    chars += lineStr.length + 1;
   }
 
   return {
-    added: addedLines.length,
-    removed: removedLines.length,
+    added,
+    removed,
     preview: previewLines.join('\n') || '// No line delta',
   };
 }
@@ -1186,7 +1619,9 @@ export async function executeGithubBranchCommitAndPr(params: {
       continue;
     }
 
-    const existingOnBranch = await fetchRepoFileContent(repo, edit.path, branch, token);
+    const existingOnBranch = await fetchRepoFileContent(repo, edit.path, branch, token, {
+      bypassCache: true,
+    });
     const oldContent = existingOnBranch?.content ?? edit.oldContent ?? '';
     if (existingOnBranch && existingOnBranch.content === edit.newContent) {
       logs.push(`No diff on ${edit.path} (already up to date on ${branch})`);
@@ -1194,7 +1629,7 @@ export async function executeGithubBranchCommitAndPr(params: {
     }
 
     const commitMessage = `${params.ticketKey}: ${edit.summary || params.ticketTitle}`.slice(0, 120);
-    const putRes = await fetch(
+    const putRes = await fetchGithub(
       `https://api.github.com/repos/${repo}/contents/${encodeRepoPath(edit.path)}`,
       {
         method: 'PUT',
@@ -1205,7 +1640,8 @@ export async function executeGithubBranchCommitAndPr(params: {
           branch,
           ...(existingOnBranch?.sha ? { sha: existingOnBranch.sha } : {}),
         }),
-      }
+      },
+      20_000
     );
 
     if (!putRes.ok) {
@@ -1305,17 +1741,21 @@ export async function executeGithubBranchCommitAndPr(params: {
       logs.push(`Updated PR #${prNumber} title & description targeting ${baseBranch}`);
     }
   } else if (latestCommitSha !== baseSha) {
-    const createPrRes = await fetch(`https://api.github.com/repos/${repo}/pulls`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        title: prTitle,
-        head: branch,
-        base: baseBranch,
-        body: prBody,
-        draft: false,
-      }),
-    });
+    const createPrRes = await fetchGithub(
+      `https://api.github.com/repos/${repo}/pulls`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          title: prTitle,
+          head: branch,
+          base: baseBranch,
+          body: prBody,
+          draft: false,
+        }),
+      },
+      20_000
+    );
 
     if (createPrRes.ok) {
       const prJson = (await createPrRes.json()) as { number?: number; html_url?: string };
@@ -1327,6 +1767,8 @@ export async function executeGithubBranchCommitAndPr(params: {
       logs.push(`PR creation warning (${createPrRes.status}): ${errText.slice(0, 180)}`);
     }
   }
+
+  invalidateGithubReadCache(repo);
 
   return {
     ok: true,
@@ -1466,7 +1908,7 @@ export async function mergeGithubPullRequestToDevelop(params: {
     branchToDelete !== 'main' &&
     branchToDelete !== 'master'
   ) {
-    const delRes = await fetch(
+    const delRes = await fetchGithub(
       `https://api.github.com/repos/${repo}/git/refs/heads/${encodeRepoPath(branchToDelete)}`,
       { method: 'DELETE', headers }
     );
@@ -1475,6 +1917,8 @@ export async function mergeGithubPullRequestToDevelop(params: {
       logs.push(`Deleted merged feature branch ${branchToDelete}`);
     }
   }
+
+  invalidateGithubReadCache(repo);
 
   return {
     ok: true,

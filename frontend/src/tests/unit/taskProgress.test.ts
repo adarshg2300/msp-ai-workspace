@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { computeTaskProgress } from '@/lib/utils/taskProgress';
+import {
+  computeTaskProgress,
+  estimateRemainingPipelineSeconds,
+  formatDurationCompact,
+} from '@/lib/utils/taskProgress';
 import { startDemoScenario, stepTicketWorkflow } from '@/services/demo-engine/DemoEngine';
 import { createInitialSeedState } from '@/services/storage/seed';
 
@@ -135,5 +139,161 @@ describe('computeTaskProgress (Human Task Tracker & Pass/Fail status)', () => {
       customProject
     );
     expect(mismatchSnap.stages.find((s) => s.id === 'intake')?.status).toBe('FAIL');
+  });
+
+  it('marks only Agent A2 as FAIL when escalating from DEVELOPING -> ESCALATED (leaving CI/A3/A4/A5 PENDING)', () => {
+    let simState = startDemoScenario(createInitialSeedState(), 'happy_path').state;
+    const ticketId = simState.simulation.activeTicketId!;
+    simState = stepTicketWorkflow(simState, ticketId).state; // NEW -> ANALYZING
+    simState = stepTicketWorkflow(simState, ticketId).state; // ANALYZING -> READY_FOR_DEV
+    const a2FailedBase = simState.tickets.find((t) => t.id === ticketId)!;
+
+    const escalatedTicket = {
+      ...a2FailedBase,
+      state: 'ESCALATED' as const,
+      currentAgent: null,
+      ciStatus: 'Pending' as const,
+      escalationSummary: 'Agent A2 could not produce valid code edits: JSON output truncated',
+      requirementSpecs: a2FailedBase.requirementSpecs,
+      implementationReports: [],
+      testReports: [],
+      reviewReports: [],
+      mergeResults: [],
+      transitions: [
+        {
+          id: 'tr-1',
+          from: 'NEW' as const,
+          to: 'ANALYZING' as const,
+          reason: 'Start',
+          actor: 'Auto',
+          timestamp: '2026-01-01T00:00:01Z',
+        },
+        {
+          id: 'tr-2',
+          from: 'ANALYZING' as const,
+          to: 'READY_FOR_DEV' as const,
+          reason: 'Spec ready',
+          actor: 'A1',
+          timestamp: '2026-01-01T00:00:05Z',
+        },
+        {
+          id: 'tr-3',
+          from: 'READY_FOR_DEV' as const,
+          to: 'DEVELOPING' as const,
+          reason: 'Dev started',
+          actor: 'A2',
+          timestamp: '2026-01-01T00:00:06Z',
+        },
+        {
+          id: 'tr-4',
+          from: 'DEVELOPING' as const,
+          to: 'ESCALATED' as const,
+          reason: 'A2 failed to generate valid code changes',
+          actor: 'A2',
+          timestamp: '2026-01-01T00:00:20Z',
+        },
+      ],
+      agentRuns: [
+        {
+          id: 'run-a1',
+          ticketId: a2FailedBase.id,
+          ticketKey: a2FailedBase.key,
+          agentId: 'A1' as const,
+          stage: 'ANALYZING' as const,
+          status: 'Completed' as const,
+          model: 'gemini-2.5-flash',
+          startedAt: '2026-01-01T00:00:01Z',
+          endedAt: '2026-01-01T00:00:05Z',
+          turnsUsed: 1,
+          maxTurns: 4,
+          tokensUsed: 900,
+          estimatedCostUsd: 0,
+          inputSummary: 'spec',
+          retryCount: 0,
+          logs: [],
+        },
+        {
+          id: 'run-a2',
+          ticketId: a2FailedBase.id,
+          ticketKey: a2FailedBase.key,
+          agentId: 'A2' as const,
+          stage: 'DEVELOPING' as const,
+          status: 'Failed' as const,
+          model: 'gemini-2.5-flash',
+          startedAt: '2026-01-01T00:00:06Z',
+          endedAt: '2026-01-01T00:00:20Z',
+          turnsUsed: 2,
+          maxTurns: 4,
+          tokensUsed: 3200,
+          estimatedCostUsd: 0,
+          inputSummary: 'code',
+          error: 'Agent A2 JSON output truncated (MAX_TOKENS)',
+          retryCount: 1,
+          logs: [],
+        },
+      ],
+    };
+
+    const snap = computeTaskProgress(escalatedTicket, []);
+    expect(snap.hasFailure).toBe(true);
+    expect(snap.failedStageId).toBe('a2');
+    expect(snap.failureReason).toContain('MAX_TOKENS');
+    expect(snap.currentStepNum).toBe(3);
+    expect(snap.percent).toBe(29);
+    expect(snap.stages.find((s) => s.id === 'intake')?.status).toBe('PASS');
+    expect(snap.stages.find((s) => s.id === 'a1')?.status).toBe('PASS');
+    expect(snap.stages.find((s) => s.id === 'a2')?.status).toBe('FAIL');
+    expect(snap.stages.find((s) => s.id === 'ci')?.status).toBe('PENDING');
+    expect(snap.stages.find((s) => s.id === 'a3')?.status).toBe('PENDING');
+    expect(snap.stages.find((s) => s.id === 'a4')?.status).toBe('PENDING');
+    expect(snap.stages.find((s) => s.id === 'a5')?.status).toBe('PENDING');
+  });
+
+  it('marks Agent A1 as FAIL without marking downstream stages PASS when escalating from ANALYZING', () => {
+    const seed = createInitialSeedState();
+    const base = seed.tickets[0];
+    const a1Failed = {
+      ...base,
+      state: 'ESCALATED' as const,
+      ciStatus: 'Pending' as const,
+      escalationSummary: 'Prompt injection blocked by Security Guard',
+      requirementSpecs: [],
+      implementationReports: [],
+      testReports: [],
+      reviewReports: [],
+      mergeResults: [],
+      transitions: [
+        {
+          id: 'tr-1',
+          from: 'ANALYZING' as const,
+          to: 'ESCALATED' as const,
+          reason: 'Security escalation',
+          actor: 'Security Guard',
+          timestamp: '2026-01-01T00:00:05Z',
+        },
+      ],
+      agentRuns: [],
+    };
+
+    const snap = computeTaskProgress(a1Failed, []);
+    expect(snap.hasFailure).toBe(true);
+    expect(snap.failedStageId).toBe('a1');
+    expect(snap.currentStepNum).toBe(2);
+    expect(snap.stages.find((s) => s.id === 'a1')?.status).toBe('FAIL');
+    expect(snap.stages.find((s) => s.id === 'a2')?.status).toBe('PENDING');
+    expect(snap.stages.find((s) => s.id === 'ci')?.status).toBe('PENDING');
+  });
+
+  it('formats elapsed/remaining durations and pipeline ETA monotonically', () => {
+    expect(formatDurationCompact(42)).toBe('42s');
+    expect(formatDurationCompact(60)).toBe('1m');
+    expect(formatDurationCompact(85)).toBe('1m 25s');
+    expect(estimateRemainingPipelineSeconds('NEW')).toBeGreaterThan(
+      estimateRemainingPipelineSeconds('DEVELOPING')
+    );
+    expect(estimateRemainingPipelineSeconds('DEVELOPING')).toBeGreaterThan(
+      estimateRemainingPipelineSeconds('MERGING')
+    );
+    expect(estimateRemainingPipelineSeconds('MERGED_TO_DEVELOP')).toBe(0);
   });
 });

@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import type { DemoScenarioId, WorkflowState } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
+import { useLiveExecutionTiming } from '@/hooks/useLiveExecutionTiming';
 import { AGENT_DEFINITIONS, DEMO_SCENARIOS } from '@/lib/constants/agents';
 import { STAGE_HINTS, SYSTEM_BADGE_STYLES } from '@/lib/constants/stageHints';
 import { cn, formatTimeShort } from '@/lib/utils/format';
@@ -233,12 +234,6 @@ export function WorkflowView() {
       : 'AI Not Configured';
   }, [agentMeta, stageHint.agentId, isProd, prodLive.ai]);
 
-  const activeStepIdx = useMemo(() => {
-    if (!activeTicket) return 0;
-    const idx = pipelineSteps.findIndex((s) => s.states.includes(activeTicket.state));
-    return idx >= 0 ? idx : 0;
-  }, [activeTicket, pipelineSteps]);
-
   const activeProgress = useMemo(
     () =>
       activeTicket
@@ -250,6 +245,17 @@ export function WorkflowView() {
         : null,
     [activeTicket, tenantApprovals, activeProject]
   );
+
+  const timing = useLiveExecutionTiming(activeTicket, autoRun);
+
+  const activeStepIdx = useMemo(() => {
+    if (!activeTicket) return 0;
+    if (activeProgress) {
+      return Math.max(0, Math.min(pipelineSteps.length - 1, activeProgress.currentStepNum - 1));
+    }
+    const idx = pipelineSteps.findIndex((s) => s.states.includes(activeTicket.state));
+    return idx >= 0 ? idx : 0;
+  }, [activeTicket, activeProgress, pipelineSteps]);
 
   const isThisAutoRunning = Boolean(
     activeTicket && autoRun.ticketId === activeTicket.id && autoRun.status === 'running'
@@ -555,25 +561,37 @@ export function WorkflowView() {
 
             <div className="mt-3 space-y-1">
               {pipelineSteps.map((step, idx) => {
-                const isCurrent = step.states.includes(activeTicket.state);
-                const isCompleted =
-                  activeTicket.state === 'MERGED_TO_DEVELOP' || idx < activeStepIdx;
-                const isHumanWaiting =
-                  isCurrent && ['NEEDS_INFO', 'SPEC_APPROVAL', 'ESCALATED'].includes(activeTicket.state);
-                const isFailureLoop =
-                  isCurrent && ['TESTS_FAILED', 'CHANGES_REQUESTED', 'REJECTED'].includes(activeTicket.state);
+                const stepStage = activeProgress?.stages.find((st) => st.id === step.id);
+                const stageStatus = stepStage?.status ?? 'PENDING';
+                const isCompleted = stageStatus === 'PASS';
+                const isFailureLoop = stageStatus === 'FAIL';
+                const isHumanWaiting = stageStatus === 'ACTION';
+                const isStoppedStep = stageStatus === 'STOPPED';
+                const isCurrent =
+                  stageStatus === 'RUNNING' ||
+                  (idx === activeStepIdx && !isCompleted && !isFailureLoop && !isHumanWaiting && !isStoppedStep);
 
                 return (
                   <React.Fragment key={step.id}>
                     <button
                       type="button"
-                      onClick={() => setSelectedStage(isCurrent ? activeTicket.state : step.states[0])}
+                      onClick={() =>
+                        setSelectedStage(
+                          step.states.includes(activeTicket.state)
+                            ? activeTicket.state
+                            : (isFailureLoop || isHumanWaiting) && activeTicket.state === 'ESCALATED'
+                            ? 'ESCALATED'
+                            : step.states[0]
+                        )
+                      }
                       className={cn(
                         'flex w-full items-start gap-3 rounded-xl border p-3 text-left transition-all',
                         isFailureLoop
                           ? 'border-rose-300 bg-rose-50/70 ring-1 ring-rose-200'
                           : isHumanWaiting
                           ? 'border-amber-300 bg-amber-50/70 ring-1 ring-amber-200'
+                          : isStoppedStep
+                          ? 'border-rose-200 bg-rose-50/40'
                           : isCurrent
                           ? 'border-blue-400 bg-blue-50/60 ring-1 ring-blue-200'
                           : isCompleted
@@ -583,7 +601,7 @@ export function WorkflowView() {
                     >
                       {/* Status Indicator Circle */}
                       <div className="mt-0.5 shrink-0">
-                        {isCompleted && !isCurrent ? (
+                        {isCompleted ? (
                           <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-600 text-white">
                             <Check className="h-3.5 w-3.5 stroke-[2.5]" />
                           </span>
@@ -594,6 +612,10 @@ export function WorkflowView() {
                         ) : isHumanWaiting ? (
                           <span className="flex h-6 w-6 items-center justify-center rounded-full bg-amber-500 text-white">
                             <AlertTriangle className="h-3.5 w-3.5" />
+                          </span>
+                        ) : isStoppedStep ? (
+                          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-rose-300 text-rose-900">
+                            <Square className="h-3 w-3 fill-current" />
                           </span>
                         ) : isCurrent ? (
                           <span className="relative flex h-6 w-6 items-center justify-center rounded-full bg-blue-600 text-white">
@@ -616,12 +638,17 @@ export function WorkflowView() {
                           <span className="truncate text-xs font-bold text-neutral-900">
                             {step.title}
                           </span>
-                          {isCompleted && !isCurrent && (
+                          {isCompleted && (
                             <span className="shrink-0 font-mono text-[10px] font-bold text-emerald-700">
                               DONE
                             </span>
                           )}
-                          {isCurrent && (
+                          {isStoppedStep && (
+                            <span className="shrink-0 rounded-full bg-rose-200 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-rose-900">
+                              STOPPED
+                            </span>
+                          )}
+                          {(isCurrent || isFailureLoop || isHumanWaiting) && !isCompleted && (
                             <span
                               className={cn(
                                 'shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase',
@@ -632,17 +659,30 @@ export function WorkflowView() {
                                   : 'bg-blue-600 text-white'
                               )}
                             >
-                              {isFailureLoop ? 'LOOP BACK' : isHumanWaiting ? 'ACTION' : 'RUNNING'}
+                              {isFailureLoop
+                                ? activeTicket.state === 'TESTS_FAILED' ||
+                                  activeTicket.state === 'CHANGES_REQUESTED'
+                                  ? 'LOOP BACK'
+                                  : 'FAILED'
+                                : isHumanWaiting
+                                ? 'ACTION'
+                                : 'RUNNING'}
                             </span>
                           )}
                         </div>
                         <div className="mt-0.5 text-[11px] text-neutral-600">
                           {step.agentLabel} · <span className="font-mono text-[10px]">{step.model}</span>
                         </div>
-                        {step.isolationNote && (
-                          <div className="mt-1 text-[10px] font-medium text-neutral-500">
-                            {step.isolationNote}
+                        {isFailureLoop && stepStage?.summary ? (
+                          <div className="mt-1 line-clamp-2 text-[10px] font-medium text-rose-700">
+                            {stepStage.summary}
                           </div>
+                        ) : (
+                          step.isolationNote && (
+                            <div className="mt-1 text-[10px] font-medium text-neutral-500">
+                              {step.isolationNote}
+                            </div>
+                          )
                         )}
                       </div>
                     </button>
@@ -700,6 +740,18 @@ export function WorkflowView() {
                         className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-900"
                       >
                         <Pause className="h-3 w-3" /> PAUSED
+                      </span>
+                    )}
+                    {(isThisAutoRunning || timing.elapsedSec > 0) && (
+                      <span
+                        data-testid="workflow-live-timing"
+                        className="inline-flex items-center gap-1 rounded-full bg-neutral-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-neutral-700"
+                      >
+                        <Clock className="h-3 w-3 text-blue-600" />
+                        {timing.elapsedLabel}
+                        {isThisAutoRunning && timing.remainingLabel
+                          ? ` · ${timing.remainingLabel}`
+                          : ''}
                       </span>
                     )}
                     <span className="inline-flex items-center font-mono text-[11px] text-neutral-500">
@@ -819,43 +871,57 @@ export function WorkflowView() {
 
               {/* Live Progress & Pass/Fail Summary Strip */}
               {activeProgress && (
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-neutral-100 pt-3 text-xs">
-                  <div className="flex min-w-[200px] flex-1 items-center gap-3">
-                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-neutral-100">
-                      <div
-                        className={cn(
-                          'h-full rounded-full transition-all duration-300',
-                          activeProgress.isMerged
-                            ? 'bg-emerald-500'
-                            : activeProgress.hasFailure
-                            ? 'bg-rose-500'
-                            : 'bg-blue-600'
-                        )}
-                        style={{ width: `${Math.max(6, activeProgress.percent)}%` }}
-                      />
+                <div className="mt-4 space-y-2 border-t border-neutral-100 pt-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex min-w-[200px] flex-1 items-center gap-3">
+                      <div className="h-2 flex-1 overflow-hidden rounded-full bg-neutral-100">
+                        <div
+                          className={cn(
+                            'h-full rounded-full transition-all duration-300',
+                            activeProgress.isMerged
+                              ? 'bg-emerald-500'
+                              : activeProgress.hasFailure
+                              ? 'bg-rose-500'
+                              : 'bg-blue-600'
+                          )}
+                          style={{ width: `${Math.max(6, activeProgress.percent)}%` }}
+                        />
+                      </div>
+                      <span className="font-mono text-[11px] font-bold text-neutral-700">
+                        {activeProgress.percent}% · Step {activeProgress.currentStepNum}/{activeProgress.totalSteps}
+                      </span>
                     </div>
-                    <span className="font-mono text-[11px] font-bold text-neutral-700">
-                      {activeProgress.percent}% · Step {activeProgress.currentStepNum}/{activeProgress.totalSteps}
-                    </span>
+                    <div className="flex items-center gap-2 font-mono text-[11px]">
+                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-bold text-emerald-700">
+                        ✓ {activeProgress.passedChecks} Pass
+                      </span>
+                      <span
+                        className={cn(
+                          'rounded-full px-2 py-0.5 font-bold',
+                          activeProgress.failedChecks > 0
+                            ? 'bg-rose-50 text-rose-700'
+                            : 'bg-neutral-100 text-neutral-500'
+                        )}
+                      >
+                        ✕ {activeProgress.failedChecks} Fail
+                      </span>
+                      <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-neutral-600">
+                        {activeProgress.pendingChecks} Pending
+                      </span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 font-mono text-[11px]">
-                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-bold text-emerald-700">
-                      ✓ {activeProgress.passedChecks} Pass
-                    </span>
-                    <span
-                      className={cn(
-                        'rounded-full px-2 py-0.5 font-bold',
-                        activeProgress.failedChecks > 0
-                          ? 'bg-rose-50 text-rose-700'
-                          : 'bg-neutral-100 text-neutral-500'
-                      )}
-                    >
-                      ✕ {activeProgress.failedChecks} Fail
-                    </span>
-                    <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-neutral-600">
-                      {activeProgress.pendingChecks} Pending
-                    </span>
-                  </div>
+                  {activeProgress.hasFailure && activeProgress.failureReason ? (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] font-medium text-rose-800">
+                      <strong className="font-semibold">Failure / Escalation:</strong> {activeProgress.failureReason}
+                    </div>
+                  ) : (
+                    timing.phaseText &&
+                    (isThisAutoRunning || isThisPaused) && (
+                      <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-[11px] font-medium text-blue-900">
+                        {timing.phaseText}
+                      </div>
+                    )
+                  )}
                 </div>
               )}
             </div>

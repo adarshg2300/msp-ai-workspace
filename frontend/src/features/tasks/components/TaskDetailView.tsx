@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   GitBranch,
   GitPullRequest,
   Loader2,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 import type { WorkflowState } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
+import { useLiveExecutionTiming } from '@/hooks/useLiveExecutionTiming';
 import { AGENT_DEFINITIONS } from '@/lib/constants/agents';
 import { cn, formatCurrency, formatDateTime, formatDurationMs, formatTimeShort } from '@/lib/utils/format';
 import { computeTaskProgress } from '@/lib/utils/taskProgress';
@@ -86,6 +88,7 @@ export function TaskDetailView() {
   const [selectedStage, setSelectedStage] = useState<WorkflowState>(ticket?.state ?? 'NEW');
   const [expandedFiles, setExpandedFiles] = useState<Record<string, boolean>>({});
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const timing = useLiveExecutionTiming(ticket, autoRun);
 
   if (!ticket) {
     return (
@@ -148,6 +151,13 @@ export function TaskDetailView() {
               {isPaused && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-900">
                   <Pause className="h-3 w-3" /> PAUSED
+                </span>
+              )}
+              {(isRunning || timing.elapsedSec > 0) && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                  <Clock className="h-3 w-3 text-blue-600" />
+                  {timing.elapsedLabel}
+                  {isRunning && timing.remainingLabel ? ` · ${timing.remainingLabel}` : ''}
                 </span>
               )}
             </div>
@@ -218,43 +228,55 @@ export function TaskDetailView() {
         </div>
 
         {/* Live Progress & Pass/Fail Strip */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-100 bg-slate-50/70 px-3.5 py-2.5 text-xs">
-          <div className="flex min-w-[220px] flex-1 items-center gap-3">
-            <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-200">
-              <div
-                className={cn(
-                  'h-full rounded-full transition-all duration-300',
-                  progress.isMerged
-                    ? 'bg-emerald-500'
-                    : progress.hasFailure
-                    ? 'bg-rose-500'
-                    : 'bg-blue-600'
-                )}
-                style={{ width: `${Math.max(6, progress.percent)}%` }}
-              />
+        <div className="mt-4 space-y-2 rounded-lg border border-slate-100 bg-slate-50/70 px-3.5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-[220px] flex-1 items-center gap-3">
+              <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-200">
+                <div
+                  className={cn(
+                    'h-full rounded-full transition-all duration-300',
+                    progress.isMerged
+                      ? 'bg-emerald-500'
+                      : progress.hasFailure
+                      ? 'bg-rose-500'
+                      : 'bg-blue-600'
+                  )}
+                  style={{ width: `${Math.max(6, progress.percent)}%` }}
+                />
+              </div>
+              <span className="font-mono text-[11px] font-bold text-ink-800">
+                {progress.percent}% · Step {progress.currentStepNum}/{progress.totalSteps} ({progress.currentStageTitle})
+              </span>
             </div>
-            <span className="font-mono text-[11px] font-bold text-ink-800">
-              {progress.percent}% · Step {progress.currentStepNum}/{progress.totalSteps} ({progress.currentStageTitle})
-            </span>
+            <div className="flex items-center gap-2 font-mono text-[11px]">
+              <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-bold text-emerald-800">
+                ✓ {progress.passedChecks} Pass
+              </span>
+              <span
+                className={cn(
+                  'rounded-full px-2 py-0.5 font-bold',
+                  progress.failedChecks > 0
+                    ? 'bg-rose-100 text-rose-800'
+                    : 'bg-slate-200 text-slate-600'
+                )}
+              >
+                ✕ {progress.failedChecks} Fail
+              </span>
+              <span className="rounded-full bg-slate-200 px-2 py-0.5 text-slate-700">
+                {progress.pendingChecks} Pending
+              </span>
+            </div>
           </div>
-          <div className="flex items-center gap-2 font-mono text-[11px]">
-            <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-bold text-emerald-800">
-              ✓ {progress.passedChecks} Pass
-            </span>
-            <span
-              className={cn(
-                'rounded-full px-2 py-0.5 font-bold',
-                progress.failedChecks > 0
-                  ? 'bg-rose-100 text-rose-800'
-                  : 'bg-slate-200 text-slate-600'
-              )}
-            >
-              ✕ {progress.failedChecks} Fail
-            </span>
-            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-slate-700">
-              {progress.pendingChecks} Pending
-            </span>
-          </div>
+          {progress.hasFailure && progress.failureReason ? (
+            <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-800">
+              {progress.failureReason}
+            </div>
+          ) : (
+            timing.phaseText &&
+            isRunning && (
+              <div className="text-[11px] font-medium text-blue-800">{timing.phaseText}</div>
+            )
+          )}
         </div>
 
         {/* 9 Tabs Navigation */}
