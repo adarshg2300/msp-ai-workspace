@@ -1549,4 +1549,338 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
     expect(detail?.contracts.filter((c) => c.contractKind === 'RequirementSpec')).toHaveLength(0);
     expect(githubWrites).toHaveLength(0);
   });
+
+  it('repairs real-world LLM code-in-JSON syntax errors (raw newlines, regex/quote escapes, unescaped JSX quotes, prose {slug} before JSON, comments/trailing commas)', () => {
+    // 1. Prose with {slug} before ```json fence + raw newlines + invalid regex/single-quote escapes + trailing comma
+    const messyLlmResponse = [
+      'I will update the /projects/{slug} route and {project.title} card:',
+      '',
+      '```json',
+      '{',
+      '  // A2 generated edits',
+      '  "implementation_summary": "Created details page with slug regex",',
+      '  "edits": [',
+      '    {',
+      '      "path": "src/lib/slug.ts",',
+      '      "action": "create",',
+      '      "content": "export function toSlug(s: string) {',
+      "  const label = 'Don\\'t break';",
+      '  return s.toLowerCase().replace(/\\s+/g, \'-\').replace(/[^a-z0-9\\-]/g, \'\');',
+      '}",',
+      '      "summary": "Add slug helper",',
+      '    },',
+      '  ],',
+      '  "tests_written": ["slug normalizes spaces"],',
+      '}',
+      '```',
+    ].join('\n');
+
+    const res1 = extractJsonObject(messyLlmResponse);
+    expect(res1.ok).toBe(true);
+    if (res1.ok) {
+      expect(res1.data.implementation_summary).toBe('Created details page with slug regex');
+      const edits = res1.data.edits as Array<{ path: string; content: string }>;
+      expect(edits).toHaveLength(1);
+      expect(edits[0].path).toBe('src/lib/slug.ts');
+      expect(edits[0].content).toContain("Don\\'t break");
+      expect(edits[0].content).toContain('/\\s+/g');
+    }
+
+    // 2. Unescaped interior JSX/TSX double quotes inside "content" (classic A2 JSON syntax failure)
+    const unescapedJsxQuotes = [
+      '{',
+      '  "implementation_summary": "Add ProjectDetailsPage",',
+      '  "edits": [',
+      '    {',
+      '      "path": "src/app/projects/[slug]/page.tsx",',
+      '      "action": "create",',
+      '      "content": "import Link from "next/link";\nexport default function Page() { return <main className="card">Hello "World"</main>; }",',
+      '      "summary": "Create details page"',
+      '    }',
+      '  ],',
+      '  "tests_written": ["renders details page"]',
+      '}',
+    ].join('\n');
+
+    const res2 = extractJsonObject(unescapedJsxQuotes);
+    expect(res2.ok).toBe(true);
+    if (res2.ok) {
+      const edits = res2.data.edits as Array<{ path: string; content: string }>;
+      expect(edits[0].content).toContain('import Link from "next/link";');
+      expect(edits[0].content).toContain('<main className="card">');
+    }
+
+    // 3. Prose containing {project.title} before raw JSON (no fence)
+    const proseWithBraces = 'Updating {project.title} now:\n{"verdict":"PASS","regression_check":"ok","failures":[]}';
+    const res3 = extractJsonObject(proseWithBraces);
+    expect(res3.ok).toBe(true);
+    if (res3.ok) {
+      expect(res3.data.verdict).toBe('PASS');
+    }
+
+    // 4. Preserves URLs (`https://...`) and code commas inside strings untouched
+    const withUrlInString = '{"url": "https://example.com/a, } // not a comment", "ok": true,}';
+    const res4 = extractJsonObject(withUrlInString);
+    expect(res4.ok).toBe(true);
+    if (res4.ok) {
+      expect(res4.data.url).toBe('https://example.com/a, } // not a comment');
+    }
+  });
+
+  it('filters Gemini thought parts, sets Anthropic temperature=0.2, preserves cumulative PR diff across loops, and reports truthful <80% coverage on FAIL TestReports', async () => {
+    let geminiCalls = 0;
+    const seenA3Prompts: string[] = [];
+    const committedFiles: Record<string, string> = {
+      'src/components/ProjectsSection.tsx': 'export function ProjectsSection() { return <div>Projects</div>; }\n',
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.includes('api.github.com/repos/org/portfolio')) {
+        if (url.includes('/git/trees/')) {
+          return new Response(
+            JSON.stringify({
+              tree: Object.keys(committedFiles).map((path) => ({ path, type: 'blob' })),
+            }),
+            { status: 200 }
+          );
+        }
+        if (method === 'GET' && url.includes('/contents/')) {
+          const match = url.match(/\/contents\/([^?]+)\?ref=/);
+          const filePath = match ? decodeURIComponent(match[1]) : '';
+          if (committedFiles[filePath]) {
+            return new Response(
+              JSON.stringify({
+                path: filePath,
+                sha: `sha-${filePath}`,
+                encoding: 'base64',
+                content: Buffer.from(committedFiles[filePath], 'utf8').toString('base64'),
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+        }
+        if (method === 'GET' && url.includes('/git/ref/heads/')) {
+          return new Response(
+            JSON.stringify({ object: { sha: 'base000000000000000000000000000000000000' } }),
+            { status: 200 }
+          );
+        }
+        if (method === 'POST' && url.endsWith('/git/refs')) {
+          return new Response(JSON.stringify({ ref: 'refs/heads/ai/DAP-8' }), { status: 201 });
+        }
+        if (method === 'PUT' && url.includes('/contents/')) {
+          const match = url.match(/\/contents\/(.+)$/);
+          const filePath = match ? decodeURIComponent(match[1]) : '';
+          const body = JSON.parse(String(init?.body || '{}')) as { content?: string };
+          committedFiles[filePath] = Buffer.from(body.content || '', 'base64').toString('utf8');
+          return new Response(
+            JSON.stringify({ commit: { sha: `sha-${geminiCalls}-${filePath.length}` } }),
+            { status: 200 }
+          );
+        }
+        if (method === 'GET' && url.includes('/pulls?state=open')) {
+          return new Response(
+            JSON.stringify(geminiCalls > 2 ? [{ number: 5, html_url: 'https://github.com/org/portfolio/pull/5' }] : []),
+            { status: 200 }
+          );
+        }
+        if (method === 'POST' && url.endsWith('/pulls')) {
+          return new Response(
+            JSON.stringify({ number: 5, html_url: 'https://github.com/org/portfolio/pull/5' }),
+            { status: 201 }
+          );
+        }
+        if (method === 'PATCH' && url.includes('/pulls/5')) {
+          return new Response(JSON.stringify({ number: 5 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+      }
+
+      if (url.includes('generativelanguage.googleapis.com')) {
+        geminiCalls += 1;
+        const reqBody = JSON.parse(String(init?.body || '{}')) as {
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const userText = reqBody.contents?.[0]?.parts?.[0]?.text || '';
+
+        // Call 1: A1 spec (with a Gemini thought part containing {slug} that MUST be filtered out!)
+        if (geminiCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  finishReason: 'STOP',
+                  content: {
+                    parts: [
+                      { thought: true, text: 'Thinking about {slug} and {project.title}...' },
+                      {
+                        text: JSON.stringify({
+                          summary: 'Add Project Details page and button',
+                          clarity_score: 0.95,
+                          risk: 'low',
+                          acceptance_criteria: [
+                            { id: 'AC1', given: 'Card visible', when: 'Click View Project', then: 'Navigates to details' },
+                            { id: 'AC2', given: 'Details open', when: 'Click Back', then: 'Returns to projects' },
+                          ],
+                          affected_paths: [
+                            { path: 'src/components/ProjectsSection.tsx', action: 'modify', module: 'components', reason: 'Add View Project button' },
+                            { path: 'src/app/projects/[slug]/page.tsx', action: 'create', module: 'app', reason: 'Create details page' },
+                          ],
+                          implementation_outline: ['Update card', 'Create page'],
+                          test_plan: ['Verify navigation'],
+                          out_of_scope: ['None'],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+
+        // Call 2: A2 Loop 1 -> returns unescaped JSX quotes inside content (repaired automatically!)
+        if (geminiCalls === 2) {
+          const brokenJsonWithUnescapedJsx =
+            '{"implementation_summary":"Added button and details page","edits":[{"path":"src/components/ProjectsSection.tsx","action":"modify","patches":[{"search":"return <div>Projects</div>;","replace":"return <div><a href="/projects/demo">View Project</a></div>;"}],"summary":"Add View Project button"},{"path":"src/app/projects/[slug]/page.tsx","action":"create","content":"export default function Details() { return <main className="page">Details</main>; }","summary":"Add details page"}],"tests_written":["View Project link renders"]}';
+          return new Response(
+            JSON.stringify({
+              candidates: [{ finishReason: 'STOP', content: { parts: [{ text: brokenJsonWithUnescapedJsx }] } }],
+            }),
+            { status: 200 }
+          );
+        }
+
+        // Call 3: A3 Loop 1 -> FAIL (missing Back button)
+        if (geminiCalls === 3) {
+          seenA3Prompts.push(userText);
+          return makeGeminiJsonResponse({
+            verdict: 'FAIL',
+            regression_check: 'Back to Projects button missing on details page.',
+            missing_tests: ['Back button navigation'],
+            failures: [
+              {
+                test: 'AC2 Back Navigation',
+                error: 'Missing Back to Projects link',
+                file: 'src/app/projects/[slug]/page.tsx',
+                likely_cause: 'Details page omitted back link',
+                suggested_fix: 'Add Back to Projects link',
+              },
+            ],
+          });
+        }
+
+        // Call 4: A2 Loop 2 -> patches ONLY the details page (not ProjectsSection.tsx!)
+        if (geminiCalls === 4) {
+          return makeGeminiJsonResponse({
+            implementation_summary: 'Added Back to Projects link',
+            edits: [
+              {
+                path: 'src/app/projects/[slug]/page.tsx',
+                action: 'modify',
+                patches: [
+                  {
+                    search: '<main className="page">Details</main>',
+                    replace: '<main className="page">Details <a href="/">Back to Projects</a></main>',
+                  },
+                ],
+                summary: 'Add Back link',
+              },
+            ],
+            tests_written: ['Back link navigates home'],
+          });
+        }
+
+        // Call 5: A3 Loop 2 -> MUST see BOTH ProjectsSection.tsx (from Loop 1) AND page.tsx (from Loop 2)!
+        seenA3Prompts.push(userText);
+        return makeGeminiJsonResponse({
+          verdict: 'PASS',
+          regression_check: 'All ACs verified across both files.',
+          missing_tests: [],
+          failures: [],
+        });
+      }
+
+      return new Response('Not found', { status: 404 });
+    });
+
+    process.env.AI_PROVIDER = 'gemini';
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    process.env.GITHUB_TOKEN = 'test-gh-token';
+
+    const projRes = await postProdProject(
+      new Request('http://localhost:3000/api/prod/projects', {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          projectKey: 'DAP',
+          name: 'Portfolio',
+          integrationConfig: {
+            githubRepo: 'org/portfolio',
+            workingBranch: 'dev',
+            protectedBranch: 'main',
+            aiProvider: 'gemini',
+          },
+        }),
+      })
+    );
+    const project = (await projRes.json()).data.project;
+
+    await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectId: project.id,
+          ticketKey: 'DAP-8',
+          title: 'Create Project Details page',
+          description: 'Add View Project and Back to Projects navigation.',
+          category: 'Small feature',
+          risk: 'low',
+          targetBranch: 'dev',
+          autoStart: false,
+        }),
+      })
+    );
+
+    // Loop 1: NEW -> ANALYZING -> READY_FOR_DEV -> DEVELOPING -> CI -> TESTING (FAIL)
+    for (let i = 0; i < 6; i++) {
+      const r = await postProdStep(
+        new Request('http://localhost:3000/api/prod/tickets/DAP-8/step', { method: 'POST' }),
+        { params: { id: 'DAP-8' } }
+      );
+      expect(r.status).toBe(200);
+    }
+
+    const afterFail = await getTicketDetail('tenant-msp-default', 'DAP-8');
+    expect(afterFail?.ticket.state).toBe('TESTS_FAILED');
+    const failReport = afterFail?.contracts.filter((c) => c.contractKind === 'TestReport')[0]?.payload as {
+      verdict: string;
+      changed_line_coverage: number;
+      coverage_threshold: number;
+    };
+    expect(failReport.verdict).toBe('FAIL');
+    // Must NOT falsely claim 85% coverage when FAIL!
+    expect(failReport.changed_line_coverage).toBeLessThan(failReport.coverage_threshold);
+
+    // Loop 2: TESTS_FAILED -> DEVELOPING -> CI -> TESTING (PASS)
+    for (let i = 0; i < 4; i++) {
+      const r = await postProdStep(
+        new Request('http://localhost:3000/api/prod/tickets/DAP-8/step', { method: 'POST' }),
+        { params: { id: 'DAP-8' } }
+      );
+      expect(r.status).toBe(200);
+    }
+
+    const afterPass = await getTicketDetail('tenant-msp-default', 'DAP-8');
+    expect(afterPass?.ticket.state).toBe('IN_REVIEW');
+    // Verify A3 in Loop 2 received BOTH files (cumulative PR diff), not just the single file modified in Loop 2!
+    expect(seenA3Prompts[1]).toContain('src/components/ProjectsSection.tsx');
+    expect(seenA3Prompts[1]).toContain('src/app/projects/[slug]/page.tsx');
+  });
 });

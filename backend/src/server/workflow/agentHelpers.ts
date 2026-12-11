@@ -15,7 +15,8 @@ export type JsonExtractionResult =
   | { ok: true; data: Record<string, unknown> }
   | { ok: false; reason: string };
 
-function extractBalancedJsonObject(text: string): { jsonSlice: string | null; unclosed: boolean } {
+function extractAllBalancedJsonObjects(text: string): { slices: string[]; unclosed: boolean } {
+  const slices: string[] = [];
   let start = -1;
   let depth = 0;
   let inString = false;
@@ -46,67 +47,461 @@ function extractBalancedJsonObject(text: string): { jsonSlice: string | null; un
       if (depth > 0) {
         depth -= 1;
         if (depth === 0 && start !== -1) {
-          return { jsonSlice: text.slice(start, i + 1), unclosed: false };
+          slices.push(text.slice(start, i + 1));
+          start = -1;
         }
       }
     }
   }
 
-  return { jsonSlice: null, unclosed: start !== -1 && (depth > 0 || inString) };
+  return { slices, unclosed: start !== -1 && (depth > 0 || inString) };
+}
+
+const VALID_SIMPLE_JSON_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']);
+const HEX_4_RE = /^[0-9a-fA-F]{4}$/;
+
+/**
+ * Safely repairs common LLM JSON formatting issues without corrupting code strings:
+ * - Escapes raw unescaped control chars (\n, \r, \t, <0x20) inside strings
+ * - Doubles invalid backslash escapes inside strings (\', \`, \$, \s, \d, \w, \., etc.)
+ * - Strips JS-style // and /* comments ONLY outside strings
+ * - Removes trailing commas before } or ] ONLY outside strings
+ */
+function sanitizeJsonCandidate(input: string): string {
+  const out: string[] = [];
+  let inString = false;
+  const len = input.length;
+
+  for (let i = 0; i < len; i++) {
+    const ch = input[i];
+
+    if (inString) {
+      if (ch === '\\') {
+        const next = input[i + 1];
+        if (next === undefined) {
+          out.push('\\\\');
+          continue;
+        }
+        if (VALID_SIMPLE_JSON_ESCAPES.has(next)) {
+          out.push('\\', next);
+          i += 1;
+          continue;
+        }
+        if (next === 'u' && HEX_4_RE.test(input.slice(i + 2, i + 6))) {
+          out.push(input.slice(i, i + 6));
+          i += 5;
+          continue;
+        }
+        // Invalid JSON escape (e.g. \', \`, \$, \s, \d, \w, \., malformed \u) -> double the backslash
+        out.push('\\\\');
+        continue;
+      }
+
+      if (ch === '"') {
+        inString = false;
+        out.push(ch);
+        continue;
+      }
+
+      const code = ch.charCodeAt(0);
+      if (ch === '\n') {
+        out.push('\\n');
+      } else if (ch === '\r') {
+        out.push('\\r');
+      } else if (ch === '\t') {
+        out.push('\\t');
+      } else if (code < 0x20) {
+        out.push(`\\u${code.toString(16).padStart(4, '0')}`);
+      } else {
+        out.push(ch);
+      }
+      continue;
+    }
+
+    // Outside strings
+    if (ch === '"') {
+      inString = true;
+      out.push(ch);
+      continue;
+    }
+
+    // Strip single-line // comments outside strings
+    if (ch === '/' && input[i + 1] === '/') {
+      i += 2;
+      while (i < len && input[i] !== '\n' && input[i] !== '\r') i += 1;
+      if (i < len) out.push(input[i]);
+      continue;
+    }
+
+    // Strip block /* ... */ comments outside strings
+    if (ch === '/' && input[i + 1] === '*') {
+      i += 2;
+      while (i < len - 1 && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
+      i += 1;
+      continue;
+    }
+
+    // Skip trailing commas before } or ] outside strings
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < len) {
+        const w = input[j];
+        if (w === ' ' || w === '\t' || w === '\r' || w === '\n') {
+          j += 1;
+          continue;
+        }
+        if (w === '/' && input[j + 1] === '/') {
+          j += 2;
+          while (j < len && input[j] !== '\n' && input[j] !== '\r') j += 1;
+          continue;
+        }
+        if (w === '/' && input[j + 1] === '*') {
+          j += 2;
+          while (j < len - 1 && !(input[j] === '*' && input[j + 1] === '/')) j += 1;
+          j += 2;
+          continue;
+        }
+        break;
+      }
+      if (j < len && (input[j] === '}' || input[j] === ']')) {
+        continue;
+      }
+    }
+
+    out.push(ch);
+  }
+
+  return out.join('');
+}
+
+function skipWs(text: string, from: number): number {
+  let j = from;
+  while (j < text.length) {
+    const ch = text[j];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      j += 1;
+    } else {
+      break;
+    }
+  }
+  return j;
+}
+
+function isValidPostClosingBrace(text: string, braceIdx: number): boolean {
+  const after = skipWs(text, braceIdx + 1);
+  if (after >= text.length) return true;
+  const ch = text[after];
+  return ch === ',' || ch === '}' || ch === ']';
+}
+
+function looksLikeObjectKeyAt(text: string, quoteIdx: number): boolean {
+  if (text[quoteIdx] !== '"') return false;
+  let k = quoteIdx + 1;
+  while (k < text.length) {
+    const ch = text[k];
+    if (ch === '\\') {
+      k += 2;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') return false;
+    if (ch === '"') {
+      const afterKey = skipWs(text, k + 1);
+      return text[afterKey] === ':';
+    }
+    k += 1;
+  }
+  return false;
+}
+
+function looksLikeJsonValueStart(text: string, idx: number): boolean {
+  if (idx >= text.length) return false;
+  const ch = text[idx];
+  if (ch === '"' || ch === '{' || ch === '[' || ch === '-' || (ch >= '0' && ch <= '9')) {
+    return true;
+  }
+  return (
+    text.startsWith('true', idx) ||
+    text.startsWith('false', idx) ||
+    text.startsWith('null', idx)
+  );
 }
 
 /**
- * Robustly extracts a JSON object from LLM responses, handling outer markdown fences
- * even when code strings inside the JSON contain backticks, and detects truncated JSON.
+ * Fallback repair pass for LLM code-in-JSON outputs where interior double quotes
+ * (e.g., JSX `className="card"` or `import Link from "next/link"`) were left unescaped.
+ * Uses container-aware lookahead so only non-closing quotes inside string values are escaped.
+ */
+function repairUnescapedInteriorQuotes(input: string): string {
+  type Container =
+    | { kind: 'object'; phase: 'key_or_end' | 'colon' | 'value' | 'comma_or_end' }
+    | { kind: 'array'; phase: 'value_or_end' | 'comma_or_end' };
+
+  const stack: Container[] = [];
+  const out: string[] = [];
+  const len = input.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = input[i];
+    const top = stack[stack.length - 1];
+
+    if (ch === '"') {
+      const isKey = top?.kind === 'object' && top.phase === 'key_or_end';
+      const isObjVal = top?.kind === 'object' && top.phase === 'value';
+      const isArrVal = top?.kind === 'array' && top.phase === 'value_or_end';
+
+      out.push('"');
+      i += 1;
+
+      while (i < len) {
+        const sCh = input[i];
+        if (sCh === '\\') {
+          const next = input[i + 1];
+          if (next === undefined) {
+            out.push('\\\\');
+            i += 1;
+            break;
+          }
+          if (VALID_SIMPLE_JSON_ESCAPES.has(next)) {
+            out.push('\\', next);
+            i += 2;
+            continue;
+          }
+          if (next === 'u' && HEX_4_RE.test(input.slice(i + 2, i + 6))) {
+            out.push(input.slice(i, i + 6));
+            i += 6;
+            continue;
+          }
+          out.push('\\\\');
+          i += 1;
+          continue;
+        }
+
+        if (sCh === '"') {
+          const nextIdx = skipWs(input, i + 1);
+          const nextCh = input[nextIdx];
+          let isClosing = false;
+
+          if (isKey) {
+            isClosing = nextCh === ':';
+          } else if (isObjVal) {
+            if (nextIdx >= len) {
+              isClosing = true;
+            } else if (nextCh === '}' && isValidPostClosingBrace(input, nextIdx)) {
+              isClosing = true;
+            } else if (nextCh === ',') {
+              const afterComma = skipWs(input, nextIdx + 1);
+              isClosing =
+                (input[afterComma] === '}' && isValidPostClosingBrace(input, afterComma)) ||
+                looksLikeObjectKeyAt(input, afterComma);
+            }
+          } else if (isArrVal) {
+            if (nextIdx >= len) {
+              isClosing = true;
+            } else if (nextCh === ']' && isValidPostClosingBrace(input, nextIdx)) {
+              isClosing = true;
+            } else if (nextCh === ',') {
+              const afterComma = skipWs(input, nextIdx + 1);
+              isClosing =
+                (input[afterComma] === ']' && isValidPostClosingBrace(input, afterComma)) ||
+                looksLikeJsonValueStart(input, afterComma);
+            }
+          } else {
+            isClosing =
+              nextIdx >= len || nextCh === ',' || nextCh === '}' || nextCh === ']' || nextCh === ':';
+          }
+
+          if (isClosing) {
+            out.push('"');
+            i += 1;
+            break;
+          }
+          out.push('\\"');
+          i += 1;
+          continue;
+        }
+
+        const code = sCh.charCodeAt(0);
+        if (sCh === '\n') out.push('\\n');
+        else if (sCh === '\r') out.push('\\r');
+        else if (sCh === '\t') out.push('\\t');
+        else if (code < 0x20) out.push(`\\u${code.toString(16).padStart(4, '0')}`);
+        else out.push(sCh);
+        i += 1;
+      }
+
+      if (top) {
+        if (top.kind === 'object') {
+          top.phase = isKey ? 'colon' : 'comma_or_end';
+        } else {
+          top.phase = 'comma_or_end';
+        }
+      }
+      continue;
+    }
+
+    if (ch === '{') {
+      if (top) {
+        if (top.kind === 'object' && top.phase === 'value') top.phase = 'comma_or_end';
+        else if (top.kind === 'array' && top.phase === 'value_or_end') top.phase = 'comma_or_end';
+      }
+      stack.push({ kind: 'object', phase: 'key_or_end' });
+    } else if (ch === '[') {
+      if (top) {
+        if (top.kind === 'object' && top.phase === 'value') top.phase = 'comma_or_end';
+        else if (top.kind === 'array' && top.phase === 'value_or_end') top.phase = 'comma_or_end';
+      }
+      stack.push({ kind: 'array', phase: 'value_or_end' });
+    } else if (ch === '}' || ch === ']') {
+      stack.pop();
+    } else if (ch === ':' && top?.kind === 'object') {
+      top.phase = 'value';
+    } else if (ch === ',' && top) {
+      top.phase = top.kind === 'object' ? 'key_or_end' : 'value_or_end';
+    } else if (
+      top &&
+      ch !== ' ' &&
+      ch !== '\t' &&
+      ch !== '\r' &&
+      ch !== '\n' &&
+      ((top.kind === 'object' && top.phase === 'value') ||
+        (top.kind === 'array' && top.phase === 'value_or_end'))
+    ) {
+      top.phase = 'comma_or_end';
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  return sanitizeJsonCandidate(out.join(''));
+}
+
+function extractFencedCandidates(text: string): string[] {
+  const candidates: string[] = [];
+
+  // 1. Fence starting at beginning (strip only OUTER fence via lastIndexOf so inner ``` stay intact)
+  const leadingFence = text.match(/^```(?:json)?\s*\r?\n?/i);
+  if (leadingFence) {
+    let body = text.slice(leadingFence[0].length);
+    const lastFenceIdx = body.lastIndexOf('```');
+    if (lastFenceIdx !== -1) {
+      body = body.slice(0, lastFenceIdx).trim();
+    }
+    if (body) candidates.push(body);
+  }
+
+  // 2. Any ```json fence anywhere after intro prose (slice to LAST closing ```)
+  const jsonFenceRe = /```json\s*\r?\n?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = jsonFenceRe.exec(text)) !== null) {
+    let body = text.slice(m.index + m[0].length);
+    const lastFenceIdx = body.lastIndexOf('```');
+    if (lastFenceIdx !== -1) {
+      body = body.slice(0, lastFenceIdx).trim();
+    }
+    if (body && !candidates.includes(body)) {
+      candidates.push(body);
+    }
+  }
+
+  return candidates;
+}
+
+/**
+ * Robustly extracts a JSON object from LLM responses, handling:
+ * - Outer or prose-prefixed markdown fences (even when code inside JSON contains backticks)
+ * - Multiple `{...}` snippets in prose before the real JSON payload
+ * - Unescaped control characters, invalid backslash escapes (\', \s, \d, \$, etc.), JS comments, trailing commas
+ * - Unescaped interior double quotes in JSX/TSX/HTML code strings
+ * - Accurate detection of truncated JSON (output token limit)
  */
 export function extractJsonObject(raw: string): JsonExtractionResult {
-  const trimmed = (raw || '').trim();
+  const trimmed = (raw || '').replace(/^\uFEFF/, '').trim();
   if (!trimmed) {
     return { ok: false, reason: 'Empty response from AI provider' };
   }
 
-  const tryParse = (candidate: string): Record<string, unknown> | null => {
+  let lastParseError = '';
+
+  const parsePlainObject = (jsonText: string): Record<string, unknown> | null => {
     try {
-      const parsed = JSON.parse(candidate) as unknown;
+      const parsed = JSON.parse(jsonText) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return parsed as Record<string, unknown>;
       }
-    } catch {
-      // try trailing comma cleanup
-      try {
-        const cleaned = candidate.replace(/,\s*([}\]])/g, '$1');
-        const parsed = JSON.parse(cleaned) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        return null;
+    } catch (err) {
+      if (err instanceof Error) {
+        lastParseError = err.message;
       }
     }
     return null;
   };
 
-  const direct = tryParse(trimmed);
+  const tryParseWithRepair = (candidate: string): Record<string, unknown> | null => {
+    const clean = candidate.trim();
+    if (!clean) return null;
+
+    // Pass 1: strict JSON.parse (zero modification to already-valid JSON)
+    const strict = parsePlainObject(clean);
+    if (strict) return strict;
+
+    // Pass 2: safe sanitizer (raw control chars, invalid escapes, outside-string comments & trailing commas)
+    const sanitized = sanitizeJsonCandidate(clean);
+    if (sanitized !== clean) {
+      const repaired = parsePlainObject(sanitized);
+      if (repaired) return repaired;
+    }
+
+    // Pass 3: container-aware unescaped interior quote repair (JSX/TSX attributes & string literals)
+    const quoteRepaired = repairUnescapedInteriorQuotes(sanitized);
+    if (quoteRepaired !== sanitized) {
+      const parsedRepaired = parsePlainObject(quoteRepaired);
+      if (parsedRepaired) return parsedRepaired;
+    }
+
+    return null;
+  };
+
+  // 1. Direct parse/repair
+  const direct = tryParseWithRepair(trimmed);
   if (direct) return { ok: true, data: direct };
 
-  // Strip only the OUTER markdown code fence (last closing fence, not first inner fence)
-  let candidate = trimmed;
-  const openFence = candidate.match(/^```(?:json)?\s*\r?\n?/i);
-  if (openFence) {
-    candidate = candidate.slice(openFence[0].length);
-    const lastFenceIdx = candidate.lastIndexOf('```');
-    if (lastFenceIdx !== -1) {
-      candidate = candidate.slice(0, lastFenceIdx).trim();
-    }
-    const unfenced = tryParse(candidate);
-    if (unfenced) return { ok: true, data: unfenced };
+  // 2. Markdown fenced candidates (leading or after intro prose)
+  const fencedCandidates = extractFencedCandidates(trimmed);
+  for (const fc of fencedCandidates) {
+    const parsedFence = tryParseWithRepair(fc);
+    if (parsedFence) return { ok: true, data: parsedFence };
   }
 
-  const balanced = extractBalancedJsonObject(candidate);
-  if (balanced.jsonSlice) {
-    const parsedBalanced = tryParse(balanced.jsonSlice);
-    if (parsedBalanced) return { ok: true, data: parsedBalanced };
-    return { ok: false, reason: 'JSON syntax error inside response object' };
+  // 3. Scan ALL balanced top-level `{...}` blocks (prefer largest first so prose `{slug}` never shadows real JSON)
+  const primarySearchText = fencedCandidates[0] || trimmed;
+  const balanced = extractAllBalancedJsonObjects(primarySearchText);
+  const sortedSlices = [...balanced.slices].sort((a, b) => b.length - a.length);
+  for (const slice of sortedSlices) {
+    const parsedSlice = tryParseWithRepair(slice);
+    if (parsedSlice) return { ok: true, data: parsedSlice };
+  }
+
+  // 4. Fallback: slice from first `{` to last `}` (recovers when an interior unescaped quote threw off brace balance)
+  const firstBrace = primarySearchText.indexOf('{');
+  const lastBrace = primarySearchText.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const span = primarySearchText.slice(firstBrace, lastBrace + 1);
+    const parsedSpan = tryParseWithRepair(span);
+    if (parsedSpan) return { ok: true, data: parsedSpan };
+  }
+
+  if (balanced.unclosed && sortedSlices.length === 0) {
+    return {
+      ok: false,
+      reason: 'Truncated JSON response (unclosed brace or string, likely hit output token limit)',
+    };
+  }
+
+  if (sortedSlices.length > 0 || (firstBrace !== -1 && lastBrace > firstBrace)) {
+    const errSuffix = lastParseError ? `: ${lastParseError.slice(0, 140)}` : '';
+    return { ok: false, reason: `JSON syntax error inside response object${errSuffix}` };
   }
 
   return {

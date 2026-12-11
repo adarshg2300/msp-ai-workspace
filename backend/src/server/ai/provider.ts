@@ -228,7 +228,7 @@ export async function runCostOptimizedCompletion(
             agentId: req.agentId,
             apiKey: fallbackGroqKey,
             model: groqModel,
-            maxTokens,
+            maxTokens: Math.min(maxTokens, 8192),
             systemPrompt: req.systemPrompt,
             userPrompt: req.userPrompt,
             jsonMode: req.jsonMode,
@@ -243,11 +243,15 @@ export async function runCostOptimizedCompletion(
     const json = (await res.json()) as {
       candidates?: Array<{
         finishReason?: string;
-        content?: { parts?: Array<{ text?: string }> };
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
       }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
     };
-    const text = json.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') || '';
+    const rawParts = json.candidates?.[0]?.content?.parts ?? [];
+    const answerParts = rawParts.filter((p) => !p.thought && typeof p.text === 'string');
+    const text = (answerParts.length > 0 ? answerParts : rawParts)
+      .map((p) => p.text ?? '')
+      .join('');
     const inputTokens = json.usageMetadata?.promptTokenCount ?? 0;
     const outputTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
     return {
@@ -301,6 +305,7 @@ export async function runCostOptimizedCompletion(
       body: JSON.stringify({
         model,
         max_tokens: maxTokens,
+        temperature: 0.2,
         system: [
           {
             type: 'text',
@@ -318,18 +323,20 @@ export async function runCostOptimizedCompletion(
   }
   const json = (await res.json()) as {
     stop_reason?: string;
-    content?: Array<{ text?: string }>;
+    content?: Array<{ type?: string; text?: string }>;
     usage?: { input_tokens?: number; output_tokens?: number };
   };
   const inputTokens = json.usage?.input_tokens ?? 0;
   const outputTokens = json.usage?.output_tokens ?? 0;
   // Conservative Sonnet-class estimate: $3/M input, $15/M output
   const estimatedCostUsd = Number(((inputTokens * 3 + outputTokens * 15) / 1_000_000).toFixed(4));
+  const rawBlocks = json.content ?? [];
+  const textBlocks = rawBlocks.filter((c) => (!c.type || c.type === 'text') && typeof c.text === 'string');
 
   return {
     provider: 'anthropic',
     model,
-    text: json.content?.map((c) => c.text ?? '').join('') ?? '',
+    text: (textBlocks.length > 0 ? textBlocks : rawBlocks).map((c) => c.text ?? '').join(''),
     inputTokens,
     outputTokens,
     estimatedCostUsd,

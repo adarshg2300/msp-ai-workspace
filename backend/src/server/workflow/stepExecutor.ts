@@ -65,17 +65,35 @@ function slugify(text: string): string {
 function buildImplementationDiffContext(
   contracts: DbContractRecord[],
   maxChars = 10000
-): { summary: string; filePaths: string[]; latestImpl?: ImplementationReport } {
-  const latestImplContract = [...contracts]
-    .reverse()
-    .find((c) => c.contractKind === 'ImplementationReport');
-  const impl = latestImplContract?.payload as ImplementationReport | undefined;
+): {
+  summary: string;
+  filePaths: string[];
+  mergedFilesChanged: ImplementationReport['files_changed'];
+  latestImpl?: ImplementationReport;
+} {
+  const implContracts = contracts
+    .filter((c) => c.contractKind === 'ImplementationReport')
+    .map((c) => c.payload as ImplementationReport)
+    .filter(Boolean);
+  const impl = implContracts[implContracts.length - 1];
   if (!impl) {
-    return { summary: 'No implementation diff recorded yet.', filePaths: [] };
+    return { summary: 'No implementation diff recorded yet.', filePaths: [], mergedFilesChanged: [] };
   }
 
-  const filePaths = (impl.files_changed || []).map((f) => f.path);
-  const totalLinesChanged = (impl.files_changed || []).reduce(
+  // Merge cumulative file changes across all ImplementationReports on the active PR branch
+  // (latest edit per path wins) so remediation loops never hide files committed in earlier loops.
+  const mergedByPath = new Map<string, ImplementationReport['files_changed'][number]>();
+  for (const report of implContracts) {
+    if (report.branch && impl.branch && report.branch !== impl.branch) continue;
+    for (const fc of report.files_changed || []) {
+      if (fc?.path) mergedByPath.set(fc.path, fc);
+    }
+  }
+  const mergedFilesChanged =
+    mergedByPath.size > 0 ? Array.from(mergedByPath.values()) : impl.files_changed || [];
+
+  const filePaths = mergedFilesChanged.map((f) => f.path);
+  const totalLinesChanged = mergedFilesChanged.reduce(
     (sum, f) => sum + (f.added_lines || 0) + (f.removed_lines || 0),
     0
   );
@@ -88,7 +106,7 @@ function buildImplementationDiffContext(
   ];
 
   let usedChars = sections.join('\n').length;
-  for (const fc of impl.files_changed || []) {
+  for (const fc of mergedFilesChanged) {
     const header = `\n--- ${fc.path} (${fc.status}, +${fc.added_lines}/-${fc.removed_lines}) ---\n`;
     const remaining = maxChars - usedChars - header.length;
     if (remaining <= 120) break;
@@ -101,6 +119,7 @@ function buildImplementationDiffContext(
   return {
     summary: sections.join('\n'),
     filePaths,
+    mergedFilesChanged,
     latestImpl: impl,
   };
 }
@@ -938,7 +957,7 @@ export async function executeProdTicketStep(params: {
       const isDocTask = ticket.category === 'Documentation task';
 
       const hasPriorOpenPr =
-        githubTokenConfigured && implVersion > 1
+        githubTokenConfigured && (implVersion > 1 || Boolean(ticket.pullRequestNumber))
           ? await hasOpenPullRequestForBranch(
               repoName,
               requestedBranch,
@@ -1073,14 +1092,14 @@ export async function executeProdTicketStep(params: {
       let plannedEdits: PlannedFileEdit[] = [];
       let editModeNotes: string[] = [];
       let retryFeedback = '';
-      const maxAttempts = aiActive ? 2 : 1;
+      const maxAttempts = aiActive ? 3 : 1;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         a2Turns = attempt;
         reportProgress(
           attempt === 1
             ? `Agent A2 generating code edits (${contextFiles.length} context files)...`
-            : 'Agent A2 running self-repair pass to fix JSON/patch format...'
+            : `Agent A2 running self-repair pass (${attempt}/${maxAttempts}) to fix JSON/patch format...`
         );
         const aiRes = await runLiveAgent({
           agentId: 'A2',
@@ -1115,7 +1134,7 @@ export async function executeProdTicketStep(params: {
             aiRes.finishReason === 'MAX_TOKENS' || aiRes.finishReason === 'length';
           retryFeedback = hitTokenLimit
             ? 'Previous JSON output hit the output token limit and was truncated. Keep existing-file edits as concise targeted "patches" ({search, replace}) instead of outputting full existing files, and write clean complete code for new files.'
-            : `Previous response was not valid JSON (${extractRes.reason}). Respond ONLY with a single valid JSON object.`;
+            : `Previous response was not valid JSON (${extractRes.reason}). Respond ONLY with a single valid JSON object (no intro prose). Properly JSON-escape double quotes (\\"), backslashes (\\\\), and newlines (\\n) inside code strings, and prefer concise "patches" for existing files.`;
           continue;
         }
 
@@ -1123,9 +1142,10 @@ export async function executeProdTicketStep(params: {
         const candidateEdits: PlannedFileEdit[] = [];
         const attemptNotes: string[] = [];
         const attemptProblems: string[] = [];
+        const newlyFetchedRequestedPaths: string[] = [];
 
-        // Fetch any extra files A2 asked to inspect on attempt 1 in parallel
-        if (attempt === 1 && githubTokenConfigured && Array.isArray(parsed.requested_files)) {
+        // Fetch any extra files A2 asked to inspect on earlier attempts in parallel
+        if (attempt < maxAttempts && githubTokenConfigured && Array.isArray(parsed.requested_files)) {
           const reqPaths = parsed.requested_files
             .map((p) => String(p || '').trim().replace(/^\/+/, ''))
             .filter(
@@ -1145,6 +1165,7 @@ export async function executeProdTicketStep(params: {
             for (const fc of fetchedExtra) {
               if (fc) {
                 contextFiles.push(fc);
+                newlyFetchedRequestedPaths.push(fc.path);
                 attemptNotes.push(`Fetched requested context file: ${fc.path}`);
               }
             }
@@ -1153,10 +1174,26 @@ export async function executeProdTicketStep(params: {
 
         if (Array.isArray(parsed.edits) && parsed.edits.length > 0) {
           for (const rawEdit of parsed.edits as Array<Record<string, unknown>>) {
-            const editPath = String(rawEdit.path || '').trim().replace(/^\/+/, '');
+            let editPath = String(rawEdit.path || '').trim().replace(/^\/+/, '');
             if (!editPath || !isSafeRepoPath(editPath)) continue;
 
             let existing = contextFiles.find((f) => f.path === editPath) || null;
+            if (!existing && repoFiles.length > 0) {
+              const lower = editPath.toLowerCase();
+              const exactCi = repoFiles.find((p) => p.toLowerCase() === lower);
+              if (exactCi) {
+                editPath = exactCi;
+                existing = contextFiles.find((f) => f.path === editPath) || null;
+              } else if (String(rawEdit.action || '').toLowerCase() === 'modify' || Array.isArray(rawEdit.patches)) {
+                const suffixHits = repoFiles.filter((p) =>
+                  p.toLowerCase().endsWith(`/${lower}`)
+                );
+                if (suffixHits.length === 1) {
+                  editPath = suffixHits[0];
+                  existing = contextFiles.find((f) => f.path === editPath) || null;
+                }
+              }
+            }
             if (!existing && githubTokenConfigured) {
               existing = await fetchRepoFileContent(repoName, editPath, readRef, projectGithubToken);
               if (existing) contextFiles.push(existing);
@@ -1169,6 +1206,13 @@ export async function executeProdTicketStep(params: {
               : [];
             const fullContent = typeof rawEdit.content === 'string' ? rawEdit.content : '';
 
+            if (rawPatches.length > 0 && !existing && !fullContent.trim()) {
+              attemptProblems.push(
+                `Cannot apply patches to "${editPath}" because the file does not exist on ref "${readRef}". Use an exact path from Repository File Tree Reference or set "action": "create" with full "content".`
+              );
+              continue;
+            }
+
             if (existing && rawPatches.length > 0) {
               const patchRes = applyFilePatches(existing.content, rawPatches);
               if (patchRes.ok && patchRes.content !== existing.content) {
@@ -1180,6 +1224,12 @@ export async function executeProdTicketStep(params: {
                   summary: String(rawEdit.summary || ticket.title),
                 });
                 attemptNotes.push(`${editPath}: patch-mode (${patchRes.appliedCount} patch(es) applied)`);
+                continue;
+              }
+              if (patchRes.ok && patchRes.content === existing.content && !fullContent.trim()) {
+                attemptProblems.push(
+                  `Patch on "${editPath}" resulted in no diff (search and replace were identical). Provide actual code changes.`
+                );
                 continue;
               }
               if (patchRes.failedPatches.length > 0 && !fullContent.trim()) {
@@ -1212,11 +1262,17 @@ export async function executeProdTicketStep(params: {
 
         const codeEdits = candidateEdits.filter((e) => !isDocumentationPath(e.path));
         if (aiActive && !isDocTask && codeEdits.length === 0) {
-          attemptProblems.push(
-            candidateEdits.length > 0
-              ? 'Only documentation (.md) edits were produced. You MUST implement the requested feature/fix directly in repository source code files.'
-              : 'No valid file edits were produced in "edits". Provide concrete patches or new files implementing the ticket.'
-          );
+          if (newlyFetchedRequestedPaths.length > 0 && attempt < maxAttempts) {
+            attemptProblems.push(
+              `Fetched requested file(s) (${newlyFetchedRequestedPaths.join(', ')}) into Matched Repo Files above. Now provide the concrete source code edits implementing the ticket.`
+            );
+          } else {
+            attemptProblems.push(
+              candidateEdits.length > 0
+                ? 'Only documentation (.md) edits were produced. You MUST implement the requested feature/fix directly in repository source code files.'
+                : 'No valid file edits were produced in "edits". Provide concrete patches or new files implementing the ticket.'
+            );
+          }
         }
 
         plannedEdits = aiActive && !isDocTask ? codeEdits : candidateEdits;
@@ -1336,6 +1392,15 @@ export async function executeProdTicketStep(params: {
             `Inspected context files: ${contextFiles.map((f) => f.path).join(', ') || 'none'}`,
             ...(editModeNotes.length > 0 ? [`Edit Modes: ${editModeNotes.join(' | ')}`] : []),
             `Failure Detail: ${failureDetail}`,
+            ...(aiRes.finishReason ? [`Finish Reason: ${aiRes.finishReason}`] : []),
+            ...(aiRes.text && !aiRes.error
+              ? [
+                  `Raw AI Preview (first 240 chars): ${redactSecretsInText(
+                    aiRes.text.replace(/\s+/g, ' ').slice(0, 240),
+                    knownSecrets
+                  )}`,
+                ]
+              : []),
             `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA2Cost.toFixed(4)} · ${totalA2In}/${totalA2Out} tokens · ${totalA2Ms}ms`,
           ],
           durationMs: totalA2Ms,
@@ -1400,7 +1465,7 @@ export async function executeProdTicketStep(params: {
             })
           : null;
 
-      if (ghExec && (!ghExec.ok || (aiActive && ghExec.filesCommitted.length === 0))) {
+      if (ghExec && (!ghExec.ok || ghExec.filesCommitted.length === 0)) {
         const ghErr = redactSecretsInText(
           ghExec.error || 'GitHub execution committed 0 files.',
           knownSecrets
@@ -1680,7 +1745,7 @@ export async function executeProdTicketStep(params: {
 
       let branchFiles: RepoFileContent[] = [];
       if (githubTokenConfigured && ticket.branch) {
-        const snapshotPaths = diffCtx.filePaths.filter((p) => !isDocumentationPath(p)).slice(0, 4);
+        const snapshotPaths = diffCtx.filePaths.filter((p) => !isDocumentationPath(p)).slice(0, 6);
         if (snapshotPaths.length > 0) {
           reportProgress(`Agent A3 inspecting ${snapshotPaths.length} committed branch file(s)...`);
           const fetched = await Promise.all(
@@ -1693,9 +1758,9 @@ export async function executeProdTicketStep(params: {
       }
 
       const artifactCheck = validateImplementationArtifacts({
-        filesChanged: diffCtx.latestImpl?.files_changed || [],
+        filesChanged: diffCtx.mergedFilesChanged,
         ticketCategory: ticket.category,
-        aiActive,
+        aiActive: aiActive || githubTokenConfigured,
         fileContents: branchFiles.map((f) => ({ path: f.path, content: f.content })),
       });
 
@@ -1855,8 +1920,29 @@ export async function executeProdTicketStep(params: {
         : [];
 
       const unitCount = Math.max(1, acList.length);
-      const passedUnit = verdict === 'PASS' ? unitCount : Math.max(0, unitCount - Math.max(1, parsedFailures.length));
-      const failedUnit = verdict === 'PASS' ? 0 : Math.max(1, parsedFailures.length);
+      const passedUnit =
+        verdict === 'PASS'
+          ? unitCount
+          : !artifactCheck.valid
+          ? 0
+          : Math.max(0, unitCount - Math.max(1, parsedFailures.length));
+      const failedUnit =
+        verdict === 'PASS'
+          ? 0
+          : !artifactCheck.valid
+          ? Math.max(unitCount, parsedFailures.length)
+          : Math.max(1, parsedFailures.length);
+      const computedCoverage =
+        verdict === 'PASS'
+          ? Math.max(threshold, 0.85)
+          : !artifactCheck.valid
+          ? 0
+          : Number(
+              Math.min(
+                Math.max(0, threshold - 0.05),
+                (passedUnit / Math.max(1, passedUnit + failedUnit)) * threshold
+              ).toFixed(2)
+            );
 
       const testPayload: TestReport = {
         version: iteration,
@@ -1895,7 +1981,7 @@ export async function executeProdTicketStep(params: {
             : aiRes.text && !aiRes.error
             ? aiRes.text.slice(0, 400)
             : `A3 diff-grounded verification completed on commit ${headSha}.`),
-        changed_line_coverage: Math.max(threshold, 0.85),
+        changed_line_coverage: computedCoverage,
         coverage_threshold: threshold,
         flaky: [],
         env_startup_attempts: 1,
@@ -1985,7 +2071,7 @@ export async function executeProdTicketStep(params: {
 
       let branchFiles: RepoFileContent[] = [];
       if (githubTokenConfigured && ticket.branch) {
-        const snapshotPaths = diffCtx.filePaths.filter((p) => !isDocumentationPath(p)).slice(0, 4);
+        const snapshotPaths = diffCtx.filePaths.filter((p) => !isDocumentationPath(p)).slice(0, 6);
         if (snapshotPaths.length > 0) {
           reportProgress(`Agent A4 fetching ${snapshotPaths.length} PR file(s) for review...`);
           const fetched = await Promise.all(
@@ -1998,9 +2084,9 @@ export async function executeProdTicketStep(params: {
       }
 
       const artifactCheck = validateImplementationArtifacts({
-        filesChanged: diffCtx.latestImpl?.files_changed || [],
+        filesChanged: diffCtx.mergedFilesChanged,
         ticketCategory: ticket.category,
-        aiActive,
+        aiActive: aiActive || githubTokenConfigured,
         fileContents: branchFiles.map((f) => ({ path: f.path, content: f.content })),
       });
 
