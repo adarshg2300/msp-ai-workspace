@@ -45,6 +45,7 @@ import {
   saveWorkspaceState,
   STORAGE_KEY,
 } from '@/services/storage/persistence';
+import { isTerminalAutoRunStatus } from '@/lib/utils/taskExecutionPopup';
 import { createInitialSeedState } from '@/services/storage/seed';
 
 const DEFAULT_PROD_LIVE: ProdLiveSnapshot = {
@@ -162,6 +163,7 @@ interface WorkspaceContextValue {
   jiraAutoSyncing: boolean;
   trackerTicketId: string | null;
   taskCreatedPopup: TaskCreatedPopupInfo | null;
+  dismissedPopupTicketId: string | null;
   startAutoRun: (ticketId?: string, preloadedAutoRun?: Partial<AutoRunState>) => void;
   startAutoPipeline: (ticketId?: string) => Promise<void>;
   pauseAutoRun: () => void;
@@ -170,7 +172,7 @@ interface WorkspaceContextValue {
   openTaskTracker: (ticketId: string) => void;
   closeTaskTracker: () => void;
   showTaskCreatedPopup: (info: TaskCreatedPopupInfo) => void;
-  dismissTaskCreatedPopup: () => void;
+  dismissTaskCreatedPopup: (ticketId?: string) => void;
   // Mode, Role & Tenant
   setAppMode: (mode: AppMode) => void;
   updateProdConfig: (updates: Partial<ProdConnectionConfig>) => void;
@@ -263,6 +265,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [backendAutoRuns, setBackendAutoRuns] = useState<AutoRunState[]>([]);
   const [trackerTicketId, setTrackerTicketId] = useState<string | null>(null);
   const [taskCreatedPopup, setTaskCreatedPopup] = useState<TaskCreatedPopupInfo | null>(null);
+  const [dismissedPopupTicketId, setDismissedPopupTicketId] = useState<string | null>(null);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -270,6 +273,10 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   prodLiveRef.current = prodLive;
   const autoRunRef = useRef(autoRun);
   autoRunRef.current = autoRun;
+  const taskCreatedPopupRef = useRef(taskCreatedPopup);
+  taskCreatedPopupRef.current = taskCreatedPopup;
+  const dismissedPopupTicketIdRef = useRef(dismissedPopupTicketId);
+  dismissedPopupTicketIdRef.current = dismissedPopupTicketId;
   const autoRunBusyRef = useRef(false);
   const backendDrivenRef = useRef(false);
   const localPauseOverrideRef = useRef<{ ticketId: string; untilMs: number } | null>(null);
@@ -297,12 +304,40 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     setTrackerTicketId(null);
   }, []);
 
-  const showTaskCreatedPopup = useCallback((info: TaskCreatedPopupInfo) => {
-    setTaskCreatedPopup(info);
+  const clearPopupDismissal = useCallback(() => {
+    dismissedPopupTicketIdRef.current = null;
+    setDismissedPopupTicketId(null);
   }, []);
 
-  const dismissTaskCreatedPopup = useCallback(() => {
+  const showTaskCreatedPopup = useCallback(
+    (info: TaskCreatedPopupInfo) => {
+      clearPopupDismissal();
+      taskCreatedPopupRef.current = info;
+      setTaskCreatedPopup(info);
+      setAutoRun((prev) =>
+        prev.ticketId && prev.ticketId !== info.ticketId && isTerminalAutoRunStatus(prev.status)
+          ? DEFAULT_AUTO_RUN
+          : prev
+      );
+    },
+    [clearPopupDismissal]
+  );
+
+  const dismissTaskCreatedPopup = useCallback((ticketId?: string) => {
+    const targetId =
+      ticketId ?? taskCreatedPopupRef.current?.ticketId ?? autoRunRef.current.ticketId;
+    taskCreatedPopupRef.current = null;
     setTaskCreatedPopup(null);
+    if (targetId) {
+      dismissedPopupTicketIdRef.current = targetId;
+      setDismissedPopupTicketId(targetId);
+    }
+    if (isTerminalAutoRunStatus(autoRunRef.current.status)) {
+      autoRunRef.current = DEFAULT_AUTO_RUN;
+    }
+    setAutoRun((prev) =>
+      prev.ticketId && isTerminalAutoRunStatus(prev.status) ? DEFAULT_AUTO_RUN : prev
+    );
   }, []);
 
   // Hydrate from localStorage on mount & ensure backward compatibility
@@ -759,9 +794,16 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         ? mappedAutoRuns.find((r) => r.ticketId === currentAuto.ticketId)
         : undefined;
       const activeBackendRun = mappedAutoRuns.find((r) => r.status === 'running');
+      const shouldPreferActiveBackendRun = Boolean(
+        activeBackendRun &&
+          activeBackendRun.ticketId !== currentAuto.ticketId &&
+          isTerminalAutoRunStatus(currentAuto.status) &&
+          (!matchingBackend || matchingBackend.status !== 'running')
+      );
 
       if (
         matchingBackend &&
+        !shouldPreferActiveBackendRun &&
         (!isLocallyPausedRecently || pauseOverride?.ticketId !== matchingBackend.ticketId)
       ) {
         if (
@@ -827,15 +869,23 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         }
       } else if (
         activeBackendRun &&
-        (currentAuto.status === 'idle' ||
-          currentAuto.status === 'completed' ||
-          currentAuto.status === 'stopped') &&
+        (currentAuto.status === 'idle' || isTerminalAutoRunStatus(currentAuto.status)) &&
         (!isLocallyPausedRecently || pauseOverride?.ticketId !== activeBackendRun.ticketId)
       ) {
         backendDrivenRef.current = true;
         setAutoRun(activeBackendRun);
+        if (
+          dismissedPopupTicketIdRef.current &&
+          dismissedPopupTicketIdRef.current !== activeBackendRun.ticketId
+        ) {
+          clearPopupDismissal();
+        }
         const runningTicket = liveTickets.find((item) => item.id === activeBackendRun.ticketId);
-        if (runningTicket && lastNotifiedBackendStateRef.current[runningTicket.id] !== 'auto_started') {
+        if (
+          runningTicket &&
+          dismissedPopupTicketIdRef.current !== runningTicket.id &&
+          lastNotifiedBackendStateRef.current[runningTicket.id] !== 'auto_started'
+        ) {
           lastNotifiedBackendStateRef.current[runningTicket.id] = 'auto_started';
           setState((prev) => ({
             ...prev,
@@ -860,7 +910,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       // Ignore network errors in offline/test environments
       return null;
     }
-  }, [notify]);
+  }, [clearPopupDismissal, notify]);
 
   const anyBackendAutoRunning = useMemo(
     () => backendAutoRuns.some((r) => r.status === 'running'),
@@ -928,6 +978,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         };
       }
       const res = startDemoScenario(stateRef.current, scenarioId);
+      clearPopupDismissal();
       if (res.ok && autoStart) {
         const targetId = res.state.simulation.activeTicketId;
         const nextState: WorkspaceState = {
@@ -951,12 +1002,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         notify('INFO', 'Auto Playback Started', res.message);
         return { ...res, state: nextState };
       }
+      setTaskCreatedPopup(null);
       setAutoRun(DEFAULT_AUTO_RUN);
       setState(res.state);
       notify(res.level, res.ok ? 'Scenario Ready' : 'Cannot Start Scenario', res.message);
       return res;
     },
-    [notify]
+    [clearPopupDismissal, notify]
   );
 
   const selectActiveTicket = useCallback((ticketId: string) => {
@@ -1075,6 +1127,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       }
 
       localPauseOverrideRef.current = null;
+      clearPopupDismissal();
       const isProdMode = current.appMode === 'prod';
       backendDrivenRef.current = isProdMode;
 
@@ -1162,7 +1215,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         'All steps will execute automatically. You can Pause or Stop anytime.'
       );
     },
-    [notify, refreshProdStatus]
+    [clearPopupDismissal, notify, refreshProdStatus]
   );
 
   const pauseAutoRun = useCallback(() => {
@@ -1204,6 +1257,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       localPauseOverrideRef.current = null;
+      clearPopupDismissal();
       const isProdMode = stateRef.current.appMode === 'prod';
       backendDrivenRef.current = isProdMode;
 
@@ -1242,12 +1296,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
       notify('INFO', 'Pipeline Resumed', 'Continuing automatic step-by-step execution.');
     },
-    [notify, refreshProdStatus]
+    [clearPopupDismissal, notify, refreshProdStatus]
   );
 
   const stopAutoRun = useCallback(() => {
     setAutoRun((prev) =>
-      prev.ticketId
+      prev.ticketId && prev.status === 'running'
         ? { ...prev, status: 'stopped', lastMessage: 'Auto-run stopped.' }
         : DEFAULT_AUTO_RUN
     );
@@ -1536,10 +1590,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     clearWorkspaceState();
+    setAutoRun(DEFAULT_AUTO_RUN);
+    setTrackerTicketId(null);
+    setTaskCreatedPopup(null);
+    clearPopupDismissal();
     const fresh = createInitialSeedState();
     setState(fresh);
     notify('INFO', 'Demo Reset', 'Workspace restored to initial seeded demo dataset.');
-  }, [notify, refreshProdStatus]);
+  }, [clearPopupDismissal, notify, refreshProdStatus]);
 
   const answerClarification = useCallback(
     (ticketId: string, answers: Record<string, string>): EngineActionResult => {
@@ -1746,6 +1804,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             params?.reason || 'Retried escalated task',
             { autoContinue: true, retryState: params?.retryState }
           );
+          if (r.ok) {
+            clearPopupDismissal();
+          }
           return { ok: r.ok, message: r.message };
         }
         return { ok: false, message: 'No pending escalation found in demo state.' };
@@ -1770,6 +1831,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           return { ok: false, message: msg };
         }
         backendDrivenRef.current = true;
+        clearPopupDismissal();
         const backendAuto = json.data?.autoRun as Partial<AutoRunState> | undefined;
         setState((prev) => ({
           ...prev,
@@ -1809,7 +1871,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         setProdActionLoading(false);
       }
     },
-    [actOnApproval, notify, refreshProdStatus]
+    [actOnApproval, clearPopupDismissal, notify, refreshProdStatus]
   );
 
   const reassignApproval = useCallback(
@@ -2372,6 +2434,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       setAutoRun(DEFAULT_AUTO_RUN);
       setTrackerTicketId(null);
       setTaskCreatedPopup(null);
+      clearPopupDismissal();
       setState((prev) => {
         const firstForMode = prev.tickets.find(
           (t) =>
@@ -2397,7 +2460,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           : 'Loaded local interactive sandbox simulation.'
       );
     },
-    [notify]
+    [clearPopupDismissal, notify]
   );
 
   const updateProdConfig = useCallback(
@@ -2429,6 +2492,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     jiraAutoSyncing,
     trackerTicketId,
     taskCreatedPopup,
+    dismissedPopupTicketId,
     startAutoRun,
     startAutoPipeline,
     pauseAutoRun,

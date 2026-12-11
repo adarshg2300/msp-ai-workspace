@@ -376,4 +376,207 @@ test.describe('MSP AI WORKSPACE — End-to-End Acceptance Suite', () => {
     await expect(page.getByRole('heading', { name: 'Vault E2E Service' })).toHaveCount(0);
     await expect(page.getByText('Project Deleted')).toBeVisible();
   });
+
+  test('19. TaskExecutionPopup dismisses cleanly while auto-running, when escalated, and after ALL STEPS PASSED', async ({ page }) => {
+    await page.goto('/tasks/new');
+    await page.getByTestId('wizard-title-input').fill('Verify floating task execution popup dismisses cleanly');
+    await page.getByTestId('wizard-description-input').fill('Ensure clicking the X button closes the floating popup both during auto-run and after completion.');
+    await page.getByTestId('wizard-submit-btn').click();
+
+    await expect(page).toHaveURL(/\/workflow/);
+    const popup = page.getByTestId('task-execution-popup');
+    await expect(popup).toBeVisible();
+    await expect(popup).toContainText('AUTO-RUNNING');
+
+    // 1. Dismissing while actively running closes the popup without stopping background auto-run
+    await page.getByTestId('popup-dismiss-btn').click();
+    await expect(popup).not.toBeVisible();
+    await expect(page.getByTestId('auto-run-pause-btn')).toBeVisible();
+
+    // 2. Explicitly restarting auto-run brings the popup back; escalated state also dismisses cleanly
+    await page.getByTestId('auto-run-pause-btn').click();
+    await expect(page.getByTestId('auto-run-start-btn')).toBeVisible();
+    await page.getByTestId('auto-run-start-btn').click();
+    await expect(popup).toBeVisible();
+    await expect(popup).toContainText('ESCALATED', { timeout: 15000 });
+    await page.getByTestId('popup-dismiss-btn').click();
+    await expect(popup).not.toBeVisible();
+
+    // 3. After happy_path completes (ALL STEPS PASSED), dismissing closes the popup permanently
+    await page.getByTestId('quick-scenario-happy_path').click();
+    await page.getByTestId('auto-run-start-btn').click();
+    await expect(popup).toContainText('ALL STEPS PASSED', { timeout: 25000 });
+    await page.getByTestId('popup-dismiss-btn').click();
+    await expect(popup).not.toBeVisible();
+
+    // Wait briefly to confirm it does not reappear or get stuck on "Auto-run stopped."
+    await page.waitForTimeout(500);
+    await expect(popup).not.toBeVisible();
+  });
+
+  test('20. Prod mode popup stays dismissed after ALL STEPS PASSED even when backend status polls retain the completed run', async ({ page }) => {
+    let phase: 'running' | 'completed' = 'running';
+
+    await page.route('**/api/prod/status', async (route) => {
+      const nowIso = new Date().toISOString();
+      const isCompleted = phase === 'completed';
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            database: { mode: 'postgres', connected: true, latencyMs: 4 },
+            security: {
+              encryptionAlgorithm: 'AES-256-GCM',
+              encryptionConfigured: true,
+              encryptionSource: 'MSP_ENCRYPTION_KEY',
+              usingWeakDefaultKey: false,
+              apiKeyConfigured: false,
+            },
+            liveIntegrations: {
+              aiProvider: 'gemini',
+              aiModel: 'gemini-2.5-flash',
+              aiConfigured: true,
+              agentModels: {
+                A1: 'gemini-2.5-flash',
+                A2: 'gemini-2.5-flash',
+                A3: 'gemini-2.5-flash',
+                A4: 'gemini-2.5-flash',
+                A5: 'deterministic-merge-gate',
+              },
+              githubOrg: 'acme-org',
+              githubRepo: 'dap-app',
+              githubConnected: true,
+              githubWebhookConfigured: true,
+              jiraSiteUrl: 'https://acme.atlassian.net',
+              jiraConnected: false,
+              jiraWebhookConfigured: true,
+              records: [],
+            },
+            budget: null,
+            counts: { projects: 1, tickets: 1, approvals: 0, pendingApprovals: 0, agentRuns: 0, events: 0 },
+            projects: [
+              {
+                id: 'proj-dap',
+                tenantId: 'tenant-msp-default',
+                projectKey: 'DAP',
+                name: 'DAP App',
+                description: 'DAP production project',
+                techStack: ['Next.js', 'TypeScript'],
+                ticketSystem: 'Jira',
+                ticketSystemState: 'Connected',
+                integrationConfig: {
+                  githubRepo: 'acme-org/dap-app',
+                  workingBranch: 'dev',
+                  protectedBranch: 'main',
+                },
+                repositories: [
+                  {
+                    id: 'repo-dap',
+                    name: 'dap-app',
+                    fullName: 'acme-org/dap-app',
+                    defaultBranch: 'dev',
+                    protectedBranches: ['main', 'master', 'dev'],
+                    connectionState: 'Connected',
+                    lastSyncedAt: nowIso,
+                  },
+                ],
+                readiness: {
+                  rootClaudeMd: true,
+                  moduleDocs: true,
+                  architectureDocs: true,
+                  adrs: true,
+                  businessRules: true,
+                  testingGuide: true,
+                  gitBranchProtection: true,
+                  agentPermissions: true,
+                },
+                workflowSettings: {
+                  autoMergeToDevelop: true,
+                  maxParallelTickets: 2,
+                  diffBudgetFiles: 25,
+                  diffBudgetLines: 800,
+                  coverageThreshold: 0.8,
+                  shadowMode: false,
+                },
+              },
+            ],
+            tickets: [
+              {
+                id: 'dap-5-id',
+                tenantId: 'tenant-msp-default',
+                ticketKey: 'DAP-5',
+                title: 'Create new Project Details page on clicking "View Project"',
+                description: 'Create project details page.',
+                category: 'Feature',
+                projectId: 'proj-dap',
+                repositoryName: 'acme-org/dap-app',
+                priority: 'High',
+                risk: 'low',
+                reporter: 'Admin',
+                assignee: 'MSP AI Pipeline',
+                aiEligible: true,
+                outOfAutonomousScope: false,
+                targetBranch: 'dev',
+                state: isCompleted ? 'MERGED_TO_DEVELOP' : 'MERGING',
+                currentAgent: isCompleted ? null : 'A5',
+                loopCount: 0,
+                maxLoops: 3,
+                expectedBehaviour: 'Navigate to project details page.',
+                rawAcceptanceCriteria: ['View Project opens project details page'],
+                relevantModules: ['frontend'],
+                contracts: [],
+                transitions: [],
+                agentRuns: [],
+                estimatedCostUsd: 0.01,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              },
+            ],
+            approvals: [],
+            agentRuns: [],
+            events: [],
+            autoRunTickets: [
+              {
+                ticketId: 'dap-5-id',
+                tenantId: 'tenant-msp-default',
+                ticketKey: 'DAP-5',
+                status: isCompleted ? 'completed' : 'running',
+                stepsExecuted: isCompleted ? 7 : 6,
+                lastMessage: isCompleted ? 'Merged DAP-5 into dev.' : 'Agent A5 evaluating 9 merge gates...',
+                currentState: isCompleted ? 'MERGED_TO_DEVELOP' : 'MERGING',
+                currentAgent: isCompleted ? null : 'A5',
+                currentPhase: isCompleted ? 'Merged & completed' : 'Agent A5 evaluating 9 merge gates...',
+                startedAt: nowIso,
+                updatedAt: nowIso,
+                stageStartedAt: nowIso,
+                estimatedStageSec: isCompleted ? 0 : 3,
+                estimatedTotalRemainingSec: isCompleted ? 0 : 3,
+              },
+            ],
+          },
+        }),
+      });
+    });
+
+    await page.getByTestId('mode-toggle-prod').click();
+    const popup = page.getByTestId('task-execution-popup');
+    await expect(popup).toBeVisible();
+    await expect(popup).toContainText('DAP-5');
+
+    // Transition backend run to completed (MERGED_TO_DEVELOP)
+    phase = 'completed';
+    await expect(popup).toContainText('ALL STEPS PASSED', { timeout: 10000 });
+    await expect(popup).toContainText('MERGED_TO_DEVELOP');
+
+    // Dismiss the completed popup; it must close immediately and never turn into "Auto-run stopped."
+    await page.getByTestId('popup-dismiss-btn').click();
+    await expect(popup).not.toBeVisible();
+
+    // Even when backend /api/prod/status is polled again and still retains DAP-5 as completed, popup stays closed
+    await page.getByRole('button', { name: 'Refresh Live' }).click();
+    await page.waitForTimeout(400);
+    await expect(popup).not.toBeVisible();
+  });
 });

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { useLiveExecutionTiming } from '@/hooks/useLiveExecutionTiming';
+import { resolveTaskExecutionPopupTicketId } from '@/lib/utils/taskExecutionPopup';
 import { computeTaskProgress } from '@/lib/utils/taskProgress';
 import { cn } from '@/lib/utils/format';
 
@@ -29,17 +30,21 @@ export function TaskExecutionPopup() {
     autoRun,
     trackerTicketId,
     taskCreatedPopup,
+    dismissedPopupTicketId,
     startAutoRun,
     pauseAutoRun,
     resumeAutoRun,
-    stopAutoRun,
     openTaskTracker,
     dismissTaskCreatedPopup,
   } = useWorkspace();
 
-  const targetTicketId =
-    taskCreatedPopup?.ticketId ??
-    (autoRun.status !== 'idle' ? autoRun.ticketId : null);
+  const targetTicketId = resolveTaskExecutionPopupTicketId({
+    taskCreatedTicketId: taskCreatedPopup?.ticketId,
+    autoRunTicketId: autoRun.ticketId,
+    autoRunStatus: autoRun.status,
+    dismissedTicketId: dismissedPopupTicketId,
+    trackerTicketId,
+  });
 
   const ticket = useMemo(
     () =>
@@ -72,9 +77,7 @@ export function TaskExecutionPopup() {
 
   const timing = useLiveExecutionTiming(ticket, autoRun);
 
-  // Hide floating popup while the full side tracker drawer is already open for this ticket
   if (!targetTicketId || !ticket || !progress) return null;
-  if (trackerTicketId === ticket.id) return null;
 
   const isRunning = autoRun.ticketId === ticket.id && autoRun.status === 'running';
   const isPaused = autoRun.ticketId === ticket.id && autoRun.status === 'paused';
@@ -86,10 +89,7 @@ export function TaskExecutionPopup() {
   const isError = autoRun.ticketId === ticket.id && autoRun.status === 'error';
 
   const handleDismiss = () => {
-    dismissTaskCreatedPopup();
-    if (!isRunning) {
-      stopAutoRun();
-    }
+    dismissTaskCreatedPopup(ticket.id);
   };
 
   return (
@@ -172,9 +172,10 @@ export function TaskExecutionPopup() {
 
           <button
             type="button"
+            data-testid="popup-dismiss-btn"
             onClick={handleDismiss}
             aria-label="Dismiss task popup"
-            className="rounded-lg p-1 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800"
+            className="shrink-0 rounded-lg p-1 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800"
           >
             <X className="h-4 w-4" />
           </button>
