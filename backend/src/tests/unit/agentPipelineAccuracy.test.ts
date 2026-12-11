@@ -1049,7 +1049,7 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
     return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
   };
 
-  it('retries transient 503 high-demand AI API error once automatically and proceeds cleanly on 2nd 200 response', async () => {
+  it('retries transient 503 high-demand AI API error up to twice automatically and proceeds cleanly on 3rd 200 response', async () => {
     let geminiCalls = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -1058,7 +1058,7 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
 
       if (url.includes('generativelanguage.googleapis.com')) {
         geminiCalls += 1;
-        if (geminiCalls === 1) {
+        if (geminiCalls <= 2) {
           return new Response(
             JSON.stringify({ error: { message: 'This model is currently experiencing high demand.' } }),
             { status: 503 }
@@ -1123,7 +1123,7 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
     }
 
     const detail = await getTicketDetail('tenant-msp-default', 'RETRY-1');
-    expect(geminiCalls).toBe(2);
+    expect(geminiCalls).toBe(3);
     expect(detail?.ticket.state).toBe('READY_FOR_DEV');
     expect(detail?.contracts.some((c) => c.contractKind === 'RequirementSpec')).toBe(true);
   });
@@ -1262,15 +1262,15 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
 
       if (url.includes('generativelanguage.googleapis.com')) {
         geminiCalls += 1;
-        // Ticket SW-1 call 1..2: Gemini 503 in A1
-        if (geminiCalls <= 2) {
+        // Ticket SW-1 call 1..3 (initial + 2 transient retries): Gemini 503 in A1
+        if (geminiCalls <= 3) {
           return new Response(
             JSON.stringify({ error: { message: '503 model high demand' } }),
             { status: 503 }
           );
         }
-        // Ticket SW-2: call 3 A1 OK, call 4 A2 OK, call 5+ A3 503
-        if (geminiCalls === 3) {
+        // Ticket SW-2 / QA-1: call 4 A1 OK, call 5 A2 OK, call 6+ A3 503
+        if (geminiCalls === 4) {
           return makeGeminiJsonResponse({
             summary: 'Update helper',
             clarity_score: 0.9,
@@ -1282,7 +1282,7 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
             out_of_scope: ['None'],
           });
         }
-        if (geminiCalls === 4) {
+        if (geminiCalls === 5) {
           return makeGeminiJsonResponse({
             implementation_summary: 'Updated src/index.ts',
             edits: [
@@ -1489,5 +1489,64 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
       { params: { id: 'QA-1' } }
     );
     expect((await getTicketDetail('tenant-msp-default', 'QA-1'))?.ticket.state).toBe('IN_REVIEW');
+  });
+
+  it('refuses to commit docs/ai-changes/*.md or fake comments to a real GitHub repo when AI provider is none/unconfigured', async () => {
+    const githubWrites: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const ghRes = handleBasicGithubGet(url, (init?.method || 'GET').toUpperCase(), githubWrites);
+      if (ghRes) return ghRes;
+      return new Response('Not found', { status: 404 });
+    });
+
+    process.env.GITHUB_TOKEN = 'test-gh-token';
+
+    const projRes = await postProdProject(
+      new Request('http://localhost:3000/api/prod/projects', {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          projectKey: 'NOAI',
+          name: 'No AI Configured App',
+          integrationConfig: {
+            githubRepo: 'adarshg2300/demo_ai_project',
+            workingBranch: 'dev',
+            protectedBranch: 'master',
+            aiProvider: 'none',
+          },
+        }),
+      })
+    );
+    const project = (await projRes.json()).data.project;
+
+    await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectId: project.id,
+          ticketKey: 'NOAI-1',
+          title: 'Build project details screen',
+          description: 'Implement dedicated details route and navigation button.',
+          category: 'Small feature',
+          risk: 'low',
+          autoStart: false,
+        }),
+      })
+    );
+
+    for (let i = 0; i < 2; i++) {
+      await postProdStep(
+        new Request('http://localhost:3000/api/prod/tickets/NOAI-1/step', { method: 'POST' }),
+        { params: { id: 'NOAI-1' } }
+      );
+    }
+
+    const detail = await getTicketDetail('tenant-msp-default', 'NOAI-1');
+    expect(detail?.ticket.state).toBe('ESCALATED');
+    expect(detail?.ticket.escalationSummary).toContain('No AI provider or API key is configured');
+    expect(detail?.contracts.filter((c) => c.contractKind === 'RequirementSpec')).toHaveLength(0);
+    expect(githubWrites).toHaveLength(0);
   });
 });

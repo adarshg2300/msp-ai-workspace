@@ -53,7 +53,7 @@ export function selectOptimizedModel(
     return custom;
   }
   if (provider === 'gemini') {
-    return process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+    return process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   }
   if (provider === 'groq') {
     return process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
@@ -77,10 +77,12 @@ function aiTimeoutSignal(): AbortSignal | undefined {
 }
 
 async function fetchWithTransientAiRetry(doFetch: () => Promise<Response>): Promise<Response> {
+  const retryDelaysMs = [1000, 2500];
   let res = await doFetch();
-  if (res.status === 503 || res.status === 429) {
-    const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
-    await new Promise((r) => setTimeout(r, isTest ? 0 : 1200));
+  const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
+  for (const delayMs of retryDelaysMs) {
+    if (res.status !== 503 && res.status !== 429) break;
+    await new Promise((r) => setTimeout(r, isTest ? 0 : delayMs));
     res = await doFetch();
   }
   return res;

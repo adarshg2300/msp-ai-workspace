@@ -659,9 +659,11 @@ export async function executeProdTicketStep(params: {
       const parsed = extractRes.ok ? extractRes.data : null;
       const aiActiveA1 = aiRes.provider !== 'none';
 
-      if (aiActiveA1 && (Boolean(aiRes.error) || !parsed)) {
+      if ((aiActiveA1 || githubTokenConfiguredForA1) && (Boolean(aiRes.error) || !parsed)) {
         const failureDetail = redactSecretsInText(
-          aiRes.error || (extractRes.ok ? 'Empty AI response' : extractRes.reason),
+          !aiActiveA1
+            ? 'No AI provider or API key is configured for this real GitHub repository. Configure Gemini, Groq, or Anthropic below to analyze and implement real code.'
+            : aiRes.error || (extractRes.ok ? 'Empty AI response' : extractRes.reason),
           knownSecrets
         );
         const run = await recordAgentRun(tenantId, {
@@ -1232,8 +1234,10 @@ export async function executeProdTicketStep(params: {
 
       const aiRes = lastAiRes!;
 
-      // 7c. Deterministic comment fallback ONLY when AI provider is 'none' (offline $0.00 mode)
-      if (!aiActive && plannedEdits.length === 0 && contextFiles.length > 0) {
+      const allowOfflineSimulation = !aiActive && !githubTokenConfigured;
+
+      // 7c. Deterministic comment fallback ONLY when running pure offline simulation (no AI & no real GitHub token)
+      if (allowOfflineSimulation && plannedEdits.length === 0 && contextFiles.length > 0) {
         const deterministic = buildDeterministicCommentEdit(
           `${ticket.title}\n${ticket.description}\n${ticket.expectedBehaviour || ''}`,
           contextFiles[0]
@@ -1249,8 +1253,8 @@ export async function executeProdTicketStep(params: {
           (ac) => `${ac.id}: GIVEN ${ac.given}, WHEN ${ac.when}, THEN ${ac.then}`
         ) ?? ticket.rawAcceptanceCriteria;
 
-      // 7d. Offline deterministic delivery record fallback ONLY in AI_PROVIDER=none mode (or clean AI response for explicit Documentation task)
-      if (plannedEdits.length === 0 && (!aiActive || (isDocTask && !aiRes.error))) {
+      // 7d. Offline deterministic delivery record ONLY when running without a real GitHub repo or AI provider
+      if (allowOfflineSimulation && plannedEdits.length === 0) {
         const safeSlug = slugify(ticket.title);
         const modPath = `docs/ai-changes/${ticket.ticketKey}.md`;
         const existingNote = githubTokenConfigured
@@ -1296,16 +1300,20 @@ export async function executeProdTicketStep(params: {
         });
       }
 
-      // Guardrail: when real AI is active, NEVER commit fake docs or ignore model errors — halt & ask human immediately
+      // Guardrail: when real AI OR real GitHub repo is active, NEVER commit fake docs or ignore model errors — halt & ask human immediately
       const hasValidCodeChanges = isDocTask
         ? plannedEdits.length > 0
         : plannedEdits.some((e) => !isDocumentationPath(e.path));
 
-      if (aiActive && (Boolean(aiRes.error) || !hasValidCodeChanges)) {
+      if ((aiActive || githubTokenConfigured) && (Boolean(aiRes.error) || !hasValidCodeChanges)) {
         const failureDetail = redactSecretsInText(
-          aiRes.error ||
-            retryFeedback ||
-            'Agent A2 did not produce valid source code edits after retry.',
+          !aiActive
+            ? 'No AI provider or API key is active for this GitHub repository — refusing to commit a placeholder .md note. Configure Gemini, Groq, or Anthropic below and retry.'
+            : aiRes.error ||
+                retryFeedback ||
+                (isDocTask
+                  ? 'Agent A2 did not produce valid documentation edits after retry.'
+                  : 'Agent A2 did not produce valid source code edits after retry.'),
           knownSecrets
         );
         const run = await recordAgentRun(tenantId, {
