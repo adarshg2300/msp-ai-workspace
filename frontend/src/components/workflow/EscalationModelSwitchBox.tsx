@@ -10,10 +10,11 @@ type SwitchableProvider = 'gemini' | 'groq' | 'anthropic';
 
 const MODEL_PRESETS: Record<SwitchableProvider, string[]> = {
   gemini: [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.5-pro',
-    'gemini-2.0-flash',
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3-flash-preview',
+    'gemini-3.1-pro-preview',
+    'gemini-flash-latest',
   ],
   groq: [
     'llama-3.3-70b-versatile',

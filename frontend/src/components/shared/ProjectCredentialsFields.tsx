@@ -62,7 +62,7 @@ interface ProjectCredentialsFieldsProps {
 
 const AI_MODEL_PLACEHOLDERS: Record<string, string> = {
   inherit: 'Auto router (leave blank to inherit)',
-  gemini: 'e.g., gemini-2.5-flash or gemini-2.5-flash-lite',
+  gemini: 'e.g., gemini-3.5-flash or gemini-3.5-flash-lite',
   groq: 'e.g., llama-3.3-70b-versatile',
   anthropic: 'e.g., claude-3-7-sonnet-latest',
   none: 'Deterministic $0.00 mode',
@@ -689,7 +689,7 @@ export function ProjectCredentialsFields({
               <InfoTooltip
                 title="Optional Model Name"
                 description="Leave blank for cost-optimized routing (uses smaller model for low-risk A1/A3 and stronger model for A2/A4)."
-                example="gemini-2.5-flash"
+                example="gemini-3.5-flash"
               />
             </label>
             <input

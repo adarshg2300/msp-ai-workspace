@@ -577,9 +577,9 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
     const detail = await getTicketDetail('tenant-msp-default', 'DAP-2');
     expect(detail?.ticket.state).toBe('MERGED_TO_DEVELOP');
 
-    // Verify Gemini received responseMimeType=application/json and maxOutputTokens=8192 for A2
+    // Verify Gemini received responseMimeType=application/json and >= 8192 maxOutputTokens for A2
     const a2ReqConfig = (seenGeminiBodies[1] as { generationConfig?: { maxOutputTokens?: number; responseMimeType?: string } }).generationConfig;
-    expect(a2ReqConfig?.maxOutputTokens).toBe(8192);
+    expect(a2ReqConfig?.maxOutputTokens).toBeGreaterThanOrEqual(8192);
     expect(a2ReqConfig?.responseMimeType).toBe('application/json');
 
     // Verify ONLY real source files were committed (NEVER docs/ai-changes/DAP-2.md!)

@@ -53,7 +53,7 @@ export function selectOptimizedModel(
     return custom;
   }
   if (provider === 'gemini') {
-    return process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    return process.env.GEMINI_MODEL || 'gemini-3.5-flash';
   }
   if (provider === 'groq') {
     return process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
@@ -68,11 +68,13 @@ export function selectOptimizedModel(
   return 'deterministic-local-v1';
 }
 
-const AI_FETCH_TIMEOUT_MS = 45_000;
+const AI_FETCH_TIMEOUT_MS = 90_000;
+const AI_CODEGEN_TIMEOUT_MS = 120_000;
 
-function aiTimeoutSignal(): AbortSignal | undefined {
+function aiTimeoutSignal(agentId?: AgentId): AbortSignal | undefined {
+  const timeoutMs = agentId === 'A2' ? AI_CODEGEN_TIMEOUT_MS : AI_FETCH_TIMEOUT_MS;
   return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-    ? AbortSignal.timeout(AI_FETCH_TIMEOUT_MS)
+    ? AbortSignal.timeout(timeoutMs)
     : undefined;
 }
 
@@ -89,6 +91,7 @@ async function fetchWithTransientAiRetry(doFetch: () => Promise<Response>): Prom
 }
 
 async function callGroqChatCompletion(params: {
+  agentId: AgentId;
   apiKey: string;
   model: string;
   maxTokens: number;
@@ -103,7 +106,7 @@ async function callGroqChatCompletion(params: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${params.apiKey}`,
       },
-      signal: aiTimeoutSignal(),
+      signal: aiTimeoutSignal(params.agentId),
       body: JSON.stringify({
         model: params.model,
         max_tokens: params.maxTokens,
@@ -145,7 +148,10 @@ export async function runCostOptimizedCompletion(
 ): Promise<AiCompletionResponse> {
   const provider = getActiveAiProvider(req.providerOverride);
   const model = selectOptimizedModel(provider, req.agentId, req.risk, req.modelOverride);
-  const maxTokens = Math.min(Math.max(16, req.maxOutputTokens ?? 1200), 8192);
+  const maxTokens =
+    provider === 'gemini'
+      ? Math.min(Math.max(16, req.maxOutputTokens ?? 2400), 32_768)
+      : Math.min(Math.max(16, req.maxOutputTokens ?? 1200), 8192);
   const overrideKey = (req.apiKeyOverride || '').trim();
 
   if (provider === 'none') {
@@ -168,7 +174,8 @@ export async function runCostOptimizedCompletion(
       );
     }
 
-    const sendGemini = (withJsonMime: boolean) =>
+    const thinkingBudget = req.agentId === 'A2' ? 2048 : 1024;
+    const sendGemini = (withJsonMime: boolean, withThinkingBudget: boolean) =>
       fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
         {
@@ -177,7 +184,7 @@ export async function runCostOptimizedCompletion(
             'Content-Type': 'application/json',
             'x-goog-api-key': apiKey,
           },
-          signal: aiTimeoutSignal(),
+          signal: aiTimeoutSignal(req.agentId),
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: req.systemPrompt }] },
             contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
@@ -185,16 +192,25 @@ export async function runCostOptimizedCompletion(
               maxOutputTokens: maxTokens,
               temperature: 0.2,
               ...(withJsonMime ? { responseMimeType: 'application/json' } : {}),
+              ...(withThinkingBudget && maxTokens >= 512
+                ? { thinkingConfig: { thinkingBudget } }
+                : {}),
             },
           }),
         }
       );
 
-    let res = await fetchWithTransientAiRetry(() => sendGemini(Boolean(req.jsonMode)));
-    if (!res.ok && res.status === 400 && req.jsonMode) {
+    let res = await fetchWithTransientAiRetry(() =>
+      sendGemini(Boolean(req.jsonMode), maxTokens >= 512)
+    );
+    if (!res.ok && res.status === 400) {
       const firstErr = await res.text();
-      if (/responsemimetype|json/i.test(firstErr)) {
-        res = await sendGemini(false);
+      const rejectThinking = /thinking/i.test(firstErr);
+      const rejectJsonMime = Boolean(req.jsonMode) && /responsemimetype|json/i.test(firstErr);
+      if (rejectThinking || rejectJsonMime) {
+        res = await fetchWithTransientAiRetry(() =>
+          sendGemini(Boolean(req.jsonMode) && !rejectJsonMime, !rejectThinking && maxTokens >= 512)
+        );
       } else {
         const redacted = redactSecretsInText(firstErr, [apiKey]);
         throw new Error(`Gemini API error (400) on "${model}": ${redacted.slice(0, 300)}`);
@@ -209,6 +225,7 @@ export async function runCostOptimizedCompletion(
         const groqModel = selectOptimizedModel('groq', req.agentId, req.risk);
         try {
           return await callGroqChatCompletion({
+            agentId: req.agentId,
             apiKey: fallbackGroqKey,
             model: groqModel,
             maxTokens,
@@ -253,6 +270,7 @@ export async function runCostOptimizedCompletion(
     }
 
     return callGroqChatCompletion({
+      agentId: req.agentId,
       apiKey,
       model,
       maxTokens,
@@ -279,7 +297,7 @@ export async function runCostOptimizedCompletion(
         'anthropic-version': '2023-06-01',
         'anthropic-beta': 'prompt-caching-2024-07-31',
       },
-      signal: aiTimeoutSignal(),
+      signal: aiTimeoutSignal(req.agentId),
       body: JSON.stringify({
         model,
         max_tokens: maxTokens,
