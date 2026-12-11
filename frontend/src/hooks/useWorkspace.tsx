@@ -22,6 +22,7 @@ import type {
   Ticket,
   ToastNotification,
   UserRole,
+  WorkflowState,
   WorkspaceSettings,
   WorkspaceState,
 } from '@/domain/models/types';
@@ -136,6 +137,12 @@ const DEFAULT_AUTO_RUN: AutoRunState = {
 const TERMINAL_WORKFLOW_STATES = new Set(['MERGED_TO_DEVELOP', 'STOPPED', 'REJECTED', 'STALLED']);
 const HUMAN_WAIT_STATES = new Set(['NEEDS_INFO', 'SPEC_APPROVAL', 'ESCALATED']);
 
+export interface EscalationAiOverride {
+  aiProvider?: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
+  aiModel?: string;
+  aiApiKey?: string;
+}
+
 interface WorkspaceContextValue {
   state: WorkspaceState;
   hydrated: boolean;
@@ -188,8 +195,20 @@ interface WorkspaceContextValue {
     approvalId: string,
     decision: 'Approved' | 'Rejected' | 'Info Requested',
     reason: string,
-    options?: { autoContinue?: boolean }
+    options?: {
+      autoContinue?: boolean;
+      retryState?: WorkflowState;
+      aiConfig?: EscalationAiOverride;
+    }
   ) => EngineActionResult;
+  retryEscalatedTicket: (
+    ticketId: string,
+    params?: {
+      reason?: string;
+      retryState?: WorkflowState;
+      aiConfig?: EscalationAiOverride;
+    }
+  ) => Promise<{ ok: boolean; message: string }>;
   reassignApproval: (approvalId: string, newApprover: string) => void;
   createTask: (input: CreateTaskInput) => EngineActionResult;
   // Production live actions
@@ -1575,7 +1594,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       approvalId: string,
       decision: 'Approved' | 'Rejected' | 'Info Requested',
       reason: string,
-      options?: { autoContinue?: boolean }
+      options?: {
+        autoContinue?: boolean;
+        retryState?: WorkflowState;
+        aiConfig?: EscalationAiOverride;
+      }
     ): EngineActionResult => {
       const current = stateRef.current;
       const targetApproval = current.approvals.find((a) => a.id === approvalId);
@@ -1598,6 +1621,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify({
             decision,
             reason: reason.trim() || `${decision} via Production UI`,
+            ...(options?.retryState ? { retryState: options.retryState } : {}),
+            ...(options?.aiConfig ? { aiConfig: options.aiConfig } : {}),
           }),
         })
           .then(async (res) => {
@@ -1605,7 +1630,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             if (!res.ok || !json?.ok) {
               notify('BLOCKED', 'Approval Failed', json?.error?.message || 'Could not record approval decision.');
             } else {
-              notify('SUCCESS', `Approval ${decision}`, 'Decision persisted to PostgreSQL.');
+              notify(
+                'SUCCESS',
+                `Approval ${decision}`,
+                json?.data?.projectUpdated
+                  ? 'Updated AI model/API config and persisted decision to PostgreSQL.'
+                  : 'Decision persisted to PostgreSQL.'
+              );
             }
             const refreshed = await refreshProdStatus();
             if (res.ok && json?.ok && shouldResume && targetApproval) {
@@ -1692,6 +1723,93 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       return res;
     },
     [notify, refreshProdStatus]
+  );
+
+  const retryEscalatedTicket = useCallback(
+    async (
+      ticketId: string,
+      params?: {
+        reason?: string;
+        retryState?: WorkflowState;
+        aiConfig?: EscalationAiOverride;
+      }
+    ): Promise<{ ok: boolean; message: string }> => {
+      const current = stateRef.current;
+      if (current.appMode !== 'prod') {
+        const pending = current.approvals.find(
+          (a) => a.ticketId === ticketId && a.status === 'Pending'
+        );
+        if (pending) {
+          const r = actOnApproval(
+            pending.id,
+            'Approved',
+            params?.reason || 'Retried escalated task',
+            { autoContinue: true, retryState: params?.retryState }
+          );
+          return { ok: r.ok, message: r.message };
+        }
+        return { ok: false, message: 'No pending escalation found in demo state.' };
+      }
+
+      setProdActionLoading(true);
+      try {
+        const res = await fetch(`/api/prod/tickets/${encodeURIComponent(ticketId)}/retry`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(params?.reason ? { reason: params.reason } : {}),
+            ...(params?.retryState ? { retryState: params.retryState } : {}),
+            ...(params?.aiConfig ? { aiConfig: params.aiConfig } : {}),
+            autoStart: true,
+          }),
+        });
+        const json = await res.json();
+        if (!res.ok || !json?.ok) {
+          const msg = json?.error?.message || 'Failed to retry escalated ticket.';
+          notify('BLOCKED', 'Retry Failed', msg);
+          return { ok: false, message: msg };
+        }
+        backendDrivenRef.current = true;
+        const backendAuto = json.data?.autoRun as Partial<AutoRunState> | undefined;
+        setState((prev) => ({
+          ...prev,
+          simulation: {
+            ...prev.simulation,
+            activeTicketId: ticketId,
+            mode: 'auto',
+            playbackState: 'running',
+          },
+        }));
+        setAutoRun((prev) => ({
+          ticketId,
+          status: 'running',
+          lastMessage:
+            backendAuto?.lastMessage || `Resumed ticket at ${json.data?.resumedState || 'pipeline'}...`,
+          stepsExecuted: backendAuto?.stepsExecuted ?? prev.stepsExecuted,
+          startedAt: backendAuto?.startedAt ?? prev.startedAt ?? new Date().toISOString(),
+          updatedAt: backendAuto?.updatedAt ?? new Date().toISOString(),
+          currentState: backendAuto?.currentState ?? json.data?.resumedState ?? null,
+          currentAgent: backendAuto?.currentAgent ?? null,
+          currentPhase: backendAuto?.currentPhase ?? null,
+          stageStartedAt: backendAuto?.stageStartedAt ?? new Date().toISOString(),
+          estimatedStageSec: backendAuto?.estimatedStageSec ?? null,
+          estimatedTotalRemainingSec: backendAuto?.estimatedTotalRemainingSec ?? null,
+        }));
+        await refreshProdStatus();
+        const msg = json.data?.projectUpdated
+          ? `Saved new AI config & resumed at ${json.data?.resumedState}.`
+          : `Resumed ticket at ${json.data?.resumedState}.`;
+        notify('SUCCESS', 'Pipeline Resumed', msg);
+        return { ok: true, message: msg };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Network error retrying ticket.';
+        notify('ERROR', 'Retry Error', msg);
+        return { ok: false, message: msg };
+      } finally {
+        setProdActionLoading(false);
+      }
+    },
+    [actOnApproval, notify, refreshProdStatus]
   );
 
   const reassignApproval = useCallback(
@@ -2338,6 +2456,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     answerClarification,
     triggerClarificationTimer,
     actOnApproval,
+    retryEscalatedTicket,
     reassignApproval,
     createTask,
     deleteProdTicket,

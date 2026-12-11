@@ -2133,6 +2133,59 @@ export async function createApprovalRecord(
   };
 }
 
+export function resolveEscalationResumeState(
+  detail: {
+    transitions: DbTransitionRecord[];
+    agentRuns: DbAgentRunRecord[];
+    contracts: DbContractRecord[];
+  },
+  requestedState?: WorkflowState
+): { state: WorkflowState; agentId: AgentId } {
+  const STATE_AGENT: Record<string, AgentId> = {
+    ANALYZING: 'A1',
+    DEVELOPING: 'A2',
+    TESTING: 'A3',
+    IN_REVIEW: 'A4',
+    MERGING: 'A5',
+  };
+  if (requestedState && STATE_AGENT[requestedState]) {
+    return { state: requestedState, agentId: STATE_AGENT[requestedState] };
+  }
+
+  for (let i = detail.transitions.length - 1; i >= 0; i--) {
+    const tr = detail.transitions[i];
+    if (tr.toState === 'ESCALATED' && tr.fromState && STATE_AGENT[tr.fromState]) {
+      return { state: tr.fromState, agentId: STATE_AGENT[tr.fromState] };
+    }
+    if (
+      tr.toState === 'ESCALATED' &&
+      (tr.fromState === 'TESTS_FAILED' || tr.fromState === 'CHANGES_REQUESTED')
+    ) {
+      return { state: 'DEVELOPING', agentId: 'A2' };
+    }
+  }
+
+  for (let i = detail.agentRuns.length - 1; i >= 0; i--) {
+    const run = detail.agentRuns[i];
+    if (run.status === 'Failed' || run.status === 'Escalated') {
+      const targetState: WorkflowState =
+        run.agentId === 'A1'
+          ? 'ANALYZING'
+          : run.agentId === 'A3'
+          ? 'TESTING'
+          : run.agentId === 'A4'
+          ? 'IN_REVIEW'
+          : run.agentId === 'A5'
+          ? 'MERGING'
+          : 'DEVELOPING';
+      return { state: targetState, agentId: run.agentId };
+    }
+  }
+
+  const hasSpec = detail.contracts.some((c) => c.contractKind === 'RequirementSpec');
+  return hasSpec ? { state: 'DEVELOPING', agentId: 'A2' } : { state: 'ANALYZING', agentId: 'A1' };
+}
+
 export async function decideApprovalRecord(
   tenantId: string,
   approvalId: string,
@@ -2141,6 +2194,7 @@ export async function decideApprovalRecord(
     reason: string;
     actor: string;
     role: UserRole;
+    retryState?: WorkflowState;
   }
 ): Promise<
   | { ok: true; approval: DbApprovalRecord }
@@ -2214,15 +2268,17 @@ export async function decideApprovalRecord(
       existing.approvalType === 'Escalation decision' &&
       ticket.state === 'ESCALATED'
     ) {
+      const resume = resolveEscalationResumeState(detail, params.retryState);
+      await updateTicketExecutionFields(tenantId, ticket.id, { escalationSummary: null }).catch(() => {});
       await transitionTicketState(tenantId, ticket.id, {
-        toState: 'DEVELOPING',
+        toState: resume.state,
         reason: `Escalation resolved by ${params.actor}: ${params.reason}`,
         actor: params.actor,
-        agentId: 'A2',
+        agentId: resume.agentId,
       });
     } else if (
       params.decision === 'Rejected' &&
-      ['SPEC_APPROVAL', 'ANALYZING', 'NEEDS_INFO'].includes(ticket.state)
+      ['SPEC_APPROVAL', 'ANALYZING', 'NEEDS_INFO', 'ESCALATED'].includes(ticket.state)
     ) {
       await transitionTicketState(tenantId, ticket.id, {
         toState: 'REJECTED',
@@ -2234,6 +2290,125 @@ export async function decideApprovalRecord(
   }
 
   return { ok: true, approval: updatedApproval };
+}
+
+export interface EscalationAiConfigInput {
+  aiProvider?: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
+  aiModel?: string;
+  aiApiKey?: string;
+}
+
+export function hasAiConfigUpdates(aiConfig?: EscalationAiConfigInput | null): boolean {
+  if (!aiConfig) return false;
+  return Boolean(
+    (aiConfig.aiProvider && aiConfig.aiProvider.trim()) ||
+      (aiConfig.aiModel !== undefined && aiConfig.aiModel.trim()) ||
+      (aiConfig.aiApiKey && aiConfig.aiApiKey.trim())
+  );
+}
+
+export async function applyProjectAiOverride(
+  tenantId: string,
+  projectId: string | null | undefined,
+  aiConfig?: EscalationAiConfigInput | null
+): Promise<DbProjectRecord | null> {
+  if (!projectId || !hasAiConfigUpdates(aiConfig)) return null;
+  const patch: Partial<ProjectIntegrationConfig> = {};
+  if (aiConfig!.aiProvider) patch.aiProvider = aiConfig!.aiProvider;
+  if (aiConfig!.aiModel !== undefined) patch.aiModel = aiConfig!.aiModel.trim();
+  if (aiConfig!.aiApiKey && aiConfig!.aiApiKey.trim()) patch.aiApiKey = aiConfig!.aiApiKey.trim();
+  return updateProjectIntegration(tenantId, projectId, patch);
+}
+
+export async function retryEscalatedTicket(
+  tenantId: string,
+  ticketIdOrKey: string,
+  params: {
+    actor: string;
+    role: UserRole;
+    reason?: string;
+    retryState?: WorkflowState;
+    aiConfig?: EscalationAiConfigInput | null;
+  }
+): Promise<
+  | {
+      ok: true;
+      ticket: DbTicketRecord;
+      resumedState: WorkflowState;
+      projectUpdated: boolean;
+    }
+  | { ok: false; code: string; message: string; status: number }
+> {
+  const detail = await getTicketDetail(tenantId, ticketIdOrKey);
+  if (!detail) {
+    return { ok: false, code: 'NOT_FOUND', message: `Ticket "${ticketIdOrKey}" not found.`, status: 404 };
+  }
+
+  const { ticket, approvals } = detail;
+  if (!['ESCALATED', 'STALLED', 'TESTS_FAILED', 'CHANGES_REQUESTED'].includes(ticket.state)) {
+    return {
+      ok: false,
+      code: 'INVALID_STATE',
+      message: `Ticket ${ticket.ticketKey} is in "${ticket.state}" and does not require escalation retry.`,
+      status: 409,
+    };
+  }
+
+  let projectUpdated = false;
+  if (hasAiConfigUpdates(params.aiConfig) && ticket.projectId) {
+    const updatedProj = await applyProjectAiOverride(tenantId, ticket.projectId, params.aiConfig);
+    projectUpdated = Boolean(updatedProj);
+  }
+
+  const reasonText =
+    params.reason?.trim() ||
+    (projectUpdated
+      ? 'Updated AI model/API configuration and retried workflow.'
+      : 'Manual retry requested by human operator.');
+
+  const pendingEsc = approvals.find(
+    (a) => a.status === 'Pending' && a.approvalType === 'Escalation decision'
+  );
+  if (pendingEsc && ticket.state === 'ESCALATED') {
+    const decided = await decideApprovalRecord(tenantId, pendingEsc.id, {
+      decision: 'Approved',
+      reason: reasonText,
+      actor: params.actor,
+      role: params.role,
+      retryState: params.retryState,
+    });
+    if (!decided.ok) return decided;
+    const afterDetail = await getTicketDetail(tenantId, ticket.id);
+    const updatedTicket = afterDetail?.ticket ?? ticket;
+    return {
+      ok: true,
+      ticket: updatedTicket,
+      resumedState: updatedTicket.state,
+      projectUpdated,
+    };
+  }
+
+  const resume =
+    ticket.state === 'TESTS_FAILED' || ticket.state === 'CHANGES_REQUESTED'
+      ? { state: 'DEVELOPING' as WorkflowState, agentId: 'A2' as AgentId }
+      : ticket.state === 'STALLED'
+      ? { state: 'ANALYZING' as WorkflowState, agentId: 'A1' as AgentId }
+      : resolveEscalationResumeState(detail, params.retryState);
+
+  await updateTicketExecutionFields(tenantId, ticket.id, { escalationSummary: null }).catch(() => {});
+  const tr = await transitionTicketState(tenantId, ticket.id, {
+    toState: resume.state,
+    reason: reasonText,
+    actor: params.actor,
+    agentId: resume.agentId,
+  });
+  if (!tr.ok) return tr;
+  return {
+    ok: true,
+    ticket: tr.ticket,
+    resumedState: resume.state,
+    projectUpdated,
+  };
 }
 
 export async function listAgentRuns(

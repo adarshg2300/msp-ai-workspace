@@ -39,6 +39,7 @@ import { computeTaskProgress } from '@/lib/utils/taskProgress';
 import { getNextStepDescriptor } from '@/components/workflow/StepExecutionStoryboard';
 import { TicketInputImporter } from '@/components/workflow/TicketInputImporter';
 import { WorkflowGraph } from '@/components/workflow/WorkflowGraph';
+import { EscalationModelSwitchBox } from '@/components/workflow/EscalationModelSwitchBox';
 import { RiskBadge, WorkflowStateBadge } from '@/components/shared/StatusBadges';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
 
@@ -1003,8 +1004,8 @@ export function WorkflowView() {
               </div>
             )}
 
-            {/* INLINE HUMAN APPROVAL (when SPEC_APPROVAL / ESCALATED / High-Risk Sign-offs) */}
-            {ticketApprovals.length > 0 && (
+            {/* INLINE HUMAN APPROVAL / ESCALATION RECOVERY */}
+            {(activeTicket.state === 'ESCALATED' || ticketApprovals.length > 0) && (
               <div
                 ref={approvalRef}
                 data-testid="inline-approval-panel"
@@ -1012,46 +1013,61 @@ export function WorkflowView() {
               >
                 <div className="flex items-center gap-2 text-sm font-bold text-rose-900">
                   <ShieldAlert className="h-4 w-4 text-rose-600" />
-                  Human Approval Required ({ticketApprovals.length})
+                  {activeTicket.state === 'ESCALATED'
+                    ? 'Escalated to Human — Switch AI Model / Key & Retry'
+                    : `Human Approval Required (${ticketApprovals.length})`}
                 </div>
                 <div className="mt-3 space-y-2.5">
-                  {ticketApprovals.map((apr) => (
-                    <div key={apr.id} className="rounded-lg border border-rose-200 bg-white p-4">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <div className="text-xs font-bold text-neutral-900">{apr.type}</div>
-                          <p className="mt-0.5 text-xs text-neutral-600">{apr.reason}</p>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            data-testid={`inline-approve-${apr.type.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
-                            onClick={() => actOnApproval(apr.id, 'Approved', 'Approved in Live Pipeline')}
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" /> Approve
-                          </button>
-                          <input
-                            type="text"
-                            value={rejectReason}
-                            onChange={(e) => setRejectReason(e.target.value)}
-                            placeholder="Reason to reject..."
-                            className="w-36 rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const res = actOnApproval(apr.id, 'Rejected', rejectReason);
-                              if (res.ok) setRejectReason('');
-                            }}
-                            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
-                          >
-                            Reject
-                          </button>
+                  {activeTicket.state === 'ESCALATED' && (
+                    <EscalationModelSwitchBox
+                      ticket={activeTicket}
+                      project={activeProject}
+                      approval={ticketApprovals.find((a) => a.type === 'Escalation decision')}
+                    />
+                  )}
+                  {ticketApprovals.map((apr) => {
+                    const isEscalationCard =
+                      activeTicket.state === 'ESCALATED' && apr.type === 'Escalation decision';
+                    return (
+                      <div key={apr.id} className="rounded-lg border border-rose-200 bg-white p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <div className="text-xs font-bold text-neutral-900">{apr.type}</div>
+                            <p className="mt-0.5 text-xs text-neutral-600">{apr.reason}</p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {!isEscalationCard && (
+                              <button
+                                type="button"
+                                data-testid={`inline-approve-${apr.type.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
+                                onClick={() => actOnApproval(apr.id, 'Approved', 'Approved in Live Pipeline')}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+                              </button>
+                            )}
+                            <input
+                              type="text"
+                              value={rejectReason}
+                              onChange={(e) => setRejectReason(e.target.value)}
+                              placeholder="Reason to reject..."
+                              className="w-36 rounded-lg border border-neutral-200 px-2.5 py-1.5 text-xs"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const res = actOnApproval(apr.id, 'Rejected', rejectReason);
+                                if (res.ok) setRejectReason('');
+                              }}
+                              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                            >
+                              Reject
+                            </button>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1141,7 +1157,18 @@ export function WorkflowView() {
                     <div className="mt-3 space-y-2.5">
                       {selectedStage === 'ESCALATED' ? (
                         <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-rose-900">
-                          <div className="font-bold">Escalated / Security Blocked</div>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="font-bold">Escalated / Halted for Human Takeover</div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                approvalRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                              }
+                              className="rounded-md bg-rose-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-rose-700"
+                            >
+                              Switch AI Model / Retry ↑
+                            </button>
+                          </div>
                           <p className="mt-1 text-[11px]">
                             {activeTicket.escalationSummary || 'Autonomous execution stopped for human takeover.'}
                           </p>

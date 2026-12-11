@@ -76,6 +76,16 @@ function aiTimeoutSignal(): AbortSignal | undefined {
     : undefined;
 }
 
+async function fetchWithTransientAiRetry(doFetch: () => Promise<Response>): Promise<Response> {
+  let res = await doFetch();
+  if (res.status === 503 || res.status === 429) {
+    const isTest = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
+    await new Promise((r) => setTimeout(r, isTest ? 0 : 1200));
+    res = await doFetch();
+  }
+  return res;
+}
+
 async function callGroqChatCompletion(params: {
   apiKey: string;
   model: string;
@@ -104,13 +114,13 @@ async function callGroqChatCompletion(params: {
       }),
     });
 
-  let res = await sendReq(Boolean(params.jsonMode));
+  let res = await fetchWithTransientAiRetry(() => sendReq(Boolean(params.jsonMode)));
   if (!res.ok && res.status === 400 && params.jsonMode) {
     res = await sendReq(false);
   }
   if (!res.ok) {
     const errBody = redactSecretsInText(await res.text(), [params.apiKey]);
-    throw new Error(`Groq API error (${res.status}): ${errBody.slice(0, 300)}`);
+    throw new Error(`Groq API error (${res.status}) on "${params.model}": ${errBody.slice(0, 300)}`);
   }
 
   const json = (await res.json()) as {
@@ -178,20 +188,20 @@ export async function runCostOptimizedCompletion(
         }
       );
 
-    let res = await sendGemini(Boolean(req.jsonMode));
+    let res = await fetchWithTransientAiRetry(() => sendGemini(Boolean(req.jsonMode)));
     if (!res.ok && res.status === 400 && req.jsonMode) {
       const firstErr = await res.text();
       if (/responsemimetype|json/i.test(firstErr)) {
         res = await sendGemini(false);
       } else {
         const redacted = redactSecretsInText(firstErr, [apiKey]);
-        throw new Error(`Gemini API error (400): ${redacted.slice(0, 300)}`);
+        throw new Error(`Gemini API error (400) on "${model}": ${redacted.slice(0, 300)}`);
       }
     }
 
     if (!res.ok) {
       const errBody = redactSecretsInText(await res.text(), [apiKey]);
-      // Automatic fallback if Gemini is geo-restricted and global Groq key is configured
+      // Automatic fallback if Gemini is geo-restricted or overloaded and global Groq key is configured
       const fallbackGroqKey = !overrideKey ? process.env.GROQ_API_KEY?.trim() : '';
       if (fallbackGroqKey) {
         const groqModel = selectOptimizedModel('groq', req.agentId, req.risk);
@@ -208,7 +218,7 @@ export async function runCostOptimizedCompletion(
           // surface original Gemini error below
         }
       }
-      throw new Error(`Gemini API error (${res.status}): ${errBody.slice(0, 300)}`);
+      throw new Error(`Gemini API error (${res.status}) on "${model}": ${errBody.slice(0, 300)}`);
     }
 
     const json = (await res.json()) as {
@@ -258,31 +268,33 @@ export async function runCostOptimizedCompletion(
     );
   }
 
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-beta': 'prompt-caching-2024-07-31',
-    },
-    signal: aiTimeoutSignal(),
-    body: JSON.stringify({
-      model,
-      max_tokens: maxTokens,
-      system: [
-        {
-          type: 'text',
-          text: req.systemPrompt,
-          cache_control: { type: 'ephemeral' },
-        },
-      ],
-      messages: [{ role: 'user', content: req.userPrompt }],
-    }),
-  });
+  const res = await fetchWithTransientAiRetry(() =>
+    fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'prompt-caching-2024-07-31',
+      },
+      signal: aiTimeoutSignal(),
+      body: JSON.stringify({
+        model,
+        max_tokens: maxTokens,
+        system: [
+          {
+            type: 'text',
+            text: req.systemPrompt,
+            cache_control: { type: 'ephemeral' },
+          },
+        ],
+        messages: [{ role: 'user', content: req.userPrompt }],
+      }),
+    })
+  );
   if (!res.ok) {
     const errBody = redactSecretsInText(await res.text(), [apiKey]);
-    throw new Error(`Anthropic API error (${res.status}): ${errBody.slice(0, 300)}`);
+    throw new Error(`Anthropic API error (${res.status}) on "${model}": ${errBody.slice(0, 300)}`);
   }
   const json = (await res.json()) as {
     stop_reason?: string;

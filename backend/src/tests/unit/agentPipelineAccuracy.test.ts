@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { POST as postApprovalDecide } from '@/routes/approvalDecide';
 import { POST as postProdProject } from '@/routes/prod/projects';
+import { GET as getProdStatus } from '@/routes/prod/status';
 import { POST as postProdTicket } from '@/routes/prod/tickets';
+import { POST as postProdRetry } from '@/routes/prod/ticketRetry';
 import { POST as postProdStep } from '@/routes/prod/ticketStep';
+import { resetAutoRunnersForTest } from '@/server/workflow/autoRunner';
 import {
   applyFilePatches,
   computeLineDiff,
@@ -32,15 +36,21 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
     delete process.env.DATABASE_URL;
     delete process.env.MSP_API_KEY;
     delete process.env.AI_PROVIDER;
+    delete process.env.AI_MODEL;
     delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
     delete process.env.GITHUB_TOKEN;
+    resetAutoRunnersForTest();
     resetMemoryStoreForTest();
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    resetAutoRunnersForTest();
     delete process.env.AI_PROVIDER;
+    delete process.env.AI_MODEL;
     delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
     delete process.env.GITHUB_TOKEN;
   });
 
@@ -967,5 +977,517 @@ describe('AI Pipeline Accuracy, Jira ADF Parsing, Repo Context & Guardrails', ()
       { forceCacheInTest: true }
     );
     expect(fileFetchCount).toBe(callsBeforeCache + 2);
+  });
+
+  const makeGeminiJsonResponse = (payload: unknown) =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: { parts: [{ text: JSON.stringify(payload) }] },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+
+  const makeGroqJsonResponse = (payload: unknown) =>
+    new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify(payload) } }],
+      }),
+      { status: 200 }
+    );
+
+  const handleBasicGithubGet = (url: string, method: string, writes?: string[]): Response | null => {
+    if (!url.includes('api.github.com/repos/')) return null;
+    if (url.includes('/git/trees/')) {
+      return new Response(
+        JSON.stringify({
+          tree: [
+            { path: 'package.json', type: 'blob' },
+            { path: 'src/index.ts', type: 'blob' },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (method === 'GET' && url.includes('/contents/')) {
+      const content = url.includes('package.json')
+        ? JSON.stringify({ name: 'test-app', scripts: { test: 'vitest' } })
+        : 'export const ok = true;\n';
+      return new Response(
+        JSON.stringify({
+          path: url.includes('package.json') ? 'package.json' : 'src/index.ts',
+          sha: 'abc123',
+          encoding: 'base64',
+          content: Buffer.from(content, 'utf8').toString('base64'),
+        }),
+        { status: 200 }
+      );
+    }
+    if (method === 'GET' && url.includes('/git/ref/heads/')) {
+      return new Response(
+        JSON.stringify({ object: { sha: 'base000000000000000000000000000000000000' } }),
+        { status: 200 }
+      );
+    }
+    if (method === 'POST' && url.endsWith('/git/refs')) {
+      return new Response(JSON.stringify({ ref: 'refs/heads/ai/test' }), { status: 201 });
+    }
+    if (method === 'PUT') {
+      writes?.push(url);
+      return new Response(JSON.stringify({ commit: { sha: 'commit123' } }), { status: 200 });
+    }
+    if (method === 'POST' && url.endsWith('/pulls')) {
+      return new Response(
+        JSON.stringify({ html_url: 'https://github.com/org/app/pull/1', number: 1 }),
+        { status: 201 }
+      );
+    }
+    return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+  };
+
+  it('retries transient 503 high-demand AI API error once automatically and proceeds cleanly on 2nd 200 response', async () => {
+    let geminiCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const ghRes = handleBasicGithubGet(url, (init?.method || 'GET').toUpperCase());
+      if (ghRes) return ghRes;
+
+      if (url.includes('generativelanguage.googleapis.com')) {
+        geminiCalls += 1;
+        if (geminiCalls === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: 'This model is currently experiencing high demand.' } }),
+            { status: 503 }
+          );
+        }
+        return makeGeminiJsonResponse({
+          summary: 'Add health field',
+          clarity_score: 0.92,
+          risk: 'low',
+          acceptance_criteria: [{ id: 'AC1', given: 'API up', when: 'GET /health', then: 'includes status' }],
+          affected_paths: [{ path: 'src/index.ts', action: 'modify', module: 'core', reason: 'Update export' }],
+          implementation_outline: ['Update src/index.ts'],
+          test_plan: ['Verify src/index.ts'],
+          out_of_scope: ['None'],
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    process.env.AI_PROVIDER = 'gemini';
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+
+    const projRes = await postProdProject(
+      new Request('http://localhost:3000/api/prod/projects', {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          projectKey: 'RETRY',
+          name: 'Retry App',
+          integrationConfig: {
+            githubRepo: 'org/retry-app',
+            workingBranch: 'dev',
+            protectedBranch: 'main',
+            aiProvider: 'gemini',
+          },
+        }),
+      })
+    );
+    const project = (await projRes.json()).data.project;
+
+    await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectId: project.id,
+          ticketKey: 'RETRY-1',
+          title: 'Add health field',
+          description: 'Update exported health payload',
+          category: 'Small feature',
+          risk: 'low',
+          autoStart: false,
+        }),
+      })
+    );
+
+    for (let i = 0; i < 2; i++) {
+      await postProdStep(
+        new Request('http://localhost:3000/api/prod/tickets/RETRY-1/step', { method: 'POST' }),
+        { params: { id: 'RETRY-1' } }
+      );
+    }
+
+    const detail = await getTicketDetail('tenant-msp-default', 'RETRY-1');
+    expect(geminiCalls).toBe(2);
+    expect(detail?.ticket.state).toBe('READY_FOR_DEV');
+    expect(detail?.contracts.some((c) => c.contractKind === 'RequirementSpec')).toBe(true);
+  });
+
+  it('halts with zero commits and no fake spec or docs/ai-changes/*.md when AI returns 503 in A1 or A2 (even on Documentation task)', async () => {
+    const githubWrites: string[] = [];
+    let geminiCalls = 0;
+    let failMode: 'always503' | 'a2_503' = 'always503';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const ghRes = handleBasicGithubGet(url, (init?.method || 'GET').toUpperCase(), githubWrites);
+      if (ghRes) return ghRes;
+
+      if (url.includes('generativelanguage.googleapis.com')) {
+        geminiCalls += 1;
+        if (failMode === 'a2_503' && geminiCalls === 1) {
+          return makeGeminiJsonResponse({
+            summary: 'Update API docs',
+            clarity_score: 0.9,
+            risk: 'low',
+            acceptance_criteria: [{ id: 'AC1', given: 'Docs exist', when: 'updated', then: 'accurate' }],
+            affected_paths: [{ path: 'README.md', action: 'modify', module: 'docs', reason: 'Add endpoint docs' }],
+            implementation_outline: ['Update README.md'],
+            test_plan: ['Verify markdown'],
+            out_of_scope: ['None'],
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            error: { message: 'This model is currently experiencing high demand. Spikes in demand are usually temporary.' },
+          }),
+          { status: 503 }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    process.env.AI_PROVIDER = 'gemini';
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    process.env.GITHUB_TOKEN = 'test-gh-token';
+
+    const projRes = await postProdProject(
+      new Request('http://localhost:3000/api/prod/projects', {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          projectKey: 'ERR',
+          name: 'Outage Safe App',
+          integrationConfig: {
+            githubRepo: 'adarshg2300/demo_ai_project',
+            workingBranch: 'dev',
+            protectedBranch: 'main',
+            aiProvider: 'gemini',
+          },
+        }),
+      })
+    );
+    const project = (await projRes.json()).data.project;
+
+    // Case 1: A1 outage -> must escalate with NO RequirementSpec created
+    await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectId: project.id,
+          ticketKey: 'ERR-1',
+          title: 'Add metrics endpoint',
+          description: 'Expose metrics',
+          category: 'Small feature',
+          risk: 'low',
+          autoStart: false,
+        }),
+      })
+    );
+
+    for (let i = 0; i < 2; i++) {
+      await postProdStep(
+        new Request('http://localhost:3000/api/prod/tickets/ERR-1/step', { method: 'POST' }),
+        { params: { id: 'ERR-1' } }
+      );
+    }
+
+    const err1 = await getTicketDetail('tenant-msp-default', 'ERR-1');
+    expect(err1?.ticket.state).toBe('ESCALATED');
+    expect(err1?.contracts.filter((c) => c.contractKind === 'RequirementSpec')).toHaveLength(0);
+    expect(err1?.approvals.some((a) => a.approvalType === 'Escalation decision' && a.status === 'Pending')).toBe(true);
+    expect(githubWrites).toHaveLength(0);
+
+    // Case 2: A2 outage even on Documentation task -> must NOT commit docs/ai-changes/ERR-2.md
+    failMode = 'a2_503';
+    geminiCalls = 0;
+    await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectId: project.id,
+          ticketKey: 'ERR-2',
+          title: 'Update architecture doc',
+          description: 'Document API usage',
+          category: 'Documentation task',
+          risk: 'low',
+          autoStart: false,
+        }),
+      })
+    );
+
+    for (let i = 0; i < 4; i++) {
+      await postProdStep(
+        new Request('http://localhost:3000/api/prod/tickets/ERR-2/step', { method: 'POST' }),
+        { params: { id: 'ERR-2' } }
+      );
+    }
+
+    const err2 = await getTicketDetail('tenant-msp-default', 'ERR-2');
+    expect(err2?.ticket.state).toBe('ESCALATED');
+    expect(githubWrites).toHaveLength(0);
+    expect(err2?.ticket.escalationSummary).toContain('halted without committing');
+    expect(err2?.ticket.escalationSummary).toContain('503');
+    expect(err2?.approvals.some((a) => a.approvalType === 'Escalation decision' && a.status === 'Pending')).toBe(true);
+  });
+
+  it('escalates A3 QA model API error to human without blaming A2 code, and allows switching AI model + API key via decide or retry routes', async () => {
+    const githubWrites: string[] = [];
+    let geminiCalls = 0;
+    let groqCalls = 0;
+    let seenGroqAuthHeader = '';
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+      const ghRes = handleBasicGithubGet(url, method, githubWrites);
+      if (ghRes) return ghRes;
+
+      if (url.includes('generativelanguage.googleapis.com')) {
+        geminiCalls += 1;
+        // Ticket SW-1 call 1..2: Gemini 503 in A1
+        if (geminiCalls <= 2) {
+          return new Response(
+            JSON.stringify({ error: { message: '503 model high demand' } }),
+            { status: 503 }
+          );
+        }
+        // Ticket SW-2: call 3 A1 OK, call 4 A2 OK, call 5+ A3 503
+        if (geminiCalls === 3) {
+          return makeGeminiJsonResponse({
+            summary: 'Update helper',
+            clarity_score: 0.9,
+            risk: 'low',
+            acceptance_criteria: [{ id: 'AC1', given: 'Helper', when: 'called', then: 'returns true' }],
+            affected_paths: [{ path: 'src/index.ts', action: 'modify', module: 'core', reason: 'Add helper' }],
+            implementation_outline: ['Edit src/index.ts'],
+            test_plan: ['Verify src/index.ts'],
+            out_of_scope: ['None'],
+          });
+        }
+        if (geminiCalls === 4) {
+          return makeGeminiJsonResponse({
+            implementation_summary: 'Updated src/index.ts',
+            edits: [
+              {
+                path: 'src/index.ts',
+                action: 'modify',
+                content: 'export const ok = true;\nexport const healthy = () => ok;\n',
+                summary: 'Add healthy helper',
+              },
+            ],
+            tests_written: ['Verify healthy returns true'],
+          });
+        }
+        return new Response(JSON.stringify({ error: { message: '503 QA model overloaded' } }), { status: 503 });
+      }
+
+      if (url.includes('api.groq.com/openai/v1/chat/completions')) {
+        groqCalls += 1;
+        const headers = new Headers(init?.headers);
+        seenGroqAuthHeader = headers.get('authorization') || headers.get('Authorization') || '';
+        if (groqCalls === 1) {
+          return makeGroqJsonResponse({
+            summary: 'Recovered A1 spec via Groq',
+            clarity_score: 0.95,
+            risk: 'low',
+            acceptance_criteria: [{ id: 'AC1', given: 'API up', when: 'called', then: 'ok' }],
+            affected_paths: [{ path: 'src/index.ts', action: 'modify', module: 'core', reason: 'Add helper' }],
+            implementation_outline: ['Update src/index.ts'],
+            test_plan: ['Unit test'],
+            out_of_scope: ['None'],
+          });
+        }
+        return makeGroqJsonResponse({
+          verdict: 'PASS',
+          summary: 'Recovered A3 QA review via Groq',
+          checks_run: [{ name: 'diff-check', status: 'PASS', details: 'Verified helper logic' }],
+          acceptance_criteria_results: [{ id: 'AC1', status: 'PASS', evidence: 'healthy helper present' }],
+          defects: [],
+        });
+      }
+
+      return new Response('Not found', { status: 404 });
+    });
+
+    process.env.AI_PROVIDER = 'gemini';
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    process.env.GITHUB_TOKEN = 'test-gh-token';
+
+    const projRes = await postProdProject(
+      new Request('http://localhost:3000/api/prod/projects', {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          projectKey: 'SW',
+          name: 'Model Switch App',
+          integrationConfig: {
+            githubRepo: 'org/switch-app',
+            workingBranch: 'dev',
+            protectedBranch: 'main',
+            aiProvider: 'gemini',
+          },
+        }),
+      })
+    );
+    const project = (await projRes.json()).data.project;
+
+    // Part A: A1 escalates on Gemini 503 -> switch to Groq + API key via /api/approvals/:id/decide
+    await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectId: project.id,
+          ticketKey: 'SW-1',
+          title: 'Add helper function',
+          description: 'Export healthy helper',
+          category: 'Small feature',
+          risk: 'low',
+          autoStart: false,
+        }),
+      })
+    );
+    for (let i = 0; i < 2; i++) {
+      await postProdStep(
+        new Request('http://localhost:3000/api/prod/tickets/SW-1/step', { method: 'POST' }),
+        { params: { id: 'SW-1' } }
+      );
+    }
+
+    const sw1Escalated = await getTicketDetail('tenant-msp-default', 'SW-1');
+    expect(sw1Escalated?.ticket.state).toBe('ESCALATED');
+    const escApr1 = sw1Escalated?.approvals.find((a) => a.approvalType === 'Escalation decision');
+    expect(escApr1).toBeTruthy();
+
+    const decideRes = await postApprovalDecide(
+      new Request(`http://localhost:3000/api/approvals/${escApr1!.id}/decide`, {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          decision: 'Approved',
+          reason: 'Switched to Groq Llama after Gemini 503',
+          retryState: 'ANALYZING',
+          aiConfig: {
+            aiProvider: 'groq',
+            aiModel: 'llama-3.3-70b-versatile',
+            aiApiKey: 'gsk_super_secret_switch_key_1234',
+          },
+        }),
+      }),
+      { params: { id: escApr1!.id } }
+    );
+    expect(decideRes.status).toBe(200);
+    expect((await getTicketDetail('tenant-msp-default', 'SW-1'))?.ticket.state).toBe('ANALYZING');
+
+    // Verify encrypted key stays masked in /api/prod/status
+    const statusRes = await getProdStatus(new Request('http://localhost:3000/api/prod/status'));
+    const statusText = await statusRes.text();
+    expect(statusText).not.toContain('gsk_super_secret_switch_key_1234');
+    const statusJson = JSON.parse(statusText);
+    const updatedProj = statusJson.data.projects.find((p: { id: string }) => p.id === project.id);
+    expect(updatedProj.integrationConfig.aiProvider).toBe('groq');
+    expect(updatedProj.integrationConfig.aiModel).toBe('llama-3.3-70b-versatile');
+    expect(updatedProj.integrationConfig.hasAiApiKey).toBe(true);
+
+    // Next step runs A1 using newly configured Groq provider + API key
+    await postProdStep(
+      new Request('http://localhost:3000/api/prod/tickets/SW-1/step', { method: 'POST' }),
+      { params: { id: 'SW-1' } }
+    );
+    expect(groqCalls).toBe(1);
+    expect(seenGroqAuthHeader).toBe('Bearer gsk_super_secret_switch_key_1234');
+    expect((await getTicketDetail('tenant-msp-default', 'SW-1'))?.ticket.state).toBe('READY_FOR_DEV');
+
+    // Part B: Switch project back to gemini temporarily? Or create SW-2 on a Gemini project and test A3 503 -> /api/prod/tickets/:id/retry -> TESTING -> IN_REVIEW
+    const proj2Res = await postProdProject(
+      new Request('http://localhost:3000/api/prod/projects', {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          projectKey: 'QA',
+          name: 'QA Switch App',
+          integrationConfig: {
+            githubRepo: 'org/qa-switch-app',
+            workingBranch: 'dev',
+            protectedBranch: 'main',
+            aiProvider: 'gemini',
+          },
+        }),
+      })
+    );
+    const project2 = (await proj2Res.json()).data.project;
+
+    await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectId: project2.id,
+          ticketKey: 'QA-1',
+          title: 'Add healthy check helper',
+          description: 'Export healthy helper',
+          category: 'Small feature',
+          risk: 'low',
+          autoStart: false,
+        }),
+      })
+    );
+
+    // 6 steps: NEW -> ANALYZING -> READY_FOR_DEV -> DEVELOPING -> CI -> TESTING -> A3 hits 503 -> ESCALATED
+    for (let i = 0; i < 6; i++) {
+      await postProdStep(
+        new Request('http://localhost:3000/api/prod/tickets/QA-1/step', { method: 'POST' }),
+        { params: { id: 'QA-1' } }
+      );
+    }
+
+    const qaEscalated = await getTicketDetail('tenant-msp-default', 'QA-1');
+    expect(qaEscalated?.ticket.state).toBe('ESCALATED');
+    expect(qaEscalated?.ticket.escalationSummary).toContain('A3');
+
+    const retryRes = await postProdRetry(
+      new Request('http://localhost:3000/api/prod/tickets/QA-1/retry', {
+        method: 'POST',
+        headers: { ...SAME_ORIGIN_HEADERS, 'x-user-role': 'Admin' },
+        body: JSON.stringify({
+          retryState: 'TESTING',
+          reason: 'Retry QA with Groq',
+          autoStart: false,
+          aiConfig: {
+            aiProvider: 'groq',
+            aiModel: 'llama-3.3-70b-versatile',
+            aiApiKey: 'gsk_qa_switch_secret_5678',
+          },
+        }),
+      }),
+      { params: { id: 'QA-1' } }
+    );
+    expect(retryRes.status).toBe(200);
+    expect((await getTicketDetail('tenant-msp-default', 'QA-1'))?.ticket.state).toBe('TESTING');
+
+    // Next step executes A3 cleanly using Groq without re-running A1/A2
+    await postProdStep(
+      new Request('http://localhost:3000/api/prod/tickets/QA-1/step', { method: 'POST' }),
+      { params: { id: 'QA-1' } }
+    );
+    expect((await getTicketDetail('tenant-msp-default', 'QA-1'))?.ticket.state).toBe('IN_REVIEW');
   });
 });

@@ -29,6 +29,7 @@ import {
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { useLiveExecutionTiming } from '@/hooks/useLiveExecutionTiming';
 import { computeTaskProgress, type StageTrackStatus } from '@/lib/utils/taskProgress';
+import { EscalationModelSwitchBox } from '@/components/workflow/EscalationModelSwitchBox';
 import { cn, formatCurrency, formatDateTime, formatDurationMs, formatTimeShort } from '@/lib/utils/format';
 import {
   EventLevelBadge,
@@ -553,48 +554,64 @@ export function TaskTrackerDrawer() {
                 </div>
               )}
 
-              {/* Inline Human Action: Pending Approvals */}
-              {pendingApprovals.length > 0 && (
+              {/* Inline Human Action: Escalation Recovery & Pending Approvals */}
+              {(ticket.state === 'ESCALATED' || pendingApprovals.length > 0) && (
                 <div className="rounded-xl border-2 border-amber-300 bg-amber-50 p-4 space-y-3">
                   <div className="flex items-center gap-2 text-xs font-extrabold text-amber-950">
                     <AlertTriangle className="h-4 w-4 text-amber-600" />
-                    Pending Human Approval ({pendingApprovals.length})
+                    {ticket.state === 'ESCALATED'
+                      ? 'Escalated — Switch AI Model / Key & Retry'
+                      : `Pending Human Approval (${pendingApprovals.length})`}
                   </div>
-                  {pendingApprovals.map((apr) => (
-                    <div key={apr.id} className="rounded-lg border border-amber-200 bg-white p-3">
-                      <div className="text-xs font-bold text-neutral-900">{apr.type}</div>
-                      <p className="mt-0.5 text-[11px] text-neutral-600">{apr.reason}</p>
-                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            actOnApproval(apr.id, 'Approved', 'Approved via Human Task Tracker')
-                          }
-                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
-                        >
-                          <Check className="h-3.5 w-3.5" /> Approve
-                        </button>
-                        <input
-                          type="text"
-                          value={rejectReasons[apr.id] ?? ''}
-                          onChange={(e) =>
-                            setRejectReasons((prev) => ({ ...prev, [apr.id]: e.target.value }))
-                          }
-                          placeholder="Rejection reason..."
-                          className="flex-1 rounded-lg border border-neutral-300 px-2.5 py-1.5 text-xs"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            actOnApproval(apr.id, 'Rejected', rejectReasons[apr.id] ?? '')
-                          }
-                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100"
-                        >
-                          <XCircle className="h-3.5 w-3.5" /> Reject
-                        </button>
+                  {ticket.state === 'ESCALATED' && (
+                    <EscalationModelSwitchBox
+                      ticket={ticket}
+                      project={ticketProject}
+                      approval={pendingApprovals.find((a) => a.type === 'Escalation decision')}
+                      compact
+                    />
+                  )}
+                  {pendingApprovals.map((apr) => {
+                    const isEscalationCard =
+                      ticket.state === 'ESCALATED' && apr.type === 'Escalation decision';
+                    return (
+                      <div key={apr.id} className="rounded-lg border border-amber-200 bg-white p-3">
+                        <div className="text-xs font-bold text-neutral-900">{apr.type}</div>
+                        <p className="mt-0.5 text-[11px] text-neutral-600">{apr.reason}</p>
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          {!isEscalationCard && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                actOnApproval(apr.id, 'Approved', 'Approved via Human Task Tracker')
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                            >
+                              <Check className="h-3.5 w-3.5" /> Approve
+                            </button>
+                          )}
+                          <input
+                            type="text"
+                            value={rejectReasons[apr.id] ?? ''}
+                            onChange={(e) =>
+                              setRejectReasons((prev) => ({ ...prev, [apr.id]: e.target.value }))
+                            }
+                            placeholder="Rejection reason..."
+                            className="flex-1 rounded-lg border border-neutral-300 px-2.5 py-1.5 text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              actOnApproval(apr.id, 'Rejected', rejectReasons[apr.id] ?? '')
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100"
+                          >
+                            <XCircle className="h-3.5 w-3.5" /> Reject
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 

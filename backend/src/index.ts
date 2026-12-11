@@ -27,6 +27,7 @@ import { DELETE as deleteProdTicketById } from '@/routes/prod/ticketById';
 import { POST as postProdTicketStep } from '@/routes/prod/ticketStep';
 import { POST as postProdTicketAutoStart } from '@/routes/prod/ticketAutoStart';
 import { POST as postProdTicketPause } from '@/routes/prod/ticketPause';
+import { POST as postProdTicketRetry } from '@/routes/prod/ticketRetry';
 import { POST as postProdTicketStop } from '@/routes/prod/ticketStop';
 import { POST as postProdSyncJira } from '@/routes/prod/syncJira';
 import {
@@ -258,6 +259,13 @@ export async function routeRequest(request: Request): Promise<Response> {
   if (prodTicketStopMatch && method === 'POST') {
     return postProdTicketStop(request, {
       params: { id: decodeURIComponent(prodTicketStopMatch[1]) },
+    });
+  }
+
+  const prodTicketRetryMatch = pathname.match(/^\/api\/prod\/tickets\/([^/]+)\/retry$/);
+  if (prodTicketRetryMatch && method === 'POST') {
+    return postProdTicketRetry(request, {
+      params: { id: decodeURIComponent(prodTicketRetryMatch[1]) },
     });
   }
 

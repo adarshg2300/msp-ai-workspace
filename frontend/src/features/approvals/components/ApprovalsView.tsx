@@ -15,9 +15,18 @@ import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
 import { RiskBadge } from '@/components/shared/StatusBadges';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
+import { EscalationModelSwitchBox } from '@/components/workflow/EscalationModelSwitchBox';
 
 export function ApprovalsView() {
-  const { state, prodActionLoading, tenantApprovals, actOnApproval, refreshProdStatus } = useWorkspace();
+  const {
+    state,
+    prodActionLoading,
+    tenantApprovals,
+    tenantTickets,
+    tenantProjects,
+    actOnApproval,
+    refreshProdStatus,
+  } = useWorkspace();
   const isProd = state.appMode === 'prod';
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'Pending' | 'Resolved'>('ALL');
   const [reasons, setReasons] = useState<Record<string, string>>({});
@@ -74,6 +83,15 @@ export function ApprovalsView() {
       <div className="space-y-4">
         {filtered.map((apr) => {
           const isPending = apr.status === 'Pending';
+          const linkedTicket =
+            tenantTickets.find((t) => t.id === apr.ticketId) ??
+            state.tickets.find((t) => t.id === apr.ticketId);
+          const linkedProject = linkedTicket
+            ? tenantProjects.find((p) => p.id === linkedTicket.projectId) ??
+              state.projects.find((p) => p.id === linkedTicket.projectId)
+            : undefined;
+          const isEscalationSwitch =
+            isPending && apr.type === 'Escalation decision' && Boolean(linkedTicket);
 
           return (
             <div
@@ -136,45 +154,56 @@ export function ApprovalsView() {
               </div>
 
               {isPending ? (
-                <div className="mt-4 flex flex-col gap-2.5 border-t border-slate-100 pt-4 lg:flex-row lg:items-center">
-                  <input
-                    type="text"
-                    value={reasons[apr.id] ?? ''}
-                    onChange={(e) => setReasons((prev) => ({ ...prev, [apr.id]: e.target.value }))}
-                    placeholder="Optional note (required only if rejecting)..."
-                    aria-label={`Decision reason for ${apr.ticketKey}`}
-                    className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs"
-                  />
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid={`approve-btn-${apr.id}`}
-                      onClick={() => actOnApproval(apr.id, 'Approved', reasons[apr.id] || 'Approved after review')}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" /> Approve
-                    </button>
-                    <button
-                      type="button"
-                      data-testid={`reject-btn-${apr.id}`}
-                      onClick={() => actOnApproval(apr.id, 'Rejected', reasons[apr.id] || '')}
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-4 py-2 text-xs font-bold text-red-700 hover:bg-red-100"
-                    >
-                      <XCircle className="h-3.5 w-3.5" /> Reject
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        actOnApproval(
-                          apr.id,
-                          'Info Requested',
-                          reasons[apr.id] || 'Please provide additional verification details'
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-ink-700 hover:bg-surface-50"
-                    >
-                      <HelpCircle className="h-3.5 w-3.5" /> Request Info
-                    </button>
+                <div className="mt-4 space-y-3 border-t border-slate-100 pt-4">
+                  {isEscalationSwitch && linkedTicket && (
+                    <EscalationModelSwitchBox
+                      ticket={linkedTicket}
+                      project={linkedProject}
+                      approval={apr}
+                    />
+                  )}
+                  <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+                    <input
+                      type="text"
+                      value={reasons[apr.id] ?? ''}
+                      onChange={(e) => setReasons((prev) => ({ ...prev, [apr.id]: e.target.value }))}
+                      placeholder="Optional note (required only if rejecting)..."
+                      aria-label={`Decision reason for ${apr.ticketKey}`}
+                      className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!isEscalationSwitch && (
+                        <button
+                          type="button"
+                          data-testid={`approve-btn-${apr.id}`}
+                          onClick={() => actOnApproval(apr.id, 'Approved', reasons[apr.id] || 'Approved after review')}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Approve
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid={`reject-btn-${apr.id}`}
+                        onClick={() => actOnApproval(apr.id, 'Rejected', reasons[apr.id] || '')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-4 py-2 text-xs font-bold text-red-700 hover:bg-red-100"
+                      >
+                        <XCircle className="h-3.5 w-3.5" /> Reject
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          actOnApproval(
+                            apr.id,
+                            'Info Requested',
+                            reasons[apr.id] || 'Please provide additional verification details'
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-ink-700 hover:bg-surface-50"
+                      >
+                        <HelpCircle className="h-3.5 w-3.5" /> Request Info
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : (

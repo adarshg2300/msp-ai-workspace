@@ -1,6 +1,15 @@
+import type { WorkflowState } from '@/domain/models/types';
+import { assertAuthorized } from '@/domain/permissions/rbac';
 import { requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { errorJson, okJson } from '@/server/http/response';
-import { decideApprovalRecord, getTicketDetail } from '@/server/repositories/mspRepository';
+import {
+  applyProjectAiOverride,
+  decideApprovalRecord,
+  getTicketDetail,
+  hasAiConfigUpdates,
+  listApprovals,
+  type EscalationAiConfigInput,
+} from '@/server/repositories/mspRepository';
 import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
 
 export const dynamic = 'force-dynamic';
@@ -14,7 +23,12 @@ export async function POST(
   const auth = requireApiAuthOrSameOrigin(request);
   if ('error' in auth) return auth.error;
 
-  let body: { decision?: 'Approved' | 'Rejected' | 'Info Requested'; reason?: string };
+  let body: {
+    decision?: 'Approved' | 'Rejected' | 'Info Requested';
+    reason?: string;
+    retryState?: WorkflowState;
+    aiConfig?: EscalationAiConfigInput;
+  };
   try {
     body = await request.json();
   } catch {
@@ -30,11 +44,38 @@ export async function POST(
   }
 
   try {
+    let projectUpdated = false;
+    if (body.decision === 'Approved' && hasAiConfigUpdates(body.aiConfig)) {
+      const perm = assertAuthorized(
+        auth.ctx.role,
+        'settings:edit',
+        'update project AI model/API configuration'
+      );
+      if (!perm.allowed) {
+        return errorJson('FORBIDDEN', perm.reason, 403);
+      }
+      const approval = (await listApprovals(auth.ctx.tenantId)).find(
+        (a) => a.id === context.params.id
+      );
+      if (approval) {
+        const detail = await getTicketDetail(auth.ctx.tenantId, approval.ticketId).catch(() => null);
+        if (detail?.ticket.projectId) {
+          const updatedProj = await applyProjectAiOverride(
+            auth.ctx.tenantId,
+            detail.ticket.projectId,
+            body.aiConfig
+          );
+          projectUpdated = Boolean(updatedProj);
+        }
+      }
+    }
+
     const result = await decideApprovalRecord(auth.ctx.tenantId, context.params.id, {
       decision: body.decision,
       reason: body.reason.trim(),
       actor: auth.ctx.actor,
       role: auth.ctx.role,
+      retryState: body.retryState,
     });
     if (!result.ok) {
       return errorJson(result.code, result.message, result.status);
@@ -49,7 +90,15 @@ export async function POST(
         detail &&
         !hasPending &&
         detail.ticket.aiEligible &&
-        ['READY_FOR_DEV', 'DEVELOPING', 'VERIFIED'].includes(detail.ticket.state)
+        [
+          'ANALYZING',
+          'READY_FOR_DEV',
+          'DEVELOPING',
+          'TESTING',
+          'IN_REVIEW',
+          'VERIFIED',
+          'MERGING',
+        ].includes(detail.ticket.state)
       ) {
         await scheduleTicketAutoRun(auth.ctx.tenantId, detail.ticket.id, {
           actor: auth.ctx.actor,
@@ -57,7 +106,7 @@ export async function POST(
       }
     }
 
-    return okJson({ approval: result.approval });
+    return okJson({ approval: result.approval, projectUpdated });
   } catch (err) {
     return errorJson(
       'APPROVAL_DECISION_FAILED',

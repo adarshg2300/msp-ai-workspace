@@ -216,6 +216,84 @@ export type StepExecutionResult =
   | { ok: true; data: Record<string, unknown> }
   | { ok: false; code: string; message: string; status: number };
 
+async function escalateAiStageFailure(params: {
+  tenantId: string;
+  ticket: { id: string; ticketKey: string; title: string; risk: 'low' | 'medium' | 'high' };
+  agentId: 'A1' | 'A3' | 'A4';
+  stage: 'ANALYZING' | 'TESTING' | 'IN_REVIEW';
+  provider: string;
+  model: string;
+  turnsUsed: number;
+  maxTurns: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  durationMs: number;
+  inputSummary: string;
+  failureDetail: string;
+  logs: string[];
+  artifacts: string[];
+}): Promise<StepExecutionResult> {
+  const { tenantId, ticket, agentId, stage, provider, model, failureDetail } = params;
+  const run = await recordAgentRun(tenantId, {
+    ticketId: ticket.id,
+    ticketKey: ticket.ticketKey,
+    agentId,
+    stage,
+    status: 'Failed',
+    model: `${provider}:${model}`,
+    turnsUsed: params.turnsUsed,
+    maxTurns: params.maxTurns,
+    inputTokens: params.inputTokens,
+    outputTokens: params.outputTokens,
+    estimatedCostUsd: Number(params.estimatedCostUsd.toFixed(4)),
+    inputSummary: params.inputSummary,
+    outputSummary: `${agentId} halted due to AI provider error: ${failureDetail.slice(0, 180)}`,
+    errorMessage: failureDetail,
+    logs: [...params.logs, `Failure Detail: ${failureDetail}`],
+    durationMs: params.durationMs,
+  });
+
+  await updateTicketExecutionFields(tenantId, ticket.id, {
+    escalationSummary: `Agent ${agentId} AI error (${provider}:${model}): ${failureDetail}`,
+  });
+  await logActivityEvent(tenantId, {
+    ticketId: ticket.id,
+    ticketKey: ticket.ticketKey,
+    agentId,
+    level: 'ERROR',
+    summary: `${ticket.ticketKey}: ${agentId} halted and asked human after AI error (${failureDetail.slice(0, 180)})`,
+  });
+  await createApprovalRecord(tenantId, {
+    ticketId: ticket.id,
+    ticketKey: ticket.ticketKey,
+    ticketTitle: ticket.title,
+    approvalType: 'Escalation decision',
+    risk: ticket.risk,
+    requestingAgent: agentId,
+    reason: `AI error at Agent ${agentId} (${provider}:${model}): ${failureDetail.slice(0, 260)}. Switch AI model/API key or retry.`,
+    artifacts: [...params.artifacts, `Model: ${provider}:${model}`],
+    allowedRoles: ['Admin', 'Tech Lead', 'Developer'],
+  });
+  const esc = await transitionTicketState(tenantId, ticket.id, {
+    toState: 'ESCALATED',
+    reason: `${agentId} AI error (${provider}:${model}): ${failureDetail.slice(0, 220)}`,
+    actor: agentId,
+    agentId: null,
+  });
+  if (!esc.ok) {
+    return { ok: false, code: esc.code, message: esc.message, status: esc.status };
+  }
+  return {
+    ok: true,
+    data: {
+      ticket: esc.ticket,
+      agentRun: run,
+      message: `${agentId} halted due to AI error and escalated ${ticket.ticketKey} for human model/API review.`,
+    },
+  };
+}
+
 const ticketStepLocks = new Map<string, Promise<unknown>>();
 
 async function withTicketStepLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
@@ -579,6 +657,72 @@ export async function executeProdTicketStep(params: {
       }
 
       const parsed = extractRes.ok ? extractRes.data : null;
+      const aiActiveA1 = aiRes.provider !== 'none';
+
+      if (aiActiveA1 && (Boolean(aiRes.error) || !parsed)) {
+        const failureDetail = redactSecretsInText(
+          aiRes.error || (extractRes.ok ? 'Empty AI response' : extractRes.reason),
+          knownSecrets
+        );
+        const run = await recordAgentRun(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A1',
+          stage: 'ANALYZING',
+          status: 'Failed',
+          model: `${aiRes.provider}:${aiRes.model}`,
+          turnsUsed: a1Turns,
+          maxTurns: 40,
+          inputTokens: totalA1In,
+          outputTokens: totalA1Out,
+          estimatedCostUsd: Number(totalA1Cost.toFixed(4)),
+          inputSummary: `${ticket.ticketKey} (${ticket.title})`,
+          outputSummary: `A1 failed due to AI provider error: ${failureDetail.slice(0, 180)}`,
+          errorMessage: failureDetail,
+          logs: [
+            `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA1Cost.toFixed(4)}`,
+            `Repo Tree Scanned: ${a1RepoFiles.length} total / ${compactRepoTree.length} sent to A1 (ref: ${a1Context.resolvedRef || targetBranch})`,
+            `Failure Detail: ${failureDetail}`,
+            `Tokens: ${totalA1In} in / ${totalA1Out} out · Duration: ${totalA1Ms}ms`,
+          ],
+          durationMs: totalA1Ms,
+        });
+
+        await updateTicketExecutionFields(tenantId, ticket.id, {
+          escalationSummary: `Agent A1 AI error (${aiRes.provider}:${aiRes.model}): ${failureDetail}`,
+        });
+        await logActivityEvent(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A1',
+          level: 'ERROR',
+          summary: `${ticket.ticketKey}: A1 halted and asked human after AI error (${failureDetail.slice(0, 180)})`,
+        });
+        await createApprovalRecord(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          ticketTitle: ticket.title,
+          approvalType: 'Escalation decision',
+          risk: ticket.risk,
+          requestingAgent: 'A1',
+          reason: `AI error at Agent A1 (${aiRes.provider}:${aiRes.model}): ${failureDetail.slice(0, 260)}. Switch AI model/API key or retry.`,
+          artifacts: [`Model: ${aiRes.provider}:${aiRes.model}`],
+          allowedRoles: ['Admin', 'Tech Lead', 'Developer'],
+        });
+        const esc = await transitionTicketState(tenantId, ticket.id, {
+          toState: 'ESCALATED',
+          reason: `A1 AI error (${aiRes.provider}:${aiRes.model}): ${failureDetail.slice(0, 220)}`,
+          actor: 'A1',
+          agentId: null,
+        });
+        if (!esc.ok) return errorJson(esc.code, esc.message, esc.status);
+        return okJson({
+          ticket: esc.ticket,
+          agentRun: run,
+          message: `A1 halted due to AI error and escalated ${ticket.ticketKey} for human model/API review.`,
+        });
+      }
+
       const specVersion = contracts.filter((c) => c.contractKind === 'RequirementSpec').length + 1;
 
       const rawAcs = Array.isArray(parsed?.acceptance_criteria) && parsed.acceptance_criteria.length > 0
@@ -1105,8 +1249,8 @@ export async function executeProdTicketStep(params: {
           (ac) => `${ac.id}: GIVEN ${ac.given}, WHEN ${ac.when}, THEN ${ac.then}`
         ) ?? ticket.rawAcceptanceCriteria;
 
-      // 7d. Offline deterministic delivery record fallback ONLY in AI_PROVIDER=none mode (or explicit Documentation task)
-      if (plannedEdits.length === 0 && (!aiActive || isDocTask)) {
+      // 7d. Offline deterministic delivery record fallback ONLY in AI_PROVIDER=none mode (or clean AI response for explicit Documentation task)
+      if (plannedEdits.length === 0 && (!aiActive || (isDocTask && !aiRes.error))) {
         const safeSlug = slugify(ticket.title);
         const modPath = `docs/ai-changes/${ticket.ticketKey}.md`;
         const existingNote = githubTokenConfigured
@@ -1152,15 +1296,15 @@ export async function executeProdTicketStep(params: {
         });
       }
 
-      // Guardrail: when real AI is active for a non-documentation ticket, NEVER pretend a doc-only/empty edit succeeded
+      // Guardrail: when real AI is active, NEVER commit fake docs or ignore model errors — halt & ask human immediately
       const hasValidCodeChanges = isDocTask
         ? plannedEdits.length > 0
         : plannedEdits.some((e) => !isDocumentationPath(e.path));
 
-      if (aiActive && !hasValidCodeChanges) {
+      if (aiActive && (Boolean(aiRes.error) || !hasValidCodeChanges)) {
         const failureDetail = redactSecretsInText(
-          retryFeedback ||
-            aiRes.error ||
+          aiRes.error ||
+            retryFeedback ||
             'Agent A2 did not produce valid source code edits after retry.',
           knownSecrets
         );
@@ -1177,7 +1321,7 @@ export async function executeProdTicketStep(params: {
           outputTokens: totalA2Out,
           estimatedCostUsd: Number(totalA2Cost.toFixed(4)),
           inputSummary: `Spec for ${ticket.ticketKey} on branch ${requestedBranch} -> ${targetBranch}`,
-          outputSummary: `A2 failed to generate code implementation: ${failureDetail.slice(0, 180)}`,
+          outputSummary: `A2 halted without committing: ${failureDetail.slice(0, 180)}`,
           errorMessage: failureDetail,
           logs: [
             `Branch: ${requestedBranch} -> ${targetBranch} (ref inspected: ${readRef})`,
@@ -1190,14 +1334,14 @@ export async function executeProdTicketStep(params: {
         });
 
         await updateTicketExecutionFields(tenantId, ticket.id, {
-          escalationSummary: `A2 could not generate valid code changes: ${failureDetail}`,
+          escalationSummary: `Agent A2 halted without committing (${aiRes.provider}:${aiRes.model}): ${failureDetail}`,
         });
         await logActivityEvent(tenantId, {
           ticketId: ticket.id,
           ticketKey: ticket.ticketKey,
           agentId: 'A2',
           level: 'ERROR',
-          summary: `${ticket.ticketKey}: A2 refused doc-only/empty fallback and escalated (${failureDetail.slice(0, 180)})`,
+          summary: `${ticket.ticketKey}: A2 halted without committing and asked human (${failureDetail.slice(0, 180)})`,
         });
         await createApprovalRecord(tenantId, {
           ticketId: ticket.id,
@@ -1206,12 +1350,13 @@ export async function executeProdTicketStep(params: {
           approvalType: 'Escalation decision',
           risk: ticket.risk,
           requestingAgent: 'A2',
-          reason: `A2 could not produce valid code edits for ${ticket.ticketKey}: ${failureDetail.slice(0, 260)}`,
-          artifacts: [`RequirementSpec v${latestSpec?.version ?? 1}`],
+          reason: `AI / Code Generation failed on A2 (${aiRes.provider}:${aiRes.model}) for ${ticket.ticketKey}: ${failureDetail.slice(0, 260)}. Switch AI model/API key or retry.`,
+          artifacts: [`RequirementSpec v${latestSpec?.version ?? 1}`, `Model: ${aiRes.provider}:${aiRes.model}`],
+          allowedRoles: ['Admin', 'Tech Lead', 'Developer'],
         });
         const esc = await transitionTicketState(tenantId, ticket.id, {
           toState: 'ESCALATED',
-          reason: `A2 failed to produce valid code edits: ${failureDetail.slice(0, 220)}`,
+          reason: `A2 halted without committing (${aiRes.provider}:${aiRes.model}): ${failureDetail.slice(0, 220)}`,
           actor: 'A2',
           agentId: null,
         });
@@ -1219,7 +1364,7 @@ export async function executeProdTicketStep(params: {
         return okJson({
           ticket: esc.ticket,
           agentRun: run,
-          message: `A2 failed to generate valid code changes and escalated ${ticket.ticketKey} (no fake docs-only commit pushed).`,
+          message: `A2 failed (${failureDetail.slice(0, 120)}) and escalated ${ticket.ticketKey} for human decision (no fake commit pushed).`,
         });
       }
 
@@ -1619,6 +1764,32 @@ export async function executeProdTicketStep(params: {
           : { ok: false as const, reason: retryRes.error || 'Empty AI retry response' };
       }
 
+      if (aiActive && aiRes.error) {
+        const failureDetail = redactSecretsInText(aiRes.error, knownSecrets);
+        return escalateAiStageFailure({
+          tenantId,
+          ticket,
+          agentId: 'A3',
+          stage: 'TESTING',
+          provider: aiRes.provider,
+          model: aiRes.model,
+          turnsUsed: a3Turns,
+          maxTurns: 80,
+          inputTokens: totalA3In,
+          outputTokens: totalA3Out,
+          estimatedCostUsd: totalA3Cost,
+          durationMs: totalA3Ms,
+          inputSummary: `Diff-grounded test verification on ${headSha} (${diffCtx.filePaths.length} file(s))`,
+          failureDetail,
+          logs: [
+            `Commit SHA: ${headSha} · Diff Files Inspected: ${diffCtx.filePaths.join(', ') || 'none'}`,
+            `Branch Snapshots Loaded: ${branchFiles.map((f) => f.path).join(', ') || 'none'}`,
+            `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA3Cost.toFixed(4)}`,
+          ],
+          artifacts: [`Diff (${headSha})`],
+        });
+      }
+
       const parsed = extractRes.ok ? extractRes.data : null;
       const aiVerdictRaw = typeof parsed?.verdict === 'string' ? parsed.verdict.toUpperCase() : '';
       const aiInvalidOrErrored =
@@ -1902,6 +2073,32 @@ export async function executeProdTicketStep(params: {
         extractRes = retryRes.text
           ? extractJsonObject(retryRes.text)
           : { ok: false as const, reason: retryRes.error || 'Empty AI retry response' };
+      }
+
+      if (aiActive && aiRes.error) {
+        const failureDetail = redactSecretsInText(aiRes.error, knownSecrets);
+        return escalateAiStageFailure({
+          tenantId,
+          ticket,
+          agentId: 'A4',
+          stage: 'IN_REVIEW',
+          provider: aiRes.provider,
+          model: aiRes.model,
+          turnsUsed: a4Turns,
+          maxTurns: 60,
+          inputTokens: totalA4In,
+          outputTokens: totalA4Out,
+          estimatedCostUsd: totalA4Cost,
+          durationMs: totalA4Ms,
+          inputSummary: `Diff review of ${ticket.ticketKey} (${headSha}, ${diffCtx.filePaths.length} file(s))`,
+          failureDetail,
+          logs: [
+            `Commit SHA: ${headSha} · Diff Files Reviewed: ${diffCtx.filePaths.join(', ') || 'none'}`,
+            `Branch Snapshots Loaded: ${branchFiles.map((f) => f.path).join(', ') || 'none'}`,
+            `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA4Cost.toFixed(4)}`,
+          ],
+          artifacts: [`PR Review (${headSha})`],
+        });
       }
 
       const parsed = extractRes.ok ? extractRes.data : null;
