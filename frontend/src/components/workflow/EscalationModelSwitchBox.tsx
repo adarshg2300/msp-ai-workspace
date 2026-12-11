@@ -22,9 +22,10 @@ const MODEL_PRESETS: Record<SwitchableProvider, string[]> = {
     'qwen/qwen3-32b',
   ],
   anthropic: [
+    'claude-sonnet-4-6',
+    'claude-sonnet-4-5',
     'claude-sonnet-4-20250514',
-    'claude-3-5-haiku-latest',
-    'claude-3-5-sonnet-latest',
+    'claude-haiku-4-5',
   ],
 };
 

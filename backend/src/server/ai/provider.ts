@@ -59,11 +59,9 @@ export function selectOptimizedModel(
     return process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
   }
   if (provider === 'anthropic') {
-    if (agentId === 'A5') return 'claude-3-5-haiku-latest';
-    if (risk === 'high' && (agentId === 'A1' || agentId === 'A4')) {
-      return 'claude-sonnet-4-20250514';
-    }
-    return 'claude-3-5-sonnet-latest';
+    if (process.env.ANTHROPIC_MODEL) return process.env.ANTHROPIC_MODEL;
+    if (agentId === 'A5') return 'claude-haiku-4-5';
+    return 'claude-sonnet-4-6';
   }
   return 'deterministic-local-v1';
 }
@@ -151,6 +149,8 @@ export async function runCostOptimizedCompletion(
   const maxTokens =
     provider === 'gemini'
       ? Math.min(Math.max(16, req.maxOutputTokens ?? 2400), 32_768)
+      : provider === 'anthropic'
+      ? Math.min(Math.max(16, req.maxOutputTokens ?? 2400), 16_384)
       : Math.min(Math.max(16, req.maxOutputTokens ?? 1200), 8192);
   const overrideKey = (req.apiKeyOverride || '').trim();
 

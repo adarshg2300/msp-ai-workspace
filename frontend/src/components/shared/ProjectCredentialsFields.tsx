@@ -64,7 +64,7 @@ const AI_MODEL_PLACEHOLDERS: Record<string, string> = {
   inherit: 'Auto router (leave blank to inherit)',
   gemini: 'e.g., gemini-3.5-flash or gemini-3.5-flash-lite',
   groq: 'e.g., llama-3.3-70b-versatile',
-  anthropic: 'e.g., claude-3-7-sonnet-latest',
+  anthropic: 'e.g., claude-sonnet-4-6 or claude-sonnet-4-20250514',
   none: 'Deterministic $0.00 mode',
 };
 

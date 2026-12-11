@@ -9,6 +9,7 @@ export async function GET(): Promise<Response> {
   return okJson({
     service: 'msp-ai-workspace-backend',
     status: database.mode === 'postgresql' && !database.connected ? 'degraded' : 'healthy',
+    renderCommit: process.env.RENDER_GIT_COMMIT || null,
     database,
     aiProvider: getActiveAiProvider(),
     jiraAutoSync: getJiraAutoSyncStatus(),
@@ -39,6 +40,7 @@ export async function GET(): Promise<Response> {
       'POST /api/prod/tickets/:id/step',
       'POST /api/prod/tickets/:id/auto-start',
       'POST /api/prod/tickets/:id/pause',
+      'POST /api/prod/tickets/:id/retry',
       'POST /api/prod/tickets/:id/stop',
       'POST /api/webhooks/jira',
       'POST /api/webhooks/github',
