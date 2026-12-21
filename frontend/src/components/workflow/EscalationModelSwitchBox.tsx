@@ -95,6 +95,10 @@ export function EscalationModelSwitchBox({
       ? prodLive.ai.model
       : MODEL_PRESETS[currentProvider][0]);
 
+  const savedAiKeys = project?.integrationConfig?.aiApiKeys ?? [];
+  const [selectedKeyId, setSelectedKeyId] = useState<string>(
+    project?.integrationConfig?.activeAiKeyId ?? ''
+  );
   const [aiProvider, setAiProvider] = useState<SwitchableProvider>(currentProvider);
   const [aiModel, setAiModel] = useState<string>(currentModel);
   const [aiApiKey, setAiApiKey] = useState<string>('');
@@ -106,8 +110,24 @@ export function EscalationModelSwitchBox({
     errorText
   );
 
+  const handleSelectSavedKey = (keyId: string) => {
+    setSelectedKeyId(keyId);
+    setAiApiKey('');
+    const found = savedAiKeys.find((k) => k.id === keyId);
+    if (found) {
+      setAiProvider(found.provider);
+      setAiModel(found.model?.trim() || MODEL_PRESETS[found.provider][0]);
+    }
+  };
+
   const handleProviderChange = (next: SwitchableProvider) => {
     setAiProvider(next);
+    if (selectedKeyId) {
+      const currentSelected = savedAiKeys.find((k) => k.id === selectedKeyId);
+      if (currentSelected && currentSelected.provider !== next) {
+        setSelectedKeyId('');
+      }
+    }
     if (!MODEL_PRESETS[next].includes(aiModel)) {
       setAiModel(MODEL_PRESETS[next][0]);
     }
@@ -120,12 +140,19 @@ export function EscalationModelSwitchBox({
         ? {
             aiProvider,
             aiModel: aiModel.trim(),
-            ...(aiApiKey.trim() ? { aiApiKey: aiApiKey.trim() } : {}),
+            ...(aiApiKey.trim()
+              ? { aiApiKey: aiApiKey.trim() }
+              : selectedKeyId
+              ? { activeAiKeyId: selectedKeyId }
+              : {}),
           }
         : undefined;
 
+      const selectedKeyObj = selectedKeyId
+        ? savedAiKeys.find((k) => k.id === selectedKeyId)
+        : undefined;
       const reason = withAiChanges
-        ? `Switched AI model to ${aiProvider}:${aiModel.trim() || MODEL_PRESETS[aiProvider][0]} and retried ${retryState}`
+        ? `Switched AI model to ${selectedKeyObj && !aiApiKey.trim() ? `${selectedKeyObj.label} (` : ''}${aiProvider}:${aiModel.trim() || MODEL_PRESETS[aiProvider][0]}${selectedKeyObj && !aiApiKey.trim() ? ')' : ''} and retried ${retryState}`
         : `Retried ${retryState} after escalation`;
 
       if (!isProd && approval) {
@@ -191,6 +218,53 @@ export function EscalationModelSwitchBox({
             <Cpu className="h-3.5 w-3.5 text-blue-600" />
             Switch AI Provider / Model / API Key &amp; Retry
           </div>
+
+          {savedAiKeys.length > 0 && (
+            <div className="rounded-lg border border-purple-200 bg-purple-50/50 p-2">
+              <div className="text-[10px] font-bold uppercase tracking-wide text-purple-900">
+                Saved Project LLM API Keys (1-Click Switch)
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {savedAiKeys.map((k) => {
+                  const picked = selectedKeyId === k.id && !aiApiKey.trim();
+                  return (
+                    <button
+                      key={k.id}
+                      type="button"
+                      data-testid={`escalation-saved-key-${k.id}`}
+                      onClick={() => handleSelectSavedKey(k.id)}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-bold transition',
+                        picked
+                          ? 'border-purple-600 bg-purple-600 text-white'
+                          : 'border-purple-200 bg-white text-neutral-800 hover:border-purple-400'
+                      )}
+                    >
+                      <span>{k.label}</span>
+                      <span
+                        className={cn(
+                          'rounded px-1 font-mono text-[9px] uppercase',
+                          picked ? 'bg-purple-500/80 text-white' : 'bg-slate-100 text-neutral-600'
+                        )}
+                      >
+                        {k.provider}
+                      </span>
+                      {k.apiKeyMask && (
+                        <span
+                          className={cn(
+                            'font-mono text-[9px]',
+                            picked ? 'text-purple-100' : 'text-emerald-700'
+                          )}
+                        >
+                          {k.apiKeyMask}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className={cn('grid gap-2', compact ? 'grid-cols-1' : 'sm:grid-cols-2')}>
             <div>
@@ -269,8 +343,15 @@ export function EscalationModelSwitchBox({
                 type="password"
                 autoComplete="off"
                 value={aiApiKey}
-                onChange={(e) => setAiApiKey(e.target.value)}
-                placeholder="Leave blank to keep existing key"
+                onChange={(e) => {
+                  setAiApiKey(e.target.value);
+                  if (e.target.value.trim()) setSelectedKeyId('');
+                }}
+                placeholder={
+                  selectedKeyId
+                    ? 'Using selected saved key (or paste new key to add)'
+                    : 'Leave blank to keep existing key'
+                }
                 className="mt-1 w-full rounded-lg border border-neutral-300 px-2.5 py-1.5 font-mono text-xs text-neutral-900"
               />
             </div>

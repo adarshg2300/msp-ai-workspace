@@ -36,6 +36,8 @@ import { WebhookSimulator } from '@/components/integrations/WebhookSimulator';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
 import {
   ProjectCredentialsFields,
+  buildAiPayloadFromDraft,
+  buildCredentialsDraftFromSaved,
   type ProjectCredentialsDraft,
 } from '@/components/shared/ProjectCredentialsFields';
 
@@ -247,17 +249,9 @@ export function IntegrationsView() {
   };
 
   const startEditProject = (proj: LiveProjectSummary) => {
-    const cfg = proj.integrationConfig;
     setEditingProjectId(proj.id);
     setEditError(null);
-    setEditForm({
-      githubRepo: cfg.githubRepo || '',
-      jiraSiteUrl: cfg.jiraSiteUrl || '',
-      jiraProjectKey: cfg.jiraProjectKey || proj.projectKey,
-      jiraEmail: cfg.jiraEmail || '',
-      aiProvider: cfg.aiProvider || 'inherit',
-      aiModel: cfg.aiModel || '',
-    });
+    setEditForm(buildCredentialsDraftFromSaved(proj.integrationConfig, '', proj.projectKey));
     setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
   };
 
@@ -265,13 +259,13 @@ export function IntegrationsView() {
     setSavingEdit(true);
     setEditError(null);
     try {
+      const aiPayload = buildAiPayloadFromDraft(editForm, true);
       const payload: Partial<ProjectIntegrationConfig> = {
         githubRepo: editForm.githubRepo?.trim() || '',
         jiraSiteUrl: editForm.jiraSiteUrl?.trim() || '',
         jiraProjectKey: editForm.jiraProjectKey?.trim() || '',
         jiraEmail: editForm.jiraEmail?.trim() || '',
-        aiProvider: editForm.aiProvider || 'inherit',
-        aiModel: editForm.aiModel?.trim() || '',
+        ...aiPayload,
         ...(editForm.githubToken?.trim() ? { githubToken: editForm.githubToken.trim() } : {}),
         ...(editForm.clearGithubToken ? { clearGithubToken: true } : {}),
         ...(editForm.githubWebhookSecret?.trim()
@@ -284,8 +278,6 @@ export function IntegrationsView() {
           ? { jiraWebhookSecret: editForm.jiraWebhookSecret.trim() }
           : {}),
         ...(editForm.rotateJiraWebhookSecret ? { rotateJiraWebhookSecret: true } : {}),
-        ...(editForm.aiApiKey?.trim() ? { aiApiKey: editForm.aiApiKey.trim() } : {}),
-        ...(editForm.clearAiApiKey ? { clearAiApiKey: true } : {}),
       };
 
       const res = await fetch(`/api/prod/projects/${encodeURIComponent(projectId)}`, {
@@ -329,7 +321,7 @@ export function IntegrationsView() {
               Integrations &amp; Per-Project Webhooks
             </h1>
             <p className="text-xs text-ink-500">
-              Har project ka apna alag GitHub repo, Jira site, aur dedicated Webhook URL + secret configure kar sakte ho.
+              Configure a dedicated GitHub repository, Jira site, and per-project Webhook URL and secret for each project.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -636,10 +628,13 @@ export function IntegrationsView() {
                             Jira Key {cfg.jiraApiTokenMask || ''}
                           </span>
                         )}
-                        {cfg.hasAiApiKey && (
+                        {(cfg.hasAiApiKey || (cfg.aiApiKeys?.length ?? 0) > 0) && (
                           <span className="inline-flex items-center gap-1 rounded-md border border-purple-200 bg-purple-50 px-2 py-0.5 font-mono text-[10px] font-bold text-purple-800">
                             <KeyRound className="h-2.5 w-2.5" />
                             AI {cfg.aiProvider?.toUpperCase()}
+                            {(cfg.aiApiKeys?.length ?? 0) > 1
+                              ? ` · ${cfg.aiApiKeys?.length} keys`
+                              : ''}
                           </span>
                         )}
                         <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">

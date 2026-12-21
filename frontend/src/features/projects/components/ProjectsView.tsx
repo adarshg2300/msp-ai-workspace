@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -20,6 +21,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Webhook,
   X,
@@ -33,6 +35,8 @@ import { InfoTooltip } from '@/components/shared/InfoTooltip';
 import { BranchPolicySelector } from '@/components/shared/BranchPolicySelector';
 import {
   ProjectCredentialsFields,
+  buildAiPayloadFromDraft,
+  buildCredentialsDraftFromSaved,
   type ProjectCredentialsDraft,
 } from '@/components/shared/ProjectCredentialsFields';
 
@@ -48,8 +52,14 @@ const READINESS_LABELS: Array<{ key: keyof Project['readiness']; label: string }
 ];
 
 export function ProjectsView() {
-  const { state, tenantProjects, createDemoProject, deleteProject, refreshProdStatus } =
-    useWorkspace();
+  const {
+    state,
+    tenantProjects,
+    createDemoProject,
+    deleteProject,
+    switchProjectAiKey,
+    refreshProdStatus,
+  } = useWorkspace();
   const isProd = state.appMode === 'prod';
   const defaultOwner = state.prodConfig.githubOrg || '';
   const defaultJiraUrl = state.prodConfig.jiraSiteUrl || '';
@@ -112,6 +122,7 @@ export function ProjectsView() {
   const [editCredsDraft, setEditCredsDraft] = useState<ProjectCredentialsDraft>({});
   const [editCredsSaving, setEditCredsSaving] = useState(false);
   const [editCredsError, setEditCredsError] = useState<string | null>(null);
+  const [switchingLlm, setSwitchingLlm] = useState(false);
 
   const selectedProject = tenantProjects.find((p) => p.id === selectedId) ?? tenantProjects[0];
 
@@ -221,6 +232,7 @@ export function ProjectsView() {
       shadowMode: !newAutoMerge,
     };
 
+    const aiPayload = buildAiPayloadFromDraft(newCreds, isProd);
     const integrationConfig = {
       githubRepo: fullRepoName,
       ...(isProd && newCreds.githubToken?.trim()
@@ -234,9 +246,7 @@ export function ProjectsView() {
         ? { jiraApiToken: newCreds.jiraApiToken.trim() }
         : {}),
       jiraWebhookSecret: newCreds.jiraWebhookSecret?.trim() || undefined,
-      aiProvider: newCreds.aiProvider || 'inherit',
-      aiModel: newCreds.aiModel?.trim() || undefined,
-      ...(isProd && newCreds.aiApiKey?.trim() ? { aiApiKey: newCreds.aiApiKey.trim() } : {}),
+      ...aiPayload,
       workingBranch,
       protectedBranch,
     };
@@ -315,8 +325,7 @@ export function ProjectsView() {
         jiraProjectKey: newCreds.jiraProjectKey?.trim() || cleanKey,
         jiraEmail: newCreds.jiraEmail?.trim() || '',
         jiraWebhookSecret: newCreds.jiraWebhookSecret?.trim() || '',
-        aiProvider: newCreds.aiProvider || 'inherit',
-        aiModel: newCreds.aiModel?.trim() || '',
+        ...aiPayload,
         workingBranch,
         protectedBranch,
       },
@@ -496,17 +505,15 @@ export function ProjectsView() {
   };
 
   const openEditCredsModal = (proj: Project) => {
-    const cfg = proj.integrationConfig;
     setEditCredsProject(proj);
     setEditCredsError(null);
-    setEditCredsDraft({
-      githubRepo: cfg?.githubRepo || proj.repositories[0]?.fullName || '',
-      jiraSiteUrl: cfg?.jiraSiteUrl || '',
-      jiraProjectKey: cfg?.jiraProjectKey || proj.key,
-      jiraEmail: cfg?.jiraEmail || '',
-      aiProvider: cfg?.aiProvider || 'inherit',
-      aiModel: cfg?.aiModel || '',
-    });
+    setEditCredsDraft(
+      buildCredentialsDraftFromSaved(
+        proj.integrationConfig,
+        proj.repositories[0]?.fullName || '',
+        proj.key
+      )
+    );
   };
 
   const handleSaveEditCreds = async (e: React.FormEvent) => {
@@ -515,13 +522,13 @@ export function ProjectsView() {
     setEditCredsError(null);
     setEditCredsSaving(true);
     try {
+      const aiPayload = buildAiPayloadFromDraft(editCredsDraft, isProd);
       const payload = {
         githubRepo: editCredsDraft.githubRepo?.trim() || '',
         jiraSiteUrl: editCredsDraft.jiraSiteUrl?.trim() || '',
         jiraProjectKey: editCredsDraft.jiraProjectKey?.trim() || editCredsProject.key,
         jiraEmail: editCredsDraft.jiraEmail?.trim() || '',
-        aiProvider: editCredsDraft.aiProvider || 'inherit',
-        aiModel: editCredsDraft.aiModel?.trim() || '',
+        ...aiPayload,
         ...(editCredsDraft.githubToken?.trim()
           ? { githubToken: editCredsDraft.githubToken.trim() }
           : {}),
@@ -536,8 +543,6 @@ export function ProjectsView() {
         ...(editCredsDraft.jiraWebhookSecret?.trim()
           ? { jiraWebhookSecret: editCredsDraft.jiraWebhookSecret.trim() }
           : {}),
-        ...(editCredsDraft.aiApiKey?.trim() ? { aiApiKey: editCredsDraft.aiApiKey.trim() } : {}),
-        ...(editCredsDraft.clearAiApiKey ? { clearAiApiKey: true } : {}),
       };
 
       const res = await fetch(
@@ -559,6 +564,22 @@ export function ProjectsView() {
       setEditCredsError(err instanceof Error ? err.message : 'Network error updating keys.');
     } finally {
       setEditCredsSaving(false);
+    }
+  };
+
+  const handleQuickSwitchLlm = async (
+    projectId: string,
+    opts: {
+      activeAiKeyId?: string;
+      aiProvider?: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
+      aiAutoFallback?: boolean;
+    }
+  ) => {
+    setSwitchingLlm(true);
+    try {
+      await switchProjectAiKey(projectId, opts);
+    } finally {
+      setSwitchingLlm(false);
     }
   };
 
@@ -805,7 +826,153 @@ export function ProjectsView() {
                       selectedProject.integrationConfig.aiProvider !== 'inherit'
                     ? `${selectedProject.integrationConfig.aiProvider.toUpperCase()} (Env Key)`
                     : 'Global Env'}
+                  {(selectedProject.integrationConfig?.aiApiKeys?.length ?? 0) > 1 && (
+                    <span className="ml-1 rounded bg-purple-100 px-1 text-[10px] font-bold text-purple-800">
+                      {selectedProject.integrationConfig?.aiApiKeys?.length} keys
+                    </span>
+                  )}
                 </span>
+              </div>
+            )}
+
+            {/* Instant 1-Click Active LLM API Key Switcher */}
+            {((selectedProject.integrationConfig?.aiApiKeys?.length ?? 0) > 0 || isProd) && (
+              <div
+                data-testid="project-llm-switcher"
+                className="mt-3 rounded-lg border border-purple-200/80 bg-purple-50/40 p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold text-purple-950">
+                    <Bot className="h-3.5 w-3.5 text-purple-600" />
+                    <span>Active LLM Switcher</span>
+                    <span className="text-[10px] font-medium text-purple-700">
+                      (Switch anytime in 1 click)
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(selectedProject.integrationConfig?.aiApiKeys?.length ?? 0) >= 2 && (
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-purple-200 bg-white px-2 py-0.5 text-[10px] font-bold text-ink-700">
+                        <input
+                          type="checkbox"
+                          disabled={switchingLlm}
+                          checked={Boolean(selectedProject.integrationConfig?.aiAutoFallback)}
+                          onChange={(e) =>
+                            void handleQuickSwitchLlm(selectedProject.id, {
+                              aiAutoFallback: e.target.checked,
+                            })
+                          }
+                          className="rounded border-slate-300 text-purple-600"
+                        />
+                        Auto-Fallback
+                      </label>
+                    )}
+                    {isProd && (
+                      <button
+                        type="button"
+                        onClick={() => openEditCredsModal(selectedProject)}
+                        className="inline-flex items-center gap-1 rounded-md border border-purple-300 bg-white px-2 py-0.5 text-[10px] font-bold text-purple-800 hover:bg-purple-100"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Add / Manage LLM Keys
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {(selectedProject.integrationConfig?.aiApiKeys ?? []).map((keyProfile) => {
+                    const isActive =
+                      selectedProject.integrationConfig?.activeAiKeyId === keyProfile.id;
+                    return (
+                      <button
+                        key={keyProfile.id}
+                        type="button"
+                        data-testid={`quick-switch-llm-${keyProfile.id}`}
+                        disabled={switchingLlm || isActive}
+                        onClick={() =>
+                          void handleQuickSwitchLlm(selectedProject.id, {
+                            activeAiKeyId: keyProfile.id,
+                          })
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                          isActive
+                            ? 'border-purple-600 bg-purple-600 text-white shadow-sm'
+                            : 'border-slate-200 bg-white text-ink-800 hover:border-purple-400 hover:bg-purple-50'
+                        } disabled:cursor-default`}
+                      >
+                        {isActive && <Sparkles className="h-3 w-3 shrink-0" />}
+                        <span>{keyProfile.label}</span>
+                        <span
+                          className={`rounded px-1 py-0.5 font-mono text-[9px] uppercase ${
+                            isActive
+                              ? 'bg-purple-500/70 text-white'
+                              : 'bg-slate-100 text-ink-600'
+                          }`}
+                        >
+                          {keyProfile.provider}
+                          {keyProfile.model ? ` · ${keyProfile.model}` : ''}
+                        </span>
+                        {keyProfile.apiKeyMask && (
+                          <span
+                            className={`font-mono text-[9px] ${
+                              isActive ? 'text-purple-100' : 'text-emerald-700'
+                            }`}
+                          >
+                            {keyProfile.apiKeyMask}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    data-testid="quick-switch-llm-inherit"
+                    disabled={
+                      switchingLlm ||
+                      (!selectedProject.integrationConfig?.activeAiKeyId &&
+                        (selectedProject.integrationConfig?.aiProvider || 'inherit') === 'inherit')
+                    }
+                    onClick={() =>
+                      void handleQuickSwitchLlm(selectedProject.id, {
+                        activeAiKeyId: '',
+                        aiProvider: 'inherit',
+                      })
+                    }
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                      !selectedProject.integrationConfig?.activeAiKeyId &&
+                      (selectedProject.integrationConfig?.aiProvider || 'inherit') === 'inherit'
+                        ? 'border-slate-700 bg-slate-800 text-white'
+                        : 'border-slate-200 bg-white text-ink-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    Global Env
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="quick-switch-llm-none"
+                    disabled={
+                      switchingLlm ||
+                      (!selectedProject.integrationConfig?.activeAiKeyId &&
+                        selectedProject.integrationConfig?.aiProvider === 'none')
+                    }
+                    onClick={() =>
+                      void handleQuickSwitchLlm(selectedProject.id, {
+                        activeAiKeyId: '',
+                        aiProvider: 'none',
+                      })
+                    }
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                      !selectedProject.integrationConfig?.activeAiKeyId &&
+                      selectedProject.integrationConfig?.aiProvider === 'none'
+                        ? 'border-slate-700 bg-slate-800 text-white'
+                        : 'border-slate-200 bg-white text-ink-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    Local $0.00
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1290,7 +1457,7 @@ export function ProjectsView() {
                 </h2>
                 <p className="text-[11px] text-ink-500">
                   {isProd
-                    ? 'Har project ke liye apna alag GitHub repo, Jira site & dedicated webhook URL auto-generate hoga.'
+                    ? 'Each project gets its own GitHub repository, Jira site, and auto-generated dedicated webhook URL.'
                     : 'Creates an isolated demo project in local workspace storage.'}
                 </p>
               </div>

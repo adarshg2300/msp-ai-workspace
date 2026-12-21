@@ -142,6 +142,7 @@ export interface EscalationAiOverride {
   aiProvider?: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
   aiModel?: string;
   aiApiKey?: string;
+  activeAiKeyId?: string;
 }
 
 interface WorkspaceContextValue {
@@ -232,6 +233,14 @@ interface WorkspaceContextValue {
   updateProjectBranches: (
     projectId: string,
     branches: { workingBranch: string; protectedBranch: string }
+  ) => Promise<{ ok: boolean; message: string }>;
+  switchProjectAiKey: (
+    projectId: string,
+    options: {
+      activeAiKeyId?: string;
+      aiProvider?: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
+      aiAutoFallback?: boolean;
+    }
   ) => Promise<{ ok: boolean; message: string }>;
   toggleIntegration: (integrationId: string, nextState: IntegrationConnectionState) => { ok: boolean; message: string };
   updateSettings: (updater: (prev: WorkspaceSettings) => WorkspaceSettings) => { ok: boolean; message: string };
@@ -2250,6 +2259,120 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [notify, refreshProdStatus]
   );
 
+  const switchProjectAiKey = useCallback(
+    async (
+      projectId: string,
+      options: {
+        activeAiKeyId?: string;
+        aiProvider?: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
+        aiAutoFallback?: boolean;
+      }
+    ): Promise<{ ok: boolean; message: string }> => {
+      if (stateRef.current.appMode === 'prod') {
+        setProdActionLoading(true);
+        try {
+          const payload: Record<string, unknown> = {};
+          if (options.activeAiKeyId !== undefined) payload.activeAiKeyId = options.activeAiKeyId;
+          if (options.aiProvider !== undefined) payload.aiProvider = options.aiProvider;
+          if (options.aiAutoFallback !== undefined) payload.aiAutoFallback = options.aiAutoFallback;
+
+          const res = await fetch(`/api/prod/projects/${encodeURIComponent(projectId)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ integrationConfig: payload }),
+          });
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok || !json?.ok) {
+            const msg = json?.error?.message || 'Failed to switch project LLM API key.';
+            notify('ERROR', 'LLM Switch Failed', msg);
+            return { ok: false, message: msg };
+          }
+          await refreshProdStatus();
+          const updatedCfg = json.data?.project?.integrationConfig;
+          const activeEntry = updatedCfg?.aiApiKeys?.find(
+            (k: { id: string }) => k.id === updatedCfg?.activeAiKeyId
+          );
+          const msg =
+            options.aiAutoFallback !== undefined && options.activeAiKeyId === undefined && options.aiProvider === undefined
+              ? `Auto-fallback ${options.aiAutoFallback ? 'enabled' : 'disabled'} for project LLM keys.`
+              : activeEntry
+              ? `Switched active LLM to "${activeEntry.label}" (${String(activeEntry.provider).toUpperCase()}${activeEntry.model ? ` · ${activeEntry.model}` : ''}).`
+              : updatedCfg?.aiProvider === 'none'
+              ? 'Switched project to Deterministic Local ($0.00) mode.'
+              : 'Switched project to Global Environment LLM key.';
+          notify('SUCCESS', 'Active LLM Updated', msg);
+          return { ok: true, message: msg };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Network error switching LLM key.';
+          notify('ERROR', 'LLM Switch Error', msg);
+          return { ok: false, message: msg };
+        } finally {
+          setProdActionLoading(false);
+        }
+      }
+
+      // Demo Mode update
+      let chosenMsg = 'Updated active LLM profile.';
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) => {
+          if (p.id !== projectId) return p;
+          const cfg = p.integrationConfig;
+          const keys = cfg?.aiApiKeys ?? [];
+          const nextFallback =
+            options.aiAutoFallback !== undefined
+              ? options.aiAutoFallback
+              : Boolean(cfg?.aiAutoFallback);
+
+          if (options.activeAiKeyId) {
+            const found = keys.find((k) => k.id === options.activeAiKeyId);
+            if (found) {
+              chosenMsg = `Switched active LLM to "${found.label}" (${found.provider.toUpperCase()}${found.model ? ` · ${found.model}` : ''}).`;
+              return {
+                ...p,
+                integrationConfig: {
+                  githubRepo: cfg?.githubRepo || p.repositories[0]?.fullName || '',
+                  jiraSiteUrl: cfg?.jiraSiteUrl || '',
+                  jiraProjectKey: cfg?.jiraProjectKey || p.key,
+                  ...cfg,
+                  aiProvider: found.provider,
+                  aiModel: found.model || '',
+                  activeAiKeyId: found.id,
+                  aiAutoFallback: nextFallback,
+                },
+              };
+            }
+          }
+
+          const nextProvider =
+            options.aiProvider ?? (options.activeAiKeyId === '' ? 'inherit' : cfg?.aiProvider || 'inherit');
+          chosenMsg =
+            options.aiAutoFallback !== undefined && options.activeAiKeyId === undefined && options.aiProvider === undefined
+              ? `Auto-fallback ${nextFallback ? 'enabled' : 'disabled'} for project LLM keys.`
+              : nextProvider === 'none'
+              ? 'Switched project to Deterministic Local ($0.00) mode.'
+              : 'Switched project to Global Environment LLM.';
+
+          return {
+            ...p,
+            integrationConfig: {
+              githubRepo: cfg?.githubRepo || p.repositories[0]?.fullName || '',
+              jiraSiteUrl: cfg?.jiraSiteUrl || '',
+              jiraProjectKey: cfg?.jiraProjectKey || p.key,
+              ...cfg,
+              aiProvider: nextProvider,
+              activeAiKeyId: options.activeAiKeyId === '' ? undefined : cfg?.activeAiKeyId,
+              aiAutoFallback: nextFallback,
+            },
+          };
+        }),
+      }));
+      notify('SUCCESS', 'Active LLM Updated', chosenMsg);
+      return { ok: true, message: chosenMsg };
+    },
+    [notify, refreshProdStatus]
+  );
+
   const toggleIntegration = useCallback(
     (integrationId: string, nextState: IntegrationConnectionState) => {
       setState((prev) => ({
@@ -2528,6 +2651,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     createDemoProject,
     deleteProject,
     updateProjectBranches,
+    switchProjectAiKey,
     toggleIntegration,
     updateSettings,
     updateBudget,

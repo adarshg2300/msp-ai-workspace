@@ -16,6 +16,7 @@ import {
   getActiveAiProvider,
   runCostOptimizedCompletion,
   selectOptimizedModel,
+  type AiFallbackCandidate,
   type AiProviderKind,
 } from '@/server/ai/provider';
 import {
@@ -186,6 +187,7 @@ async function runLiveAgent(params: {
   providerOverride?: AiProviderKind | 'inherit';
   modelOverride?: string;
   apiKeyOverride?: string;
+  fallbackCandidates?: AiFallbackCandidate[];
 }): Promise<{
   provider: string;
   model: string;
@@ -195,6 +197,7 @@ async function runLiveAgent(params: {
   estimatedCostUsd: number;
   durationMs: number;
   finishReason?: string;
+  usedKeyLabel?: string;
   error?: string;
 }> {
   const start = Date.now();
@@ -211,6 +214,7 @@ async function runLiveAgent(params: {
       providerOverride: params.providerOverride,
       modelOverride: params.modelOverride,
       apiKeyOverride: params.apiKeyOverride,
+      fallbackCandidates: params.fallbackCandidates,
     });
     return {
       ...res,
@@ -226,7 +230,10 @@ async function runLiveAgent(params: {
       outputTokens: 0,
       estimatedCostUsd: 0,
       durationMs: Math.max(1, Date.now() - start),
-      error: redactSecretsInText(rawMsg, [params.apiKeyOverride]),
+      error: redactSecretsInText(rawMsg, [
+        params.apiKeyOverride,
+        ...(params.fallbackCandidates?.map((c) => c.apiKey) ?? []),
+      ]),
     };
   }
 }
@@ -412,13 +419,35 @@ export async function executeProdTicketStep(params: {
     const projectSecrets = project
       ? await getProjectDecryptedSecrets(tenantId, project.id).catch(() => null)
       : null;
-    const projectAiProvider = project?.integrationConfig?.aiProvider ?? 'inherit';
-    const projectAiModel = project?.integrationConfig?.aiModel?.trim() || undefined;
+    const projectAiProvider =
+      projectSecrets?.aiProvider ?? project?.integrationConfig?.aiProvider ?? 'inherit';
+    const projectAiModel =
+      (projectSecrets?.aiModel ?? project?.integrationConfig?.aiModel ?? '').trim() || undefined;
     const projectAiApiKey = projectSecrets?.aiApiKey?.trim() || undefined;
+    const projectAiFallbackCandidates: AiFallbackCandidate[] =
+      projectSecrets?.aiAutoFallback && Array.isArray(projectSecrets.aiApiKeys)
+        ? projectSecrets.aiApiKeys
+            .filter(
+              (k) =>
+                k.id !== projectSecrets.activeAiKeyId &&
+                typeof k.apiKey === 'string' &&
+                k.apiKey.trim().length > 0
+            )
+            .map((k) => ({
+              id: k.id,
+              label: k.label,
+              provider: k.provider,
+              model: k.model || undefined,
+              apiKey: k.apiKey.trim(),
+            }))
+        : [];
     const projectGithubToken = (projectSecrets?.githubToken || process.env.GITHUB_TOKEN || '').trim();
-    const knownSecrets = [projectGithubToken, projectAiApiKey, projectSecrets?.jiraApiToken].filter(
-      (s): s is string => Boolean(s && s.length >= 6)
-    );
+    const knownSecrets = [
+      projectGithubToken,
+      projectAiApiKey,
+      projectSecrets?.jiraApiToken,
+      ...(projectSecrets?.aiApiKeys?.map((k) => k.apiKey) ?? []),
+    ].filter((s): s is string => Boolean(s && s.length >= 6));
     const projectWorkingBranch =
       project?.integrationConfig?.workingBranch?.trim() ||
       project?.repositories[0]?.defaultBranch?.trim() ||
@@ -636,6 +665,7 @@ export async function executeProdTicketStep(params: {
         providerOverride: projectAiProvider,
         modelOverride: projectAiModel,
         apiKeyOverride: projectAiApiKey,
+        fallbackCandidates: projectAiFallbackCandidates,
         maxOutputTokens: 4096,
         jsonMode: true,
         systemPrompt: a1SystemPrompt,
@@ -660,6 +690,7 @@ export async function executeProdTicketStep(params: {
           providerOverride: projectAiProvider,
           modelOverride: projectAiModel,
           apiKeyOverride: projectAiApiKey,
+        fallbackCandidates: projectAiFallbackCandidates,
           maxOutputTokens: 4096,
           jsonMode: true,
           systemPrompt: a1SystemPrompt,
@@ -1107,6 +1138,7 @@ export async function executeProdTicketStep(params: {
           providerOverride: projectAiProvider,
           modelOverride: projectAiModel,
           apiKeyOverride: projectAiApiKey,
+        fallbackCandidates: projectAiFallbackCandidates,
           maxOutputTokens: 24_576,
           jsonMode: true,
           systemPrompt: a2SystemPrompt,
@@ -1798,6 +1830,7 @@ export async function executeProdTicketStep(params: {
         providerOverride: projectAiProvider,
         modelOverride: projectAiModel,
         apiKeyOverride: projectAiApiKey,
+        fallbackCandidates: projectAiFallbackCandidates,
         maxOutputTokens: 4096,
         jsonMode: true,
         systemPrompt: a3SystemPrompt,
@@ -1822,6 +1855,7 @@ export async function executeProdTicketStep(params: {
           providerOverride: projectAiProvider,
           modelOverride: projectAiModel,
           apiKeyOverride: projectAiApiKey,
+        fallbackCandidates: projectAiFallbackCandidates,
           maxOutputTokens: 4096,
           jsonMode: true,
           systemPrompt: a3SystemPrompt,
@@ -2130,6 +2164,7 @@ export async function executeProdTicketStep(params: {
         providerOverride: projectAiProvider,
         modelOverride: projectAiModel,
         apiKeyOverride: projectAiApiKey,
+        fallbackCandidates: projectAiFallbackCandidates,
         maxOutputTokens: 4096,
         jsonMode: true,
         systemPrompt: a4SystemPrompt,
@@ -2154,6 +2189,7 @@ export async function executeProdTicketStep(params: {
           providerOverride: projectAiProvider,
           modelOverride: projectAiModel,
           apiKeyOverride: projectAiApiKey,
+        fallbackCandidates: projectAiFallbackCandidates,
           maxOutputTokens: 4096,
           jsonMode: true,
           systemPrompt: a4SystemPrompt,

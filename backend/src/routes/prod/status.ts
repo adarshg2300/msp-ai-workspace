@@ -70,7 +70,12 @@ export async function GET(request: Request) {
         getTenantBudget(ctx.tenantId),
       ]);
 
-    const hasProjectAi = projects.some((p) => Boolean(p.integrationConfig?.hasAiApiKey));
+    const hasProjectAi = projects.some((p) =>
+      Boolean(
+        p.integrationConfig?.hasAiApiKey ||
+          p.integrationConfig?.aiApiKeys?.some((k) => Boolean(k.hasApiKey))
+      )
+    );
     const hasProjectGithub = projects.some((p) =>
       Boolean(
         p.integrationConfig?.githubRepo &&

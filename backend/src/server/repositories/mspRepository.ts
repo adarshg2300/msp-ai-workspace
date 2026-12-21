@@ -3,9 +3,11 @@ import type { ContractKind } from '@/domain/contracts/schemas';
 import { validateContract } from '@/domain/contracts/schemas';
 import type {
   AgentId,
+  AiProviderChoice,
   ApprovalType,
   EventLevel,
   PriorityLevel,
+  ProjectAiKeyProfile,
   ProjectIntegrationConfig,
   RiskLevel,
   TicketCategory,
@@ -29,6 +31,22 @@ import {
   validateExternalHttpsUrl,
 } from '@/server/security/secretVault';
 
+interface StoredProjectAiKey {
+  id: string;
+  label: string;
+  provider: AiProviderChoice;
+  model: string;
+  apiKey?: string;
+}
+
+export interface DecryptedProjectAiKey {
+  id: string;
+  label: string;
+  provider: AiProviderChoice;
+  model: string;
+  apiKey: string;
+}
+
 interface StoredProjectIntegration {
   githubRepo: string;
   githubWebhookSecret?: string;
@@ -41,6 +59,9 @@ interface StoredProjectIntegration {
   aiProvider: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
   aiModel?: string;
   aiApiKey?: string;
+  aiApiKeys?: StoredProjectAiKey[];
+  activeAiKeyId?: string;
+  aiAutoFallback?: boolean;
   workingBranch: string;
   protectedBranch: string;
 }
@@ -59,6 +80,9 @@ export interface DecryptedProjectSecrets {
   aiProvider: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
   aiModel: string;
   aiApiKey: string;
+  aiApiKeys: DecryptedProjectAiKey[];
+  activeAiKeyId?: string;
+  aiAutoFallback: boolean;
   workingBranch: string;
   protectedBranch: string;
 }
@@ -312,6 +336,67 @@ function resolveWebhookSecretUpdate(
   return generateIfMissing ? encryptSecret(generateRandomSecret(kind, projectKey)) : undefined;
 }
 
+const AI_PROVIDER_LABELS: Record<AiProviderChoice, string> = {
+  gemini: 'Gemini',
+  groq: 'Groq',
+  anthropic: 'Claude',
+};
+
+function isAiProviderChoice(value: unknown): value is AiProviderChoice {
+  return value === 'gemini' || value === 'groq' || value === 'anthropic';
+}
+
+function inferProviderFromApiKey(rawKey?: string): AiProviderChoice | null {
+  const clean = (rawKey || '').trim();
+  if (!clean) return null;
+  if (clean.startsWith('AIza')) return 'gemini';
+  if (clean.startsWith('gsk_')) return 'groq';
+  if (clean.startsWith('sk-ant-')) return 'anthropic';
+  return null;
+}
+
+function normalizeExistingStoredAiKeys(
+  stored?: Partial<StoredProjectIntegration>
+): StoredProjectAiKey[] {
+  if (Array.isArray(stored?.aiApiKeys) && stored.aiApiKeys.length > 0) {
+    return stored.aiApiKeys
+      .filter((item): item is StoredProjectAiKey => Boolean(item && typeof item === 'object'))
+      .map((item, idx) => {
+        const provider: AiProviderChoice = isAiProviderChoice(item.provider)
+          ? item.provider
+          : 'gemini';
+        return {
+          id: (item.id || '').trim() || `llm-${idx + 1}`,
+          label: (item.label || '').trim() || `${AI_PROVIDER_LABELS[provider]} Key ${idx + 1}`,
+          provider,
+          model: (item.model || '').trim(),
+          apiKey: item.apiKey,
+        };
+      });
+  }
+
+  // Migrate legacy single aiApiKey into a virtual primary profile so users can switch/manage it
+  if (stored?.aiApiKey) {
+    const plain = decryptSecret(stored.aiApiKey);
+    if (plain) {
+      const provider: AiProviderChoice = isAiProviderChoice(stored.aiProvider)
+        ? stored.aiProvider
+        : inferProviderFromApiKey(plain) || 'gemini';
+      return [
+        {
+          id: 'llm-primary',
+          label: `${AI_PROVIDER_LABELS[provider]} Primary`,
+          provider,
+          model: (stored.aiModel || '').trim(),
+          apiKey: stored.aiApiKey,
+        },
+      ];
+    }
+  }
+
+  return [];
+}
+
 function sanitizeIntegrationConfig(
   stored: Partial<StoredProjectIntegration>,
   projectKey: string,
@@ -329,9 +414,35 @@ function sanitizeIntegrationConfig(
 
   const ghTokenPlain = decryptSecret(stored.githubToken);
   const jiraTokenPlain = decryptSecret(stored.jiraApiToken);
-  const aiKeyPlain = decryptSecret(stored.aiApiKey);
   const ghWhPlain = decryptSecret(stored.githubWebhookSecret);
   const jiraWhPlain = decryptSecret(stored.jiraWebhookSecret);
+
+  const storedKeys = normalizeExistingStoredAiKeys(stored);
+  const sanitizedAiKeys: ProjectAiKeyProfile[] = storedKeys.map((entry) => {
+    const plain = decryptSecret(entry.apiKey);
+    return {
+      id: entry.id,
+      label: entry.label,
+      provider: entry.provider,
+      model: entry.model || '',
+      hasApiKey: Boolean(plain),
+      apiKeyMask: maskSecret(plain),
+    };
+  });
+
+  const resolvedActiveKeyId =
+    stored.activeAiKeyId && storedKeys.some((k) => k.id === stored.activeAiKeyId)
+      ? stored.activeAiKeyId
+      : !stored.aiApiKeys && storedKeys.length === 1 && stored.aiProvider !== 'none'
+      ? storedKeys[0].id
+      : undefined;
+
+  const activeStoredEntry = resolvedActiveKeyId
+    ? storedKeys.find((k) => k.id === resolvedActiveKeyId)
+    : undefined;
+  const activeKeyPlain = activeStoredEntry
+    ? decryptSecret(activeStoredEntry.apiKey)
+    : decryptSecret(stored.aiApiKey);
 
   return {
     githubRepo: stored.githubRepo || defaultRepo,
@@ -350,13 +461,315 @@ function sanitizeIntegrationConfig(
     hasJiraApiToken: Boolean(jiraTokenPlain),
     jiraApiTokenMask: maskSecret(jiraTokenPlain),
 
-    aiProvider: stored.aiProvider || 'inherit',
-    aiModel: stored.aiModel || '',
-    hasAiApiKey: Boolean(aiKeyPlain),
-    aiApiKeyMask: maskSecret(aiKeyPlain),
+    aiProvider: activeStoredEntry ? activeStoredEntry.provider : stored.aiProvider || 'inherit',
+    aiModel: activeStoredEntry ? activeStoredEntry.model || '' : stored.aiModel || '',
+    hasAiApiKey: Boolean(activeKeyPlain),
+    aiApiKeyMask: maskSecret(activeKeyPlain),
+    aiApiKeys: sanitizedAiKeys,
+    activeAiKeyId: resolvedActiveKeyId,
+    aiAutoFallback: Boolean(stored.aiAutoFallback),
 
     workingBranch,
     protectedBranch,
+  };
+}
+
+function resolveMultiAiIntegration(params: {
+  incoming: Partial<ProjectIntegrationConfig>;
+  existing?: StoredProjectIntegration;
+  isCreate: boolean;
+}): {
+  aiProvider: StoredProjectIntegration['aiProvider'];
+  aiModel: string;
+  aiApiKey?: string;
+  aiApiKeys: StoredProjectAiKey[];
+  activeAiKeyId?: string;
+  aiAutoFallback: boolean;
+} {
+  const { incoming, existing, isCreate } = params;
+  const existingKeys = normalizeExistingStoredAiKeys(existing);
+  const existingKeyById = new Map(existingKeys.map((k) => [k.id, k]));
+  const aiAutoFallback =
+    incoming.aiAutoFallback !== undefined
+      ? Boolean(incoming.aiAutoFallback)
+      : Boolean(existing?.aiAutoFallback);
+
+  // Case 1: Caller explicitly provided the aiApiKeys array (multi-key management UI / API)
+  if (Array.isArray(incoming.aiApiKeys)) {
+    const seenIds = new Set<string>();
+    const nextKeys: StoredProjectAiKey[] = [];
+
+    for (const rawItem of incoming.aiApiKeys.slice(0, 20)) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const rawId = typeof rawItem.id === 'string' ? rawItem.id.trim() : '';
+      const existingEntry = rawId ? existingKeyById.get(rawId) : undefined;
+      const rawKey = typeof rawItem.apiKey === 'string' ? rawItem.apiKey.trim() : '';
+      const hasNewRawKey = Boolean(rawKey && !isMaskedSecretPlaceholder(rawKey));
+      const encryptedKey = hasNewRawKey ? encryptSecret(rawKey) : existingEntry?.apiKey;
+      const labelTrimmed = typeof rawItem.label === 'string' ? rawItem.label.trim() : '';
+      const modelTrimmed = typeof rawItem.model === 'string' ? rawItem.model.trim() : '';
+
+      // Skip completely empty placeholder rows that have no key, label, or model
+      if (!encryptedKey && !labelTrimmed && !modelTrimmed) {
+        continue;
+      }
+
+      const provider: AiProviderChoice = isAiProviderChoice(rawItem.provider)
+        ? rawItem.provider
+        : inferProviderFromApiKey(rawKey) || existingEntry?.provider || 'gemini';
+
+      let id = rawId || `llm-${crypto.randomUUID().slice(0, 8)}`;
+      if (seenIds.has(id)) {
+        id = `llm-${crypto.randomUUID().slice(0, 8)}`;
+      }
+      seenIds.add(id);
+
+      nextKeys.push({
+        id,
+        label: labelTrimmed || `${AI_PROVIDER_LABELS[provider]} Key ${nextKeys.length + 1}`,
+        provider,
+        model: modelTrimmed,
+        apiKey: encryptedKey,
+      });
+    }
+
+    let activeAiKeyId: string | undefined;
+    if (incoming.activeAiKeyId !== undefined) {
+      const requestedId = incoming.activeAiKeyId.trim();
+      if (requestedId && nextKeys.some((k) => k.id === requestedId)) {
+        activeAiKeyId = requestedId;
+      } else {
+        activeAiKeyId = undefined;
+      }
+    } else if (incoming.aiProvider === 'none' || incoming.aiProvider === 'inherit') {
+      activeAiKeyId = undefined;
+    } else if (existing?.activeAiKeyId && nextKeys.some((k) => k.id === existing.activeAiKeyId)) {
+      activeAiKeyId = existing.activeAiKeyId;
+    } else if (nextKeys.length > 0) {
+      activeAiKeyId = (nextKeys.find((k) => Boolean(k.apiKey)) ?? nextKeys[0]).id;
+    }
+
+    const activeEntry = activeAiKeyId ? nextKeys.find((k) => k.id === activeAiKeyId) : undefined;
+    if (activeEntry) {
+      return {
+        aiProvider: activeEntry.provider,
+        aiModel: activeEntry.model,
+        aiApiKey: activeEntry.apiKey,
+        aiApiKeys: nextKeys,
+        activeAiKeyId: activeEntry.id,
+        aiAutoFallback,
+      };
+    }
+
+    const fallbackProvider =
+      incoming.aiProvider === 'none' || incoming.aiProvider === 'inherit'
+        ? incoming.aiProvider
+        : incoming.aiProvider ??
+          (existing?.aiProvider === 'none' ? 'none' : 'inherit');
+    const fallbackModel =
+      incoming.aiModel !== undefined ? incoming.aiModel.trim() : '';
+
+    return {
+      aiProvider: fallbackProvider,
+      aiModel: fallbackModel,
+      aiApiKey: undefined,
+      aiApiKeys: nextKeys,
+      activeAiKeyId: undefined,
+      aiAutoFallback,
+    };
+  }
+
+  // Case 2: Quick active-key switch (activeAiKeyId passed without rewriting full aiApiKeys array)
+  if (incoming.activeAiKeyId !== undefined) {
+    const requestedId = incoming.activeAiKeyId.trim();
+    if (!requestedId) {
+      const nextProvider =
+        incoming.aiProvider === 'none' || incoming.aiProvider === 'inherit'
+          ? incoming.aiProvider
+          : 'inherit';
+      const nextModel = incoming.aiModel !== undefined ? incoming.aiModel.trim() : '';
+      return {
+        aiProvider: nextProvider,
+        aiModel: nextModel,
+        aiApiKey: undefined,
+        aiApiKeys: existingKeys,
+        activeAiKeyId: undefined,
+        aiAutoFallback,
+      };
+    }
+
+    const target = existingKeys.find((k) => k.id === requestedId);
+    if (!target) {
+      throw new Error(`Invalid activeAiKeyId "${requestedId}": saved LLM key not found.`);
+    }
+
+    const updatedKeys = existingKeys.map((k) =>
+      k.id === target.id && incoming.aiModel !== undefined
+        ? { ...k, model: incoming.aiModel.trim() }
+        : k
+    );
+    const updatedTarget = updatedKeys.find((k) => k.id === target.id)!;
+
+    return {
+      aiProvider: updatedTarget.provider,
+      aiModel: updatedTarget.model,
+      aiApiKey: updatedTarget.apiKey,
+      aiApiKeys: updatedKeys,
+      activeAiKeyId: updatedTarget.id,
+      aiAutoFallback,
+    };
+  }
+
+  // Case 3: Legacy single-key API / EscalationModelSwitchBox / partial PATCH
+  const rawIncomingKey = typeof incoming.aiApiKey === 'string' ? incoming.aiApiKey.trim() : '';
+  const hasNewIncomingKey = Boolean(rawIncomingKey && !isMaskedSecretPlaceholder(rawIncomingKey));
+  const aiProvider = incoming.aiProvider ?? existing?.aiProvider ?? 'inherit';
+  const aiModel =
+    incoming.aiModel !== undefined ? incoming.aiModel.trim() : existing?.aiModel?.trim() || '';
+  const resolvedAiKey = resolveSecretUpdate(
+    incoming.aiApiKey,
+    incoming.clearAiApiKey,
+    existing?.aiApiKey
+  );
+
+  // Explicit switch to inherit or none preserves saved keys while deactivating them
+  if (incoming.aiProvider === 'inherit' || incoming.aiProvider === 'none') {
+    return {
+      aiProvider: incoming.aiProvider,
+      aiModel,
+      aiApiKey: incoming.clearAiApiKey ? undefined : undefined,
+      aiApiKeys: existingKeys,
+      activeAiKeyId: undefined,
+      aiAutoFallback,
+    };
+  }
+
+  if (incoming.clearAiApiKey) {
+    const activeId = existing?.activeAiKeyId;
+    const nextKeys = activeId
+      ? existingKeys.filter((k) => k.id !== activeId)
+      : existingKeys.length === 1 && existingKeys[0].id === 'llm-primary'
+      ? []
+      : existingKeys;
+    return {
+      aiProvider,
+      aiModel,
+      aiApiKey: undefined,
+      aiApiKeys: nextKeys,
+      activeAiKeyId: undefined,
+      aiAutoFallback,
+    };
+  }
+
+  if (hasNewIncomingKey && resolvedAiKey) {
+    const keyProvider: AiProviderChoice = isAiProviderChoice(aiProvider)
+      ? aiProvider
+      : inferProviderFromApiKey(rawIncomingKey) || 'gemini';
+
+    if (isCreate || existingKeys.length === 0) {
+      const entry: StoredProjectAiKey = {
+        id: 'llm-primary',
+        label: `${AI_PROVIDER_LABELS[keyProvider]} Primary`,
+        provider: keyProvider,
+        model: aiModel,
+        apiKey: resolvedAiKey,
+      };
+      return {
+        aiProvider: isAiProviderChoice(aiProvider) ? aiProvider : keyProvider,
+        aiModel,
+        aiApiKey: resolvedAiKey,
+        aiApiKeys: [entry],
+        activeAiKeyId: entry.id,
+        aiAutoFallback,
+      };
+    }
+
+    // Adding/switching via legacy field or EscalationModelSwitchBox: preserve all previous keys!
+    const newEntry: StoredProjectAiKey = {
+      id: `llm-${crypto.randomUUID().slice(0, 8)}`,
+      label: `${AI_PROVIDER_LABELS[keyProvider]} Key ${existingKeys.length + 1}`,
+      provider: keyProvider,
+      model: aiModel,
+      apiKey: resolvedAiKey,
+    };
+    return {
+      aiProvider: keyProvider,
+      aiModel,
+      aiApiKey: resolvedAiKey,
+      aiApiKeys: [...existingKeys, newEntry],
+      activeAiKeyId: newEntry.id,
+      aiAutoFallback,
+    };
+  }
+
+  // Partial update (e.g. changing aiModel or aiProvider without passing a new key)
+  const existingActiveId =
+    existing?.activeAiKeyId && existingKeys.some((k) => k.id === existing.activeAiKeyId)
+      ? existing.activeAiKeyId
+      : existingKeys.length === 1 && existingKeys[0].id === 'llm-primary'
+      ? existingKeys[0].id
+      : undefined;
+
+  if (existingActiveId) {
+    const activeEntry = existingKeys.find((k) => k.id === existingActiveId)!;
+    // If provider changed to a different provider than the active key, check if another saved key matches
+    if (
+      incoming.aiProvider &&
+      isAiProviderChoice(incoming.aiProvider) &&
+      incoming.aiProvider !== activeEntry.provider
+    ) {
+      const matchingKey = existingKeys.find((k) => k.provider === incoming.aiProvider);
+      if (matchingKey) {
+        const updatedKeys = existingKeys.map((k) =>
+          k.id === matchingKey.id && incoming.aiModel !== undefined
+            ? { ...k, model: aiModel }
+            : k
+        );
+        const target = updatedKeys.find((k) => k.id === matchingKey.id)!;
+        return {
+          aiProvider: target.provider,
+          aiModel: target.model,
+          aiApiKey: target.apiKey,
+          aiApiKeys: updatedKeys,
+          activeAiKeyId: target.id,
+          aiAutoFallback,
+        };
+      }
+      // Provider switched to one without a saved key -> use env key for that provider, preserve saved keys
+      return {
+        aiProvider: incoming.aiProvider,
+        aiModel,
+        aiApiKey: undefined,
+        aiApiKeys: existingKeys,
+        activeAiKeyId: undefined,
+        aiAutoFallback,
+      };
+    }
+
+    // Update model on the active key entry if aiModel was changed
+    const updatedKeys = existingKeys.map((k) =>
+      k.id === existingActiveId && incoming.aiModel !== undefined
+        ? { ...k, model: aiModel }
+        : k
+    );
+    const updatedActive = updatedKeys.find((k) => k.id === existingActiveId)!;
+    return {
+      aiProvider: updatedActive.provider,
+      aiModel: updatedActive.model,
+      aiApiKey: updatedActive.apiKey,
+      aiApiKeys: updatedKeys,
+      activeAiKeyId: updatedActive.id,
+      aiAutoFallback,
+    };
+  }
+
+  return {
+    aiProvider,
+    aiModel,
+    aiApiKey: resolvedAiKey,
+    aiApiKeys: existingKeys,
+    activeAiKeyId: undefined,
+    aiAutoFallback,
   };
 }
 
@@ -399,9 +812,7 @@ function buildStoredIntegration(params: {
       ? incoming.jiraEmail.trim()
       : existing?.jiraEmail?.trim() || '';
 
-  const aiProvider = incoming.aiProvider ?? existing?.aiProvider ?? 'inherit';
-  const aiModel =
-    incoming.aiModel !== undefined ? incoming.aiModel.trim() : existing?.aiModel?.trim() || '';
+  const aiResolved = resolveMultiAiIntegration({ incoming, existing, isCreate });
 
   return {
     githubRepo,
@@ -434,9 +845,12 @@ function buildStoredIntegration(params: {
       incoming.clearJiraApiToken,
       existing?.jiraApiToken
     ),
-    aiProvider,
-    aiModel,
-    aiApiKey: resolveSecretUpdate(incoming.aiApiKey, incoming.clearAiApiKey, existing?.aiApiKey),
+    aiProvider: aiResolved.aiProvider,
+    aiModel: aiResolved.aiModel,
+    aiApiKey: aiResolved.aiApiKey,
+    aiApiKeys: aiResolved.aiApiKeys,
+    activeAiKeyId: aiResolved.activeAiKeyId,
+    aiAutoFallback: aiResolved.aiAutoFallback,
     workingBranch,
     protectedBranch,
   };
@@ -1056,6 +1470,9 @@ async function getRawStoredProjectIntegration(
       jiraEmail: target.integrationConfig.jiraEmail || '',
       aiProvider: target.integrationConfig.aiProvider || 'inherit',
       aiModel: target.integrationConfig.aiModel || '',
+      aiApiKeys: [],
+      activeAiKeyId: target.integrationConfig.activeAiKeyId,
+      aiAutoFallback: Boolean(target.integrationConfig.aiAutoFallback),
       workingBranch: target.integrationConfig.workingBranch || 'develop',
       protectedBranch: target.integrationConfig.protectedBranch || 'master',
     };
@@ -1101,6 +1518,9 @@ async function getRawStoredProjectIntegration(
       aiProvider: rawInt.aiProvider || 'inherit',
       aiModel: rawInt.aiModel || '',
       aiApiKey: rawInt.aiApiKey,
+      aiApiKeys: Array.isArray(rawInt.aiApiKeys) ? rawInt.aiApiKeys : undefined,
+      activeAiKeyId: rawInt.activeAiKeyId,
+      aiAutoFallback: Boolean(rawInt.aiAutoFallback),
       workingBranch: rawInt.workingBranch || 'develop',
       protectedBranch: rawInt.protectedBranch || 'master',
     },
@@ -1119,6 +1539,24 @@ export async function getProjectDecryptedSecrets(
   const raw = await getRawStoredProjectIntegration(tenantId, projectIdOrKey);
   if (!raw) return null;
   const s = raw.stored;
+  const storedKeys = normalizeExistingStoredAiKeys(s);
+  const decryptedAiKeys: DecryptedProjectAiKey[] = storedKeys.map((k) => ({
+    id: k.id,
+    label: k.label,
+    provider: k.provider,
+    model: k.model || '',
+    apiKey: decryptSecret(k.apiKey),
+  }));
+  const resolvedActiveKeyId =
+    s.activeAiKeyId && decryptedAiKeys.some((k) => k.id === s.activeAiKeyId)
+      ? s.activeAiKeyId
+      : !s.aiApiKeys && decryptedAiKeys.length === 1 && s.aiProvider !== 'none'
+      ? decryptedAiKeys[0].id
+      : undefined;
+  const activeKey = resolvedActiveKeyId
+    ? decryptedAiKeys.find((k) => k.id === resolvedActiveKeyId)
+    : undefined;
+
   return {
     projectId: raw.projectId,
     projectKey: raw.projectKey,
@@ -1130,9 +1568,12 @@ export async function getProjectDecryptedSecrets(
     jiraEmail: s.jiraEmail || '',
     jiraApiToken: decryptSecret(s.jiraApiToken),
     jiraWebhookSecret: decryptSecret(s.jiraWebhookSecret),
-    aiProvider: s.aiProvider || 'inherit',
-    aiModel: s.aiModel || '',
-    aiApiKey: decryptSecret(s.aiApiKey),
+    aiProvider: activeKey ? activeKey.provider : s.aiProvider || 'inherit',
+    aiModel: activeKey ? activeKey.model : s.aiModel || '',
+    aiApiKey: activeKey ? activeKey.apiKey : decryptSecret(s.aiApiKey),
+    aiApiKeys: decryptedAiKeys,
+    activeAiKeyId: resolvedActiveKeyId,
+    aiAutoFallback: Boolean(s.aiAutoFallback),
     workingBranch: s.workingBranch || 'develop',
     protectedBranch: s.protectedBranch || 'master',
   };
@@ -2296,12 +2737,14 @@ export interface EscalationAiConfigInput {
   aiProvider?: 'inherit' | 'none' | 'gemini' | 'groq' | 'anthropic';
   aiModel?: string;
   aiApiKey?: string;
+  activeAiKeyId?: string;
 }
 
 export function hasAiConfigUpdates(aiConfig?: EscalationAiConfigInput | null): boolean {
   if (!aiConfig) return false;
   return Boolean(
-    (aiConfig.aiProvider && aiConfig.aiProvider.trim()) ||
+    (aiConfig.activeAiKeyId !== undefined && aiConfig.activeAiKeyId.trim()) ||
+      (aiConfig.aiProvider && aiConfig.aiProvider.trim()) ||
       (aiConfig.aiModel !== undefined && aiConfig.aiModel.trim()) ||
       (aiConfig.aiApiKey && aiConfig.aiApiKey.trim())
   );
@@ -2314,9 +2757,13 @@ export async function applyProjectAiOverride(
 ): Promise<DbProjectRecord | null> {
   if (!projectId || !hasAiConfigUpdates(aiConfig)) return null;
   const patch: Partial<ProjectIntegrationConfig> = {};
+  const hasNewKey = Boolean(aiConfig!.aiApiKey && aiConfig!.aiApiKey.trim());
+  if (!hasNewKey && aiConfig!.activeAiKeyId !== undefined && aiConfig!.activeAiKeyId.trim()) {
+    patch.activeAiKeyId = aiConfig!.activeAiKeyId.trim();
+  }
   if (aiConfig!.aiProvider) patch.aiProvider = aiConfig!.aiProvider;
   if (aiConfig!.aiModel !== undefined) patch.aiModel = aiConfig!.aiModel.trim();
-  if (aiConfig!.aiApiKey && aiConfig!.aiApiKey.trim()) patch.aiApiKey = aiConfig!.aiApiKey.trim();
+  if (hasNewKey) patch.aiApiKey = aiConfig!.aiApiKey!.trim();
   return updateProjectIntegration(tenantId, projectId, patch);
 }
 

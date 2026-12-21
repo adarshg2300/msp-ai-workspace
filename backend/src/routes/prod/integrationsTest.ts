@@ -18,6 +18,7 @@ interface IntegrationTestBody {
   jiraEmail?: string;
   jiraApiToken?: string;
   jiraProjectKey?: string;
+  aiKeyId?: string;
   aiProvider?: AiProviderKind | 'inherit';
   aiModel?: string;
   aiApiKey?: string;
@@ -79,6 +80,7 @@ export async function POST(request: Request): Promise<Response> {
     projectSecrets?.githubToken,
     projectSecrets?.jiraApiToken,
     projectSecrets?.aiApiKey,
+    ...(projectSecrets?.aiApiKeys?.map((k) => k.apiKey) ?? []),
   ];
 
   try {
@@ -137,11 +139,23 @@ export async function POST(request: Request): Promise<Response> {
       });
     }
 
-    const aiProvider = (body.aiProvider || projectSecrets?.aiProvider || 'inherit') as
-      | AiProviderKind
-      | 'inherit';
-    const aiModel = (body.aiModel ?? projectSecrets?.aiModel ?? '').trim() || undefined;
-    const aiApiKey = cleanSecretInput(body.aiApiKey) || projectSecrets?.aiApiKey || undefined;
+    const matchedKeyEntry = body.aiKeyId?.trim()
+      ? projectSecrets?.aiApiKeys?.find((k) => k.id === body.aiKeyId!.trim())
+      : undefined;
+
+    const aiProvider = (
+      body.aiProvider ||
+      matchedKeyEntry?.provider ||
+      projectSecrets?.aiProvider ||
+      'inherit'
+    ) as AiProviderKind | 'inherit';
+    const aiModel =
+      (body.aiModel ?? matchedKeyEntry?.model ?? projectSecrets?.aiModel ?? '').trim() || undefined;
+    const aiApiKey =
+      cleanSecretInput(body.aiApiKey) ||
+      matchedKeyEntry?.apiKey ||
+      (!body.aiKeyId ? projectSecrets?.aiApiKey : undefined) ||
+      undefined;
 
     const res = await verifyAiCredentials({
       provider: aiProvider,

@@ -630,4 +630,241 @@ describe('AES-256-GCM Secret Vault, Per-Project Dynamic Credentials & Security C
       )
     ).toBe(true);
   });
+
+  it('supports multiple encrypted LLM API keys per project, instant active-key switching, per-key verify, and auto-fallback', async () => {
+    const geminiKey = 'AIzaSyMultiKeyGeminiPrimary11111';
+    const groqKey = 'gsk_MultiKeyGroqBackup22222222222';
+    const claudeKey = 'sk-ant-MultiKeyClaudePro33333333';
+
+    // 1. Create project with 3 distinct LLM API keys
+    const createRes = await postProdProject(
+      new Request('http://localhost:3000/api/prod/projects', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectKey: 'MULTI',
+          name: 'Multi-LLM Workspace',
+          repoFullName: 'acme-org/multi-llm',
+          integrationConfig: {
+            githubRepo: 'acme-org/multi-llm',
+            aiApiKeys: [
+              {
+                id: 'key-gem',
+                label: 'Gemini Primary',
+                provider: 'gemini',
+                model: 'gemini-3.5-flash',
+                apiKey: geminiKey,
+              },
+              {
+                id: 'key-groq',
+                label: 'Groq Backup',
+                provider: 'groq',
+                model: 'llama-3.3-70b-versatile',
+                apiKey: groqKey,
+              },
+              {
+                id: 'key-claude',
+                label: 'Claude Pro',
+                provider: 'anthropic',
+                model: 'claude-sonnet-4-6',
+                apiKey: claudeKey,
+              },
+            ],
+            activeAiKeyId: 'key-gem',
+            aiAutoFallback: true,
+          },
+        }),
+      })
+    );
+    expect(createRes.status).toBe(201);
+    const createdJson = await createRes.json();
+    const project = createdJson.data.project;
+
+    // Raw keys must NEVER leak in HTTP response
+    const serialized = JSON.stringify(project);
+    expect(serialized).not.toContain(geminiKey);
+    expect(serialized).not.toContain(groqKey);
+    expect(serialized).not.toContain(claudeKey);
+
+    expect(project.integrationConfig.activeAiKeyId).toBe('key-gem');
+    expect(project.integrationConfig.aiProvider).toBe('gemini');
+    expect(project.integrationConfig.aiModel).toBe('gemini-3.5-flash');
+    expect(project.integrationConfig.hasAiApiKey).toBe(true);
+    expect(project.integrationConfig.aiAutoFallback).toBe(true);
+    expect(project.integrationConfig.aiApiKeys).toHaveLength(3);
+    expect(project.integrationConfig.aiApiKeys.every((k: { hasApiKey?: boolean }) => k.hasApiKey)).toBe(true);
+
+    // 2. Instant 1-click switch to Groq Backup via PATCH { activeAiKeyId }
+    const switchGroqRes = await patchProdProject(
+      new Request(`http://localhost:3000/api/prod/projects/${project.id}`, {
+        method: 'PATCH',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          integrationConfig: { activeAiKeyId: 'key-groq' },
+        }),
+      }),
+      { params: { id: project.id } }
+    );
+    expect(switchGroqRes.status).toBe(200);
+    const switchedGroq = (await switchGroqRes.json()).data.project;
+    expect(switchedGroq.integrationConfig.activeAiKeyId).toBe('key-groq');
+    expect(switchedGroq.integrationConfig.aiProvider).toBe('groq');
+    expect(switchedGroq.integrationConfig.aiModel).toBe('llama-3.3-70b-versatile');
+    expect(switchedGroq.integrationConfig.aiApiKeys).toHaveLength(3);
+
+    // 3. Switch temporarily to Global Env -> preserves all 3 saved keys
+    const switchEnvRes = await patchProdProject(
+      new Request(`http://localhost:3000/api/prod/projects/${project.id}`, {
+        method: 'PATCH',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          integrationConfig: { activeAiKeyId: '', aiProvider: 'inherit' },
+        }),
+      }),
+      { params: { id: project.id } }
+    );
+    expect(switchEnvRes.status).toBe(200);
+    const switchedEnv = (await switchEnvRes.json()).data.project;
+    expect(switchedEnv.integrationConfig.activeAiKeyId).toBeUndefined();
+    expect(switchedEnv.integrationConfig.aiProvider).toBe('inherit');
+    expect(switchedEnv.integrationConfig.aiApiKeys).toHaveLength(3);
+
+    // 4. Switch back to Gemini Primary & edit label without re-entering keys (preserves secrets!)
+    const editMetaRes = await patchProdProject(
+      new Request(`http://localhost:3000/api/prod/projects/${project.id}`, {
+        method: 'PATCH',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          integrationConfig: {
+            aiApiKeys: [
+              { id: 'key-gem', label: 'Gemini Renamed', provider: 'gemini', model: 'gemini-3.5-flash' },
+              { id: 'key-groq', label: 'Groq Backup', provider: 'groq', model: 'llama-3.3-70b-versatile' },
+              { id: 'key-claude', label: 'Claude Pro', provider: 'anthropic', model: 'claude-sonnet-4-6' },
+            ],
+            activeAiKeyId: 'key-gem',
+          },
+        }),
+      }),
+      { params: { id: project.id } }
+    );
+    expect(editMetaRes.status).toBe(200);
+    const editedProj = (await editMetaRes.json()).data.project;
+    expect(editedProj.integrationConfig.aiApiKeys[0].label).toBe('Gemini Renamed');
+    expect(editedProj.integrationConfig.aiApiKeys[0].hasApiKey).toBe(true);
+    expect(editedProj.integrationConfig.aiApiKeys[1].hasApiKey).toBe(true);
+    expect(editedProj.integrationConfig.aiApiKeys[2].hasApiKey).toBe(true);
+
+    // 5. Verify individual saved key via /api/prod/integrations/test using aiKeyId
+    const seenHeaders: Array<{ url: string; auth?: string; xApiKey?: string; xGoog?: string }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const h = new Headers(init?.headers);
+      seenHeaders.push({
+        url,
+        auth: h.get('authorization') || undefined,
+        xApiKey: h.get('x-api-key') || undefined,
+        xGoog: h.get('x-goog-api-key') || undefined,
+      });
+
+      if (url.includes('api.anthropic.com')) {
+        return new Response(
+          JSON.stringify({
+            content: [{ type: 'text', text: 'OK' }],
+            usage: { input_tokens: 5, output_tokens: 2 },
+            stop_reason: 'end_turn',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.includes('generativelanguage.googleapis.com')) {
+        // Simulate Gemini quota exceeded (429) to test auto-fallback!
+        return new Response(`Quota exceeded for key ${geminiKey}`, { status: 429 });
+      }
+
+      if (url.includes('api.groq.com')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Fallback Groq A1 spec succeeded',
+                    acceptance_criteria: ['AC1'],
+                    affected_modules: ['src/app.ts'],
+                    risk_level: 'low',
+                    needs_clarification: false,
+                    clarification_questions: [],
+                  }),
+                },
+                finish_reason: 'stop',
+              },
+            ],
+            usage: { prompt_tokens: 20, completion_tokens: 30 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response('{}', { status: 200 });
+    });
+
+    const verifyClaudeRes = await postProdIntegrationsTest(
+      new Request('http://localhost:3000/api/prod/integrations/test', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          kind: 'ai',
+          projectId: project.id,
+          aiKeyId: 'key-claude',
+        }),
+      })
+    );
+    expect(verifyClaudeRes.status).toBe(200);
+    const verifyClaudeJson = await verifyClaudeRes.json();
+    expect(verifyClaudeJson.data.ok).toBe(true);
+    expect(
+      seenHeaders.some(
+        (c) => c.url.includes('api.anthropic.com') && c.xApiKey === claudeKey
+      )
+    ).toBe(true);
+
+    // 6. Auto-fallback: Active key is Gemini (returns 429) -> automatically falls back to Groq Backup and succeeds!
+    const tktRes = await postProdTicket(
+      new Request('http://localhost:3000/api/prod/tickets', {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({
+          projectKey: 'MULTI',
+          title: 'Verify multi-key auto-fallback on quota error',
+          description: 'When Gemini hits 429, Groq Backup should automatically handle A1.',
+        }),
+      })
+    );
+    const ticket = (await tktRes.json()).data.ticket;
+
+    await postProdStep(
+      new Request(`http://localhost:3000/api/prod/tickets/${ticket.id}/step`, {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({}),
+      }),
+      { params: { id: ticket.id } }
+    );
+
+    seenHeaders.length = 0;
+    const stepRes = await postProdStep(
+      new Request(`http://localhost:3000/api/prod/tickets/${ticket.id}/step`, {
+        method: 'POST',
+        headers: SAME_ORIGIN_HEADERS,
+        body: JSON.stringify({}),
+      }),
+      { params: { id: ticket.id } }
+    );
+    expect(stepRes.status).toBe(200);
+    const stepJson = await stepRes.json();
+    expect(stepJson.data.ticket.state).toBe('READY_FOR_DEV');
+    expect(seenHeaders.some((c) => c.xGoog === geminiKey)).toBe(true);
+    expect(seenHeaders.some((c) => c.auth === `Bearer ${groqKey}`)).toBe(true);
+  });
 });

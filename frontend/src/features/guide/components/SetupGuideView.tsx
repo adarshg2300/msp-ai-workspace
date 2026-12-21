@@ -508,7 +508,7 @@ export function SetupGuideView() {
         <AccordionStep
           stepNumber={1}
           title="Add Your Project(s) — Multiple Projects Supported"
-          subtitle="Har project ka apna alag GitHub repo, Jira key, diff budget, aur isolated webhooks"
+          subtitle="Each project has its own GitHub repo, Jira key, diff budget, and isolated webhooks"
           badge={tenantProjects.length > 0 ? `${tenantProjects.length} Project(s)` : 'Start Here'}
           badgeTone={tenantProjects.length > 0 ? 'green' : 'blue'}
           icon={FolderGit2}
@@ -517,7 +517,7 @@ export function SetupGuideView() {
         >
           <div className="space-y-3 text-xs text-ink-700">
             <p>
-              <strong>Projects</strong> page se tum jitne chaho utne alag-alag client ya personal projects add kar sakte ho — sab seedha tumhare <strong>PostgreSQL database</strong> me save hote hain.
+              From the <strong>Projects</strong> page, you can add as many separate client or personal projects as you want — all saved directly to your <strong>PostgreSQL database</strong>.
             </p>
             <ol className="list-decimal space-y-1.5 pl-5">
               <li>
@@ -525,19 +525,19 @@ export function SetupGuideView() {
                 <Link href="/projects" className="font-bold text-blue-700 underline">
                   Projects &amp; Repositories (/projects)
                 </Link>{' '}
-                aur <strong>Add Project</strong> button dabao.
+                and click the <strong>Add Project</strong> button.
               </li>
               <li>
-                <strong>Project Name</strong> (e.g. <code>Payments API</code>) aur unique <strong>Project / Jira Key</strong> (e.g. <code>PAY</code> ya <code>KAN</code>) daalo.
+                Enter a <strong>Project Name</strong> (e.g., <code>Payments API</code>) and a unique <strong>Project / Jira Key</strong> (e.g., <code>PAY</code> or <code>KAN</code>).
               </li>
               <li>
-                <strong>GitHub Repository</strong> me exact <code>owner/repo</code> daalo (e.g. <code>your-org/payments-api</code>).
+                Enter the exact <code>owner/repo</code> in <strong>GitHub Repository</strong> (e.g., <code>your-org/payments-api</code>).
               </li>
               <li>
-                <strong>Per-Project Keys &amp; Secrets (AES-256-GCM Encrypted):</strong> Har project ke liye apna alag <strong>GitHub Access Token (PAT)</strong>, <strong>Jira Site URL / Email / API Token</strong>, <strong>AI Provider Key</strong> (Gemini/Groq/Claude), aur <strong>Random Webhook Secret</strong> (<em>Generate Random</em> dabao ya blank chhod ke auto-generate hone do) setup kar sakte ho. Live verify karne ke liye <em>Verify</em> button use karo.
+                <strong>Per-Project Keys &amp; Secrets (AES-256-GCM Encrypted):</strong> For each project, you can configure a dedicated <strong>GitHub Access Token (PAT)</strong>, <strong>Jira Site URL / Email / API Token</strong>, <strong>AI Provider Key</strong> (Gemini/Groq/Claude), and <strong>Random Webhook Secret</strong> (click <em>Generate Random</em> or leave blank to auto-generate). Use the <em>Verify</em> button to test credentials live.
               </li>
               <li>
-                <strong>Save Project</strong> click karte hi us project ke liye <strong>unique GitHub &amp; Jira Webhook URLs</strong> automatically ready ho jaate hain!
+                As soon as you click <strong>Save Project</strong>, <strong>unique GitHub &amp; Jira Webhook URLs</strong> are automatically generated for that project!
               </li>
             </ol>
 
@@ -547,7 +547,7 @@ export function SetupGuideView() {
                 <div>
                   <div className="font-bold text-ink-900">Quick Project Bootstrap</div>
                   <div className="text-[11px] text-ink-500">
-                    Ya seedha /projects page se full PostgreSQL form use karo.
+                    Or use the full PostgreSQL form directly on the /projects page.
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -590,8 +590,8 @@ export function SetupGuideView() {
         {/* STEP 2: AI Engine (Free Tier First) */}
         <AccordionStep
           stepNumber={2}
-          title="Connect AI Model Engine (₹0 Free Tier — Gemini / Groq / Claude)"
-          subtitle="A1–A5 agents ko zero-cost free tier ya strict budget hard-stop ke saath connect karo"
+          title="Connect AI Model Engine ($0 Free Tier — Gemini / Groq / Claude)"
+          subtitle="Connect A1–A5 agents using a zero-cost free tier or a strict budget hard-stop"
           badge={cfg.claudeKeyConfigured ? 'Connected' : 'Required'}
           badgeTone={cfg.claudeKeyConfigured ? 'green' : 'amber'}
           icon={Bot}
@@ -601,7 +601,7 @@ export function SetupGuideView() {
           <div className="space-y-3 text-xs text-ink-700">
             <div className="grid gap-3 md:grid-cols-3">
               <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-3">
-                <div className="font-bold text-emerald-900">Option A: Google Gemini (₹0 Free)</div>
+                <div className="font-bold text-emerald-900">Option A: Google Gemini ($0 Free)</div>
                 <p className="mt-1 text-[11px] text-ink-600">
                   No credit card required. Best for free production &amp; testing.
                 </p>
@@ -620,7 +620,7 @@ export function SetupGuideView() {
               </div>
 
               <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
-                <div className="font-bold text-ink-900">Option B: Groq Cloud (₹0 Free)</div>
+                <div className="font-bold text-ink-900">Option B: Groq Cloud ($0 Free)</div>
                 <p className="mt-1 text-[11px] text-ink-600">
                   Ultra-fast free Llama 3.3 70B inference.
                 </p>
@@ -688,7 +688,7 @@ export function SetupGuideView() {
           stepNumber={3}
           title="Connect PostgreSQL 16 Database (Neon Free Cloud or Local Docker)"
           subtitle="15 production tables with JSONB contracts, multi-tenant isolation, and develop-only DB guardrails"
-          badge="₹0 Free Tier"
+          badge="$0 Free Tier"
           badgeTone="green"
           icon={Database}
           open={expanded.step3}
@@ -732,7 +732,7 @@ export function SetupGuideView() {
         <AccordionStep
           stepNumber={4}
           title={`Per-Project GitHub Setup, Branch Protection & Webhook (${effectiveProjectKey})`}
-          subtitle="Har project ki alag repo pe develop branch, master protection, aur project-scoped webhook lagao"
+          subtitle="Configure a develop branch, master branch protection, and a project-scoped webhook on each project's repository"
           badge={cfg.githubAppsInstalled ? 'Connected' : 'Configure'}
           badgeTone={cfg.githubAppsInstalled ? 'green' : 'amber'}
           icon={GitBranch}
@@ -742,7 +742,7 @@ export function SetupGuideView() {
           <div className="space-y-3 text-xs text-ink-700">
             <ol className="list-decimal space-y-1.5 pl-5">
               <li>
-                <strong>Create <code>develop</code> branch:</strong> Apni project repo me <code>main</code>/<code>master</code> se <code>develop</code> branch create karo. AI agents sirf <code>develop</code> ko target karenge.
+                <strong>Create <code>develop</code> branch:</strong> Create a <code>develop</code> branch from <code>main</code>/<code>master</code> in your project repository. AI agents will only target <code>develop</code>.
               </li>
               <li>
                 <strong>Protect <code>main</code> / <code>master</code>:</strong> Repo → <strong>Settings → Rules → Rulesets → New branch ruleset</strong> → target <code>main</code> &amp; <code>master</code> → Enable <em>Require a pull request before merging</em> + <em>Block force pushes</em>.
@@ -815,7 +815,7 @@ export function SetupGuideView() {
         <AccordionStep
           stepNumber={5}
           title={`Per-Project Jira Cloud Setup & Webhook (${effectiveProjectKey})`}
-          subtitle="Alag-alag Jira projects ke tickets ko seedha unke dedicated MSP project me auto-sync karo"
+          subtitle="Auto-sync tickets from separate Jira projects directly into their dedicated MSP projects"
           badge={cfg.jiraWebhookConfigured ? 'Connected' : 'Configure'}
           badgeTone={cfg.jiraWebhookConfigured ? 'green' : 'amber'}
           icon={Webhook}
@@ -839,7 +839,7 @@ export function SetupGuideView() {
               <li>
                 <strong>Create Dedicated Webhook for Project <code>{effectiveProjectKey}</code>:</strong> Jira → <strong>Settings (⚙️) → System → WebHooks → Create a WebHook</strong>:
                 <ul className="mt-1.5 list-disc space-y-1 pl-5 text-[11px]">
-                  <li>JQL Filter: <code>project = {effectiveProjectKey}</code> *(taaki sirf is project ke issues yaha aayein!)*</li>
+                  <li>JQL Filter: <code>project = {effectiveProjectKey}</code> <em>(so only issues from this project are synced here)</em></li>
                   <li>Issue events: <strong>created</strong>, <strong>updated</strong> · Comment events: <strong>created</strong></li>
                 </ul>
               </li>
@@ -891,8 +891,8 @@ export function SetupGuideView() {
         <AccordionStep
           stepNumber={6}
           title="Deploy Free 24×7 (Render.com Cloud / Local Docker / Kubernetes)"
-          subtitle="₹0 hosting, auto-deploy on git push, and zero idle compute waste"
-          badge="₹0 / Month"
+          subtitle="$0 hosting, auto-deploy on git push, and zero idle compute waste"
+          badge="$0 / Month"
           badgeTone="green"
           icon={Cloud}
           open={expanded.step6}

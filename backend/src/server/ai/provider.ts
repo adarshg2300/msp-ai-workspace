@@ -1,7 +1,15 @@
-import type { AgentId, RiskLevel } from '@/domain/models/types';
+import type { AgentId, AiProviderChoice, RiskLevel } from '@/domain/models/types';
 import { redactSecretsInText } from '@/server/security/secretVault';
 
 export type AiProviderKind = 'none' | 'gemini' | 'groq' | 'anthropic';
+
+export interface AiFallbackCandidate {
+  id?: string;
+  label?: string;
+  provider: AiProviderChoice;
+  model?: string;
+  apiKey: string;
+}
 
 export interface AiCompletionRequest {
   agentId: AgentId;
@@ -13,6 +21,8 @@ export interface AiCompletionRequest {
   providerOverride?: AiProviderKind | 'inherit';
   modelOverride?: string;
   apiKeyOverride?: string;
+  /** Optional ordered fallback LLM keys tried automatically if primary key fails */
+  fallbackCandidates?: AiFallbackCandidate[];
 }
 
 export interface AiCompletionResponse {
@@ -23,6 +33,8 @@ export interface AiCompletionResponse {
   outputTokens: number;
   estimatedCostUsd: number;
   finishReason?: string;
+  /** Label of the fallback LLM key if a fallback key handled the request */
+  usedKeyLabel?: string;
 }
 
 export function getActiveAiProvider(override?: AiProviderKind | 'inherit'): AiProviderKind {
@@ -141,8 +153,8 @@ async function callGroqChatCompletion(params: {
   };
 }
 
-export async function runCostOptimizedCompletion(
-  req: AiCompletionRequest
+async function runSingleProviderCompletion(
+  req: Omit<AiCompletionRequest, 'fallbackCandidates'>
 ): Promise<AiCompletionResponse> {
   const provider = getActiveAiProvider(req.providerOverride);
   const model = selectOptimizedModel(provider, req.agentId, req.risk, req.modelOverride);
@@ -342,6 +354,62 @@ export async function runCostOptimizedCompletion(
     estimatedCostUsd,
     finishReason: json.stop_reason,
   };
+}
+
+export async function runCostOptimizedCompletion(
+  req: AiCompletionRequest
+): Promise<AiCompletionResponse> {
+  const { fallbackCandidates, ...primaryReq } = req;
+  try {
+    return await runSingleProviderCompletion(primaryReq);
+  } catch (primaryErr) {
+    const candidates = (fallbackCandidates ?? []).filter(
+      (c) => c && typeof c.apiKey === 'string' && c.apiKey.trim().length > 0
+    );
+    if (candidates.length === 0) {
+      throw primaryErr;
+    }
+
+    const allSecrets = [
+      req.apiKeyOverride,
+      ...candidates.map((c) => c.apiKey),
+    ];
+    const errors: string[] = [
+      redactSecretsInText(
+        primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
+        allSecrets
+      ),
+    ];
+
+    for (const candidate of candidates) {
+      try {
+        const res = await runSingleProviderCompletion({
+          ...primaryReq,
+          providerOverride: candidate.provider,
+          modelOverride: candidate.model?.trim() || undefined,
+          apiKeyOverride: candidate.apiKey.trim(),
+        });
+        return {
+          ...res,
+          usedKeyLabel: candidate.label || `${candidate.provider.toUpperCase()} fallback`,
+        };
+      } catch (fbErr) {
+        errors.push(
+          `${candidate.label || candidate.provider}: ${redactSecretsInText(
+            fbErr instanceof Error ? fbErr.message : String(fbErr),
+            allSecrets
+          )}`
+        );
+      }
+    }
+
+    throw new Error(
+      redactSecretsInText(
+        `All configured LLM API keys failed (${errors.length} tried). Primary: ${errors[0]} | Fallbacks: ${errors.slice(1).join('; ')}`,
+        allSecrets
+      )
+    );
+  }
 }
 
 /**

@@ -130,6 +130,25 @@ export interface Repository {
   }>;
 }
 
+export type AiProviderChoice = 'gemini' | 'groq' | 'anthropic';
+
+export interface ProjectAiKeyProfile {
+  /** Stable unique ID (e.g. "llm-1a2b3c4d") */
+  id: string;
+  /** User-friendly label (e.g. "Gemini Primary", "Groq Backup", "Claude Pro") */
+  label: string;
+  /** LLM provider for this key */
+  provider: AiProviderChoice;
+  /** Optional custom model slug for this key/profile */
+  model?: string;
+  /** Write-only on create/update; NEVER returned raw in read/list/status responses */
+  apiKey?: string;
+  /** Read-only indicator that an encrypted key is stored */
+  hasApiKey?: boolean;
+  /** Read-only masked suffix (e.g. "••••4k9z") */
+  apiKeyMask?: string;
+}
+
 export interface ProjectIntegrationConfig {
   githubRepo: string;
   /** Write-only / on-demand reveal; never returned raw in read/status list responses */
@@ -164,6 +183,13 @@ export interface ProjectIntegrationConfig {
   hasAiApiKey?: boolean;
   aiApiKeyMask?: string;
   clearAiApiKey?: boolean;
+
+  /** Multiple per-project LLM API keys/profiles (write-only apiKey, AES-256-GCM encrypted at rest) */
+  aiApiKeys?: ProjectAiKeyProfile[];
+  /** ID of the currently active LLM key profile from aiApiKeys (empty = inherit/legacy mode) */
+  activeAiKeyId?: string;
+  /** When true, automatically fall back to remaining saved LLM keys if active key fails */
+  aiAutoFallback?: boolean;
 
   /** Selected working/target branch where AI creates feature branches from and opens/merges PRs into (default: 'develop'). */
   workingBranch?: string;
