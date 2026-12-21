@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
@@ -10,10 +10,10 @@ import {
   Building2,
   CheckSquare,
   FolderGit2,
-  GitBranch,
   HelpCircle,
   LayoutDashboard,
   ListTodo,
+  LogOut,
   Menu,
   Plus,
   RefreshCw,
@@ -25,6 +25,14 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { cn } from '@/lib/utils/format';
+import {
+  AppinventivFooter,
+  AppinventivIcon,
+  AppinventivLogo,
+  clearStoredAuthUser,
+  getStoredAuthUser,
+  type WorkspaceAuthUser,
+} from '@/components/shared/AppinventivBrand';
 import { ErrorBoundary } from '@/components/shared/ErrorBoundary';
 import { HowItWorksModal } from '@/components/shared/HowItWorksModal';
 import { EventLevelBadge } from '@/components/shared/StatusBadges';
@@ -51,6 +59,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [howItWorksOpen, setHowItWorksOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [authUser, setAuthUser] = useState<WorkspaceAuthUser | null>(null);
+
+  useEffect(() => {
+    setAuthUser(getStoredAuthUser());
+  }, [pathname]);
+
+  const handleSignOut = () => {
+    clearStoredAuthUser();
+    setAuthUser(null);
+    router.push('/login');
+  };
 
   const pendingApprovalsCount = tenantApprovals.filter((a) => a.status === 'Pending').length;
   const activeWorkflowsCount = tenantTickets.filter(
@@ -113,6 +132,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-neutral-900">
+      {/* Appinventiv Signature Top Accent Strip */}
+      <div className="h-[3px] w-full bg-gradient-to-r from-[#07162E] via-[#0092FF] to-[#38BDF8]" />
+
       {/* Subtle, Honest Mode Context Bar */}
       <div
         data-testid="demo-mode-banner"
@@ -127,13 +149,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       >
         <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
+            <span className="hidden items-center gap-1.5 rounded-full border border-[#0092FF]/20 bg-[#EFF8FF] px-2 py-0.5 text-[10px] font-bold tracking-wide text-[#0077DB] sm:inline-flex">
+              <AppinventivIcon size={14} className="rounded p-0 ring-0 shadow-none" />
+              APPINVENTIV
+            </span>
             <span
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide',
                 isProd
                   ? prodLive.database.connected || prodStepsDone >= 4
                     ? 'bg-emerald-600 text-white'
-                    : 'bg-blue-600 text-white'
+                    : 'bg-[#0092FF] text-white'
                   : 'bg-neutral-100 text-neutral-800 border border-neutral-200'
               )}
             >
@@ -205,20 +231,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Main Application Container */}
       <div className="mx-auto flex max-w-[1480px]">
         {/* Crisp Left Sidebar */}
-        <aside className="hidden w-60 shrink-0 flex-col border-r border-neutral-200/80 bg-white lg:flex">
-          <div className="flex h-16 items-center gap-2.5 border-b border-neutral-100 px-5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-neutral-900 text-white">
-              <GitBranch className="h-4 w-4" />
+        <aside className="hidden w-64 shrink-0 flex-col border-r border-neutral-200/80 bg-white lg:flex">
+          <Link
+            href="/dashboard"
+            data-testid="sidebar-brand-logo"
+            className="group flex flex-col items-start justify-center gap-1 border-b border-neutral-100 px-5 py-4 transition hover:bg-[#F7FBFF]"
+          >
+            <AppinventivLogo variant="dark" height={26} />
+            <div className="mt-1 flex items-center gap-1.5">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#0092FF]" />
+              <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-neutral-500 group-hover:text-[#0077DB]">
+                MSP AI WORKSPACE
+              </span>
             </div>
-            <div className="min-w-0">
-              <div className="truncate text-[13px] font-bold tracking-tight text-neutral-900">
-                MSP Delivery
-              </div>
-              <div className="truncate text-[11px] text-neutral-500">
-                Multi-Agent Pipeline
-              </div>
-            </div>
-          </div>
+          </Link>
 
           <nav aria-label="Primary Navigation" className="flex-1 space-y-0.5 p-3">
             {navItems.map((item) => {
@@ -232,12 +258,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   className={cn(
                     'flex items-center justify-between rounded-lg px-3 py-2 text-[13px] font-medium transition-colors',
                     isActive
-                      ? 'bg-neutral-900 text-white'
-                      : 'text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900'
+                      ? 'bg-[#07162E] text-white shadow-sm'
+                      : 'text-neutral-600 hover:bg-[#EFF8FF]/70 hover:text-[#07162E]'
                   )}
                 >
                   <span className="flex items-center gap-2.5 truncate">
-                    <Icon className={cn('h-4 w-4 shrink-0', isActive ? 'text-white' : 'text-neutral-400')} />
+                    <Icon
+                      className={cn(
+                        'h-4 w-4 shrink-0',
+                        isActive ? 'text-[#38BDF8]' : 'text-neutral-400'
+                      )}
+                    />
                     <span className="truncate">{item.label}</span>
                   </span>
                   {item.badge !== undefined && (
@@ -245,7 +276,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       className={cn(
                         'rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold',
                         isActive
-                          ? 'bg-white/15 text-white'
+                          ? 'bg-[#0092FF]/25 text-[#BFE2FE]'
                           : item.highlightBadge
                           ? 'bg-amber-100 text-amber-800'
                           : 'bg-neutral-100 text-neutral-600'
@@ -260,9 +291,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </nav>
 
           {/* Subtle Branch Guardrail Footnote */}
-          <div className="m-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-[11px] text-neutral-600">
-            <div className="flex items-center gap-1.5 font-semibold text-neutral-900">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+          <div className="mx-3 mb-2 rounded-xl border border-[#0092FF]/15 bg-[#F5FAFF] p-3 text-[11px] text-neutral-600">
+            <div className="flex items-center gap-1.5 font-semibold text-[#07162E]">
+              <ShieldCheck className="h-3.5 w-3.5 text-[#0092FF]" />
               Branch Rule Active
             </div>
             <p className="mt-1 leading-relaxed">
@@ -270,15 +301,46 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <code className="font-mono font-semibold text-rose-700">master</code> is always human-approved.
             </p>
           </div>
+
+          {/* Signed-in Appinventiv Account Footer */}
+          <div className="border-t border-neutral-100 p-3">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-neutral-200/80 bg-neutral-50/70 px-2.5 py-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <AppinventivIcon size={28} className="rounded-lg p-1" />
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] font-bold text-neutral-900">
+                    {authUser?.name || 'Appinventiv Team'}
+                  </div>
+                  <div className="truncate text-[10px] text-neutral-500">
+                    {authUser?.email || 'engineering@appinventiv.com'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                title="Switch Account / Sign Out"
+                aria-label="Sign out"
+                className="rounded-lg p-1.5 text-neutral-400 transition hover:bg-white hover:text-[#0077DB]"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
         </aside>
 
         {/* Mobile Drawer */}
         {mobileMenuOpen && (
           <div className="fixed inset-0 z-50 flex lg:hidden">
             <div className="fixed inset-0 bg-neutral-900/40" onClick={() => setMobileMenuOpen(false)} />
-            <aside className="relative z-10 flex w-64 max-w-[85vw] flex-col bg-white shadow-xl">
-              <div className="flex h-14 items-center justify-between border-b border-neutral-200 px-4">
-                <span className="text-sm font-bold text-neutral-900">MSP Delivery</span>
+            <aside className="relative z-10 flex w-72 max-w-[85vw] flex-col bg-white shadow-xl">
+              <div className="flex h-16 items-center justify-between border-b border-neutral-200 px-4">
+                <div className="flex flex-col">
+                  <AppinventivLogo variant="dark" height={22} />
+                  <span className="mt-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-[#0077DB]">
+                    MSP AI WORKSPACE
+                  </span>
+                </div>
                 <button
                   type="button"
                   onClick={() => setMobileMenuOpen(false)}
@@ -300,17 +362,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       onClick={() => setMobileMenuOpen(false)}
                       className={cn(
                         'flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium',
-                        isActive ? 'bg-neutral-900 text-white' : 'text-neutral-600 hover:bg-neutral-100'
+                        isActive ? 'bg-[#07162E] text-white' : 'text-neutral-600 hover:bg-[#EFF8FF]'
                       )}
                     >
                       <span className="flex items-center gap-2.5">
-                        <Icon className="h-4 w-4" />
+                        <Icon className={cn('h-4 w-4', isActive ? 'text-[#38BDF8]' : 'text-neutral-400')} />
                         {item.label}
                       </span>
                     </Link>
                   );
                 })}
               </nav>
+              <div className="border-t border-neutral-100 p-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    handleSignOut();
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs font-semibold text-neutral-700 hover:bg-[#EFF8FF] hover:text-[#07162E]"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Switch Account / Sign Out</span>
+                </button>
+              </div>
             </aside>
           </div>
         )}
@@ -329,11 +404,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <Menu className="h-4 w-4" />
               </button>
 
+              <Link href="/dashboard" className="flex items-center gap-2 lg:hidden">
+                <AppinventivIcon size={30} className="rounded-lg p-1" />
+                <span className="text-xs font-extrabold tracking-tight text-[#07162E]">
+                  Appinventiv
+                </span>
+              </Link>
+
               {/* Client Selector (Demo) vs Clean Organization Label (Prod) */}
               {isProd ? (
-                <div className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs font-semibold text-blue-950">
-                  <Building2 className="h-3.5 w-3.5 text-blue-600" />
-                  <span>{state.prodConfig.githubOrg || 'Production Workspace'}</span>
+                <div className="inline-flex items-center gap-2 rounded-lg border border-[#0092FF]/25 bg-[#EFF8FF] px-3 py-1.5 text-xs font-semibold text-[#07162E]">
+                  <Building2 className="h-3.5 w-3.5 text-[#0092FF]" />
+                  <span>{state.prodConfig.githubOrg || 'Appinventiv Production Workspace'}</span>
                 </div>
               ) : (
                 <div className="flex items-center gap-1.5">
@@ -358,7 +440,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
               {/* Prominent Demo | Prod Mode Toggle */}
               <div
                 role="group"
@@ -385,7 +467,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   className={cn(
                     'inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition-all',
                     isProd
-                      ? 'bg-blue-600 text-white shadow-sm'
+                      ? 'bg-[#0092FF] text-white shadow-sm'
                       : 'text-neutral-500 hover:text-neutral-800'
                   )}
                 >
@@ -404,10 +486,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 href="/tasks/new"
                 data-testid="header-create-task-btn"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-neutral-800"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#07162E] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#0077DB]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>New Task</span>
+              </Link>
+
+              <Link
+                href="/login"
+                title="Appinventiv Sign In / Switch Workspace Account"
+                className="hidden items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-neutral-700 transition hover:border-[#0092FF]/40 hover:bg-[#EFF8FF] hover:text-[#07162E] sm:inline-flex"
+              >
+                <AppinventivIcon size={18} className="rounded p-0.5 ring-neutral-200" />
+                <span>{authUser ? authUser.role : 'Sign In'}</span>
               </Link>
             </div>
           </header>
@@ -416,6 +507,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8">
             <ErrorBoundary>{children}</ErrorBoundary>
           </main>
+
+          {/* Global Appinventiv Enterprise Footer */}
+          <AppinventivFooter />
         </div>
       </div>
 

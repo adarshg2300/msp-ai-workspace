@@ -4,18 +4,26 @@ import { Providers } from './providers';
 
 export const metadata: Metadata = {
   title: {
-    default: 'MSP AI WORKSPACE — Multi-Agent Software Delivery',
+    default: 'Appinventiv · MSP AI WORKSPACE — Multi-Agent Software Delivery',
     template: '%s | MSP AI WORKSPACE',
   },
   description:
-    'From Development Ticket to Verified Code — Automatically. Five independent AI agents controlled by a deterministic orchestrator merging verified code into develop.',
-  applicationName: 'MSP AI WORKSPACE',
+    'Engineered by Appinventiv — From Development Ticket to Verified Code Automatically. Five independent AI agents controlled by a deterministic orchestrator merging verified code into develop.',
+  applicationName: 'Appinventiv MSP AI WORKSPACE',
+  authors: [{ name: 'Appinventiv' }],
+  creator: 'Appinventiv',
+  publisher: 'Appinventiv',
+  icons: {
+    icon: '/brand/appinventiv-icon.png',
+    shortcut: '/brand/appinventiv-icon.png',
+    apple: '/brand/appinventiv-icon.png',
+  },
 };
 
 export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
-  themeColor: '#FAFAFA',
+  themeColor: '#0092FF',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

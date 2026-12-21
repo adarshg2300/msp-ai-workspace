@@ -6,11 +6,11 @@ import {
   GitBranch,
   Layers,
   ShieldCheck,
-  Workflow,
   X,
 } from 'lucide-react';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { AGENT_DEFINITIONS, AGENT_ORDER, GLOSSARY_TOOLTIPS } from '@/lib/constants/agents';
+import { AppinventivIcon, AppinventivLogo } from '@/components/shared/AppinventivBrand';
 
 export function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { state, prodLive } = useWorkspace();
@@ -27,13 +27,11 @@ export function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () 
     >
       <div className="max-h-[90vh] w-full max-w-4xl overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-elevated">
         <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200 bg-white px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-100 text-amber-800">
-              <Workflow className="h-4 w-4" />
-            </div>
+          <div className="flex items-center gap-3">
+            <AppinventivIcon size={36} className="rounded-xl p-1" />
             <div>
               <h2 id="how-it-works-title" className="text-base font-bold text-ink-900">
-                How MSP AI WORKSPACE Works
+                How Appinventiv MSP AI WORKSPACE Works
               </h2>
               <p className="text-xs text-ink-500">
                 Deterministic Orchestrator + Five Independent AI Agents (Architecture v1.2)
@@ -172,11 +170,15 @@ export function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () 
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-3 border-t border-slate-200 bg-surface-50 px-6 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-surface-50 px-6 py-3">
+          <div className="flex items-center gap-2">
+            <AppinventivLogo variant="dark" height={18} />
+            <span className="text-[11px] text-ink-500">· Engineered by Appinventiv</span>
+          </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg bg-neutral-900 px-4 py-2 text-xs font-bold text-white hover:bg-neutral-800"
+            className="rounded-lg bg-[#07162E] px-4 py-2 text-xs font-bold text-white hover:bg-[#0077DB]"
           >
             {isProd ? 'Close' : 'Got it — Explore Sandbox'}
           </button>

@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 
 const NORMALIZABLE_ROUTES = new Set([
+  '/login',
   '/dashboard',
   '/workflow',
   '/projects',
@@ -10,6 +11,7 @@ const NORMALIZABLE_ROUTES = new Set([
   '/integrations',
   '/guide',
   '/audit',
+  '/api-docs',
 ]);
 
 export function middleware(request: NextRequest) {

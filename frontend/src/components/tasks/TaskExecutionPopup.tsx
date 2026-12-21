@@ -20,6 +20,7 @@ import { useLiveExecutionTiming } from '@/hooks/useLiveExecutionTiming';
 import { resolveTaskExecutionPopupTicketId } from '@/lib/utils/taskExecutionPopup';
 import { computeTaskProgress } from '@/lib/utils/taskProgress';
 import { cn } from '@/lib/utils/format';
+import { AppinventivIcon } from '@/components/shared/AppinventivBrand';
 
 export function TaskExecutionPopup() {
   const {
@@ -122,6 +123,7 @@ export function TaskExecutionPopup() {
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
+              <AppinventivIcon size={20} className="rounded-md p-0.5 ring-[#0092FF]/20" />
               {isRunning ? (
                 <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2 py-0.5 font-mono text-[10px] font-bold text-blue-800">
                   <Loader2 className="h-3 w-3 animate-spin" /> AUTO-RUNNING

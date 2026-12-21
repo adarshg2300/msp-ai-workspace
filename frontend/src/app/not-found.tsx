@@ -3,9 +3,11 @@
 import React, { useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { ArrowRight, Workflow } from 'lucide-react';
+import { ArrowRight } from 'lucide-react';
+import { AppinventivIcon, AppinventivLogo } from '@/components/shared/AppinventivBrand';
 
 const KNOWN_ROUTES = [
+  '/login',
   '/dashboard',
   '/workflow',
   '/projects',
@@ -38,8 +40,9 @@ export default function NotFoundPage() {
 
   return (
     <div className="mx-auto flex max-w-lg flex-col items-center justify-center rounded-2xl border border-neutral-200 bg-white px-6 py-14 text-center shadow-sm">
-      <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-neutral-100 text-neutral-700">
-        <Workflow className="h-6 w-6" />
+      <AppinventivIcon size={48} className="rounded-2xl p-1.5" />
+      <div className="mt-3">
+        <AppinventivLogo variant="dark" height={20} />
       </div>
       <h1 className="mt-4 text-lg font-bold text-neutral-900">Page not found</h1>
       <p className="mt-1.5 text-xs text-neutral-500">
@@ -49,7 +52,7 @@ export default function NotFoundPage() {
       <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
         <Link
           href="/workflow"
-          className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-4 py-2 text-xs font-semibold text-white hover:bg-neutral-800"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0092FF] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0077DB]"
         >
           Open Live Pipeline <ArrowRight className="h-3.5 w-3.5" />
         </Link>

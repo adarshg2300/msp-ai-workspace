@@ -23,6 +23,7 @@ import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatCurrency, formatTimeShort } from '@/lib/utils/format';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
 import { BranchPolicySelector } from '@/components/shared/BranchPolicySelector';
+import { AppinventivIcon, AppinventivLogo } from '@/components/shared/AppinventivBrand';
 import { DashboardWorkbench } from './DashboardWorkbench';
 
 export function DashboardView() {
@@ -64,135 +65,194 @@ export function DashboardView() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-7">
-      {/* Clean Header Hero with One-Click Start Auto & Live Jira Auto-Sync Badge */}
-      <div className="flex flex-col justify-between gap-5 border-b border-neutral-200 pb-6 lg:flex-row lg:items-end">
-        <div className="max-w-2xl">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center gap-2 rounded-full border border-neutral-200 bg-white px-3 py-1 text-[11px] font-medium text-neutral-600">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  isProd
-                    ? prodLive.database.connected
-                      ? 'bg-emerald-600'
-                      : 'bg-blue-600'
-                    : 'bg-emerald-500'
-                }`}
-              />
-              {isProd
-                ? prodLive.database.connected
-                  ? `Live Production · PostgreSQL (${prodLive.database.latencyMs ?? 0}ms)`
-                  : 'Live Production Workspace'
-                : 'Interactive Sandbox Workspace'}
-            </div>
+      {/* Flagship Appinventiv Product Hero Banner */}
+      <section
+        data-testid="appinventiv-hero-banner"
+        className="relative overflow-hidden rounded-2xl border border-[#0092FF]/25 bg-[#07162E] p-6 text-white shadow-elevated sm:p-7"
+      >
+        {/* Appinventiv Blue Ambient Glow & Engineering Grid */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0"
+          style={{
+            backgroundImage:
+              'radial-gradient(circle at 8% 12%, rgba(0, 146, 255, 0.30), transparent 46%), radial-gradient(circle at 92% 85%, rgba(56, 189, 248, 0.20), transparent 44%), linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px)',
+            backgroundSize: '100% 100%, 100% 100%, 34px 34px, 34px 34px',
+          }}
+        />
 
-            {isProd && prodLive.jira.connected && (
-              <div
-                data-testid="jira-autosync-badge"
-                className="inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-[11px] font-semibold text-blue-800"
-              >
+        {/* Subtle Oversized Appinventiv Icon Watermark */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -right-10 -top-10 hidden opacity-[0.07] sm:block"
+        >
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/brand/appinventiv-icon.png"
+            alt=""
+            className="h-56 w-56 rounded-[2.5rem] object-contain"
+          />
+        </div>
+
+        <div className="relative z-10 flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
+          <div className="max-w-2xl">
+            {/* Brand Lockup + Live Environment Badges */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="inline-flex items-center gap-2.5 rounded-xl border border-white/15 bg-white/[0.07] px-3 py-1.5 backdrop-blur-sm">
+                <AppinventivLogo variant="light" height={20} />
+                <span className="h-3.5 w-px bg-white/20" />
+                <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#93CFFD]">
+                  MSP AI SUITE
+                </span>
+              </div>
+
+              <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] font-medium text-slate-200 backdrop-blur-sm">
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
-                    jiraAutoSyncing || prodLive.jira.autoSync?.syncing
-                      ? 'bg-blue-600 animate-ping'
-                      : 'bg-emerald-500'
+                    isProd
+                      ? prodLive.database.connected
+                        ? 'bg-emerald-400'
+                        : 'bg-[#0092FF]'
+                      : 'bg-emerald-400'
                   }`}
                 />
-                <span>
-                  {jiraAutoSyncing || prodLive.jira.autoSync?.syncing
-                    ? 'Jira Auto-Syncing...'
-                    : 'Jira Auto-Sync ON'}
-                  {prodLive.jira.autoSync?.lastSyncedAt
-                    ? ` · ${formatTimeShort(prodLive.jira.autoSync.lastSyncedAt)}`
-                    : ''}
-                </span>
-                <button
-                  type="button"
-                  title="Force immediate Jira sync now"
-                  disabled={jiraAutoSyncing || prodActionLoading}
-                  onClick={() => void syncJiraTickets()}
-                  className="ml-0.5 rounded p-0.5 text-blue-700 hover:bg-blue-100 disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`h-3 w-3 ${jiraAutoSyncing ? 'animate-spin' : ''}`}
-                  />
-                </button>
+                {isProd
+                  ? prodLive.database.connected
+                    ? `Live Production · PostgreSQL (${prodLive.database.latencyMs ?? 0}ms)`
+                    : 'Live Production Workspace'
+                  : 'Interactive Sandbox Workspace'}
               </div>
-            )}
+
+              {isProd && prodLive.jira.connected && (
+                <div
+                  data-testid="jira-autosync-badge"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#0092FF]/40 bg-[#0092FF]/20 px-3 py-1 text-[11px] font-semibold text-[#DBEFFE]"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      jiraAutoSyncing || prodLive.jira.autoSync?.syncing
+                        ? 'bg-[#60B4FA] animate-ping'
+                        : 'bg-emerald-400'
+                    }`}
+                  />
+                  <span>
+                    {jiraAutoSyncing || prodLive.jira.autoSync?.syncing
+                      ? 'Jira Auto-Syncing...'
+                      : 'Jira Auto-Sync ON'}
+                    {prodLive.jira.autoSync?.lastSyncedAt
+                      ? ` · ${formatTimeShort(prodLive.jira.autoSync.lastSyncedAt)}`
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    title="Force immediate Jira sync now"
+                    disabled={jiraAutoSyncing || prodActionLoading}
+                    onClick={() => void syncJiraTickets()}
+                    className="ml-0.5 rounded p-0.5 text-[#93CFFD] hover:bg-white/10 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${jiraAutoSyncing ? 'animate-spin' : ''}`}
+                    />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <h1 className="mt-4 text-2xl font-extrabold tracking-tight text-white sm:text-3xl">
+              From Ticket to Verified Code in{' '}
+              <code className="rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 font-mono text-emerald-300">
+                develop
+              </code>
+              .
+            </h1>
+            <p className="mt-2.5 text-sm leading-relaxed text-slate-300">
+              Engineered by <strong className="font-semibold text-white">Appinventiv</strong> — five independent AI agents automatically sync Jira tickets, author specs, write tested code &amp; PRs, and let you approve &amp; review everything right here.
+            </p>
           </div>
 
-          <h1 className="mt-3 text-2xl font-bold tracking-tight text-neutral-900 sm:text-3xl">
-            From Ticket to Verified Code in <code className="font-mono text-emerald-700">develop</code>.
-          </h1>
-          <p className="mt-2 text-sm leading-relaxed text-neutral-600">
-            Five independent AI agents automatically sync Jira tickets, generate specs, write tested code &amp; PRs, and let you approve &amp; review everything right here on the dashboard.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          {isAutoRunning ? (
-            <>
-              <button
-                type="button"
-                data-testid="dashboard-pause-auto-btn"
-                onClick={pauseAutoRun}
-                className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-amber-600"
-              >
-                <Pause className="h-4 w-4" />
-                Pause Auto
-              </button>
-              {autoRun.ticketId && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {isAutoRunning ? (
+              <>
                 <button
                   type="button"
-                  onClick={() => stopWorkflow(autoRun.ticketId!)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-bold text-rose-700 hover:bg-rose-100"
+                  data-testid="dashboard-pause-auto-btn"
+                  onClick={pauseAutoRun}
+                  className="inline-flex items-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-amber-600"
                 >
-                  <Square className="h-3.5 w-3.5 fill-current" />
-                  Stop
+                  <Pause className="h-4 w-4" />
+                  Pause Auto
                 </button>
-              )}
-            </>
-          ) : (
-            <button
-              type="button"
-              data-testid="dashboard-start-auto-btn"
-              disabled={autoLaunching || (isProd && prodActionLoading)}
-              onClick={() => void startAutoPipeline()}
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
-            >
-              {autoLaunching ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Syncing Jira &amp; Starting...
-                </>
-              ) : (
-                <>
-                  <Play className="h-4 w-4 fill-current" />
-                  {isProd && prodLive.jira.connected
-                    ? 'Start Auto (Sync Jira & Run)'
-                    : 'Start Auto'}
-                </>
-              )}
-            </button>
-          )}
+                {autoRun.ticketId && (
+                  <button
+                    type="button"
+                    onClick={() => stopWorkflow(autoRun.ticketId!)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/40 bg-rose-500/20 px-3.5 py-2.5 text-xs font-bold text-rose-100 hover:bg-rose-500/30"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    Stop
+                  </button>
+                )}
+              </>
+            ) : (
+              <button
+                type="button"
+                data-testid="dashboard-start-auto-btn"
+                disabled={autoLaunching || (isProd && prodActionLoading)}
+                onClick={() => void startAutoPipeline()}
+                className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-600 disabled:opacity-50"
+              >
+                {autoLaunching ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Syncing Jira &amp; Starting...
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-4 w-4 fill-current" />
+                    {isProd && prodLive.jira.connected
+                      ? 'Start Auto (Sync Jira & Run)'
+                      : 'Start Auto'}
+                  </>
+                )}
+              </button>
+            )}
 
-          <Link
-            href="/workflow"
-            data-testid="dashboard-open-workflow-btn"
-            className="inline-flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-neutral-800"
-          >
-            <Workflow className="h-4 w-4" />
-            Open Live Pipeline
-            <ArrowRight className="h-3.5 w-3.5" />
-          </Link>
-          <Link
-            href="/guide"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-4 py-2.5 text-xs font-semibold text-neutral-800 hover:bg-neutral-50"
-          >
-            <BookOpen className="h-4 w-4 text-blue-600" />
-            Setup Guide
-          </Link>
+            <Link
+              href="/workflow"
+              data-testid="dashboard-open-workflow-btn"
+              className="inline-flex items-center gap-2 rounded-xl bg-[#0092FF] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#0077DB]"
+            >
+              <Workflow className="h-4 w-4" />
+              Open Live Pipeline
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+            <Link
+              href="/guide"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white backdrop-blur-sm transition hover:bg-white/20"
+            >
+              <BookOpen className="h-4 w-4 text-[#60B4FA]" />
+              Setup Guide
+            </Link>
+          </div>
         </div>
-      </div>
+
+        {/* Bottom Subtle Brand Capability Strip */}
+        <div className="relative z-10 mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3.5 text-[11px] text-slate-300">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="inline-flex items-center gap-1.5 font-medium text-white">
+              <AppinventivIcon size={18} className="rounded-md p-0.5 ring-white/20" />
+              Appinventiv AI Delivery Engine
+            </span>
+            <span className="text-white/25">·</span>
+            <span>5 Isolated Agents (A1–A5)</span>
+            <span className="hidden text-white/25 sm:inline">·</span>
+            <span className="hidden sm:inline">9 Deterministic Merge Gates</span>
+          </div>
+          <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-[#93CFFD]">
+            master Protected · develop Auto-Merge
+          </span>
+        </div>
+      </section>
 
       {/* Clean 4-Metric Strip */}
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -377,7 +437,7 @@ export function DashboardView() {
       {/* Clear 3-Step "How You Use This Platform" */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-bold text-neutral-900">How to Use MSP Delivery</h2>
+          <h2 className="text-sm font-bold text-neutral-900">How to Use Appinventiv MSP Delivery</h2>
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-500">
             <Lock className="h-3 w-3 text-rose-600" /> AI merges to develop only
           </span>

@@ -55,35 +55,47 @@ export default function ApiDocsPage() {
         href="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui.css"
       />
 
-      <header className="sticky top-0 z-20 border-b border-slate-200 bg-slate-950 text-white">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div>
-            <h1 className="text-base font-semibold tracking-tight">
-              MSP AI WORKSPACE — Swagger / OpenAPI 3.0.3
-            </h1>
-            <p className="text-xs text-slate-400">
-              Interactive API Explorer • Click &ldquo;Authorize&rdquo; to set x-api-key (local dev: msp-local-dev-api-key)
-            </p>
+      <header className="sticky top-0 z-20 border-b border-[#0092FF]/25 bg-[#07162E] text-white">
+        <div className="h-[3px] w-full bg-gradient-to-r from-[#07162E] via-[#0092FF] to-[#38BDF8]" />
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+          <div className="flex flex-wrap items-center gap-3.5">
+            <Link href="/dashboard" className="inline-flex items-center">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/brand/appinventiv-logo-white.png"
+                alt="Appinventiv"
+                className="h-6 w-auto select-none object-contain"
+              />
+            </Link>
+            <span className="hidden h-6 w-px bg-white/15 sm:inline-block" />
+            <div>
+              <h1 className="text-sm font-semibold tracking-tight sm:text-base">
+                MSP AI WORKSPACE — Swagger / OpenAPI 3.0.3
+              </h1>
+              <p className="text-xs text-slate-400">
+                Appinventiv Interactive API Explorer • Click &ldquo;Authorize&rdquo; to set x-api-key (local dev: msp-local-dev-api-key)
+              </p>
+            </div>
           </div>
           <div className="flex items-center gap-2 text-xs">
             <a
               href="/api/openapi"
               target="_blank"
               rel="noreferrer"
-              className="rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-800"
+              className="rounded-md border border-white/15 bg-white/5 px-3 py-1.5 font-medium text-slate-200 hover:bg-white/10"
             >
               OpenAPI JSON
             </a>
             <a
               href="/api/openapi"
               download="msp-openapi.json"
-              className="rounded-md bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
+              className="rounded-md bg-[#0092FF] px-3 py-1.5 font-medium text-white hover:bg-[#0077DB]"
             >
               Download Spec
             </a>
             <Link
               href="/dashboard"
-              className="rounded-md border border-slate-700 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-800"
+              className="rounded-md border border-white/15 px-3 py-1.5 font-medium text-slate-200 hover:bg-white/10"
             >
               Dashboard
             </Link>

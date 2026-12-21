@@ -14,6 +14,19 @@ const config: Config = {
         mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Monaco', 'Consolas', 'monospace'],
       },
       colors: {
+        appinventiv: {
+          50: '#EFF8FF',
+          100: '#DBEFFE',
+          200: '#BFE2FE',
+          300: '#93CFFD',
+          400: '#60B4FA',
+          500: '#0092FF',
+          600: '#0077DB',
+          700: '#005FB3',
+          800: '#0A3B6E',
+          900: '#0B2545',
+          950: '#07162E',
+        },
         brand: {
           50: '#FFFBEB',
           100: '#FEF3C7',
