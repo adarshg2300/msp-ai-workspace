@@ -73,7 +73,7 @@ export default function ApiDocsPage() {
                 MSP AI WORKSPACE — Swagger / OpenAPI 3.0.3
               </h1>
               <p className="text-xs text-slate-400">
-                Appinventiv Interactive API Explorer • Click &ldquo;Authorize&rdquo; to set x-api-key (local dev: msp-local-dev-api-key)
+                Interactive API Explorer • Click &ldquo;Authorize&rdquo; to set x-api-key (local dev: msp-local-dev-api-key)
               </p>
             </div>
           </div>

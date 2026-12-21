@@ -149,10 +149,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       >
         <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="hidden items-center gap-1.5 rounded-full border border-[#0092FF]/20 bg-[#EFF8FF] px-2 py-0.5 text-[10px] font-bold tracking-wide text-[#0077DB] sm:inline-flex">
-              <AppinventivIcon size={14} className="rounded p-0 ring-0 shadow-none" />
-              APPINVENTIV
-            </span>
             <span
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide',
@@ -302,14 +298,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </p>
           </div>
 
-          {/* Signed-in Appinventiv Account Footer */}
+          {/* Signed-in Account Footer */}
           <div className="border-t border-neutral-100 p-3">
             <div className="flex items-center justify-between gap-2 rounded-xl border border-neutral-200/80 bg-neutral-50/70 px-2.5 py-2">
               <div className="flex min-w-0 items-center gap-2">
                 <AppinventivIcon size={28} className="rounded-lg p-1" />
                 <div className="min-w-0">
                   <div className="truncate text-[11px] font-bold text-neutral-900">
-                    {authUser?.name || 'Appinventiv Team'}
+                    {authUser?.name || 'Engineering Team'}
                   </div>
                   <div className="truncate text-[10px] text-neutral-500">
                     {authUser?.email || 'engineering@appinventiv.com'}
@@ -319,7 +315,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={handleSignOut}
-                title="Switch Account / Sign Out"
+                title="Sign out"
                 aria-label="Sign out"
                 className="rounded-lg p-1.5 text-neutral-400 transition hover:bg-white hover:text-[#0077DB]"
               >
@@ -337,8 +333,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <div className="flex h-16 items-center justify-between border-b border-neutral-200 px-4">
                 <div className="flex flex-col">
                   <AppinventivLogo variant="dark" height={22} />
-                  <span className="mt-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-[#0077DB]">
-                    MSP AI WORKSPACE
+                  <span className="mt-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-neutral-500">
+                    MSP Workspace
                   </span>
                 </div>
                 <button
@@ -383,7 +379,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   className="flex w-full items-center justify-center gap-2 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 text-xs font-semibold text-neutral-700 hover:bg-[#EFF8FF] hover:text-[#07162E]"
                 >
                   <LogOut className="h-3.5 w-3.5" />
-                  <span>Switch Account / Sign Out</span>
+                  <span>Sign out</span>
                 </button>
               </div>
             </aside>
@@ -405,17 +401,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </button>
 
               <Link href="/dashboard" className="flex items-center gap-2 lg:hidden">
-                <AppinventivIcon size={30} className="rounded-lg p-1" />
-                <span className="text-xs font-extrabold tracking-tight text-[#07162E]">
-                  Appinventiv
-                </span>
+                <AppinventivIcon size={28} className="rounded-lg p-1" />
               </Link>
 
               {/* Client Selector (Demo) vs Clean Organization Label (Prod) */}
               {isProd ? (
                 <div className="inline-flex items-center gap-2 rounded-lg border border-[#0092FF]/25 bg-[#EFF8FF] px-3 py-1.5 text-xs font-semibold text-[#07162E]">
                   <Building2 className="h-3.5 w-3.5 text-[#0092FF]" />
-                  <span>{state.prodConfig.githubOrg || 'Appinventiv Production Workspace'}</span>
+                  <span>{state.prodConfig.githubOrg || 'Production Workspace'}</span>
                 </div>
               ) : (
                 <div className="flex items-center gap-1.5">

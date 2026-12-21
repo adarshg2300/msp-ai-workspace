@@ -13,11 +13,11 @@ export default function Loading() {
           />
         </span>
         <div>
-          <div className="text-xs font-bold tracking-tight text-[#07162E]">
-            Loading Appinventiv MSP AI Workspace...
+          <div className="text-xs font-semibold tracking-tight text-[#07162E]">
+            Loading workspace...
           </div>
           <div className="text-[11px] text-neutral-500">
-            Syncing multi-agent pipeline state and workspace telemetry
+            Fetching projects and pipeline status
           </div>
         </div>
       </div>

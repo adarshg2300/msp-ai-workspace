@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import type {
   AiProviderChoice,
+  GitProviderChoice,
   ProjectAiKeyProfile,
   ProjectIntegrationConfig,
 } from '@/domain/models/types';
@@ -44,6 +45,8 @@ export interface ProjectAiKeyDraft {
 }
 
 export interface ProjectCredentialsDraft {
+  gitProvider?: GitProviderChoice;
+  gitlabBaseUrl?: string;
   githubRepo?: string;
   githubToken?: string;
   clearGithubToken?: boolean;
@@ -143,6 +146,8 @@ export function buildCredentialsDraftFromSaved(
       : [];
 
   return {
+    gitProvider: cfg?.gitProvider || 'github',
+    gitlabBaseUrl: cfg?.gitlabBaseUrl || 'https://gitlab.com',
     githubRepo: cfg?.githubRepo || fallbackRepo,
     jiraSiteUrl: cfg?.jiraSiteUrl || '',
     jiraProjectKey: cfg?.jiraProjectKey || fallbackProjectKey,
@@ -397,6 +402,14 @@ export function ProjectCredentialsFields({
     commitAiKeys(nextList);
   };
 
+  const gitProvider: GitProviderChoice =
+    draft.gitProvider ?? savedConfig?.gitProvider ?? 'github';
+  const isGitlab = gitProvider === 'gitlab';
+  const gitlabBaseUrl =
+    draft.gitlabBaseUrl !== undefined
+      ? draft.gitlabBaseUrl
+      : savedConfig?.gitlabBaseUrl || 'https://gitlab.com';
+
   const runLiveTest = async (
     kind: 'github' | 'jira' | 'ai',
     aiKeyEntry?: ProjectAiKeyDraft
@@ -417,8 +430,10 @@ export function ProjectCredentialsFields({
       const payload =
         kind === 'github'
           ? {
-              kind: 'github',
+              kind: isGitlab ? 'gitlab' : 'github',
               projectId,
+              gitProvider,
+              gitlabBaseUrl: isGitlab ? gitlabBaseUrl.trim() || 'https://gitlab.com' : undefined,
               githubRepo: draft.githubRepo ?? savedConfig?.githubRepo,
               githubToken: draft.githubToken?.trim() || undefined,
             }
@@ -492,16 +507,49 @@ export function ProjectCredentialsFields({
         </div>
       )}
 
-      {/* 1. GitHub Access & Webhook Credentials */}
+      {/* 1. Git Repository (GitHub / GitLab) Access & Webhook Credentials */}
       <div className="space-y-3 rounded-lg border border-slate-200 bg-surface-50/70 p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 font-bold text-ink-900">
-            <FolderGit2 className="h-3.5 w-3.5 text-slate-700" />
-            <span>Per-Project GitHub Credentials</span>
-            <InfoTooltip
-              title="Isolated Project GitHub Access"
-              description="Each project uses its own GitHub Personal Access Token (PAT) and HMAC webhook secret encrypted in AES-256-GCM. Leave PAT blank to fall back to the server GITHUB_TOKEN."
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5 font-bold text-ink-900">
+              <FolderGit2 className="h-3.5 w-3.5 text-slate-700" />
+              <span>{isGitlab ? 'Per-Project GitLab Credentials' : 'Per-Project GitHub Credentials'}</span>
+              <InfoTooltip
+                title="Isolated Project Git Access"
+                description="Choose GitHub or GitLab (GitLab.com or self-hosted). Each project stores its own access token and webhook secret encrypted in AES-256-GCM."
+              />
+            </div>
+            <div
+              role="group"
+              aria-label="Git Provider"
+              className="inline-flex rounded-md border border-slate-200 bg-white p-0.5 text-[10px] font-bold"
+            >
+              <button
+                type="button"
+                data-testid="git-provider-github"
+                onClick={() => onChange({ gitProvider: 'github' })}
+                className={`rounded px-2 py-0.5 transition ${
+                  !isGitlab ? 'bg-[#07162E] text-white' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                GitHub
+              </button>
+              <button
+                type="button"
+                data-testid="git-provider-gitlab"
+                onClick={() =>
+                  onChange({
+                    gitProvider: 'gitlab',
+                    gitlabBaseUrl: gitlabBaseUrl || 'https://gitlab.com',
+                  })
+                }
+                className={`rounded px-2 py-0.5 transition ${
+                  isGitlab ? 'bg-orange-600 text-white' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                GitLab
+              </button>
+            </div>
           </div>
           {isProd && (
             <button
@@ -515,26 +563,60 @@ export function ProjectCredentialsFields({
               ) : (
                 <CheckCircle2 className="h-3 w-3 text-emerald-600" />
               )}
-              Verify GitHub Token
+              {isGitlab ? 'Verify GitLab Token' : 'Verify GitHub Token'}
             </button>
           )}
         </div>
 
+        {isGitlab && (
+          <div>
+            <label className="flex items-center font-semibold text-ink-800">
+              GitLab Instance URL
+              <InfoTooltip
+                title="GitLab Host URL"
+                description="Use https://gitlab.com for GitLab SaaS or enter your self-hosted GitLab URL."
+                example="https://gitlab.com or https://gitlab.company.com"
+              />
+            </label>
+            <input
+              type="url"
+              data-testid="gitlab-base-url-input"
+              value={gitlabBaseUrl}
+              onChange={(e) => onChange({ gitlabBaseUrl: e.target.value })}
+              placeholder="https://gitlab.com"
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono"
+            />
+          </div>
+        )}
+
         {!hideGithubRepoField && (
           <div>
             <label className="flex items-center font-semibold text-ink-800">
-              GitHub Repository (owner/repo)
+              {isGitlab
+                ? 'GitLab Project Path (group/project or group/subgroup/project)'
+                : 'GitHub Repository (owner/repo)'}
               <InfoTooltip
-                title="GitHub Repository"
-                description="Owner and repo slug where A2 creates ai/* feature branches and Pull Requests."
-                example="acme-org/payments-api"
+                title={isGitlab ? 'GitLab Project Path' : 'GitHub Repository'}
+                description={
+                  isGitlab
+                    ? 'Full GitLab path (including nested subgroups) or GitLab URL where A2 creates ai/* branches and Merge Requests.'
+                    : 'Owner and repo slug where A2 creates ai/* feature branches and Pull Requests.'
+                }
+                example={isGitlab ? 'team/platform/payments-api' : 'acme-org/payments-api'}
               />
             </label>
             <input
               type="text"
               value={draft.githubRepo ?? ''}
-              onChange={(e) => onChange({ githubRepo: e.target.value })}
-              placeholder="owner/repo-name"
+              onChange={(e) => {
+                const val = e.target.value;
+                const looksGitlab = /gitlab/i.test(val);
+                onChange({
+                  githubRepo: val,
+                  ...(looksGitlab && !isGitlab ? { gitProvider: 'gitlab' } : {}),
+                });
+              }}
+              placeholder={isGitlab ? 'group/project or https://gitlab.com/group/project' : 'owner/repo-name'}
               className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono"
             />
           </div>
@@ -543,11 +625,15 @@ export function ProjectCredentialsFields({
         <div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="flex items-center font-semibold text-ink-800">
-              GitHub Access Token (PAT)
+              {isGitlab ? 'GitLab Access Token (PAT / Project Token)' : 'GitHub Access Token (PAT)'}
               <InfoTooltip
-                title="GitHub PAT Scope & Encryption Hint"
-                description="Use a Fine-grained PAT scoped strictly to this repo with Contents (Read & Write) and Pull Requests (Read & Write). Stored write-only using AES-256-GCM; never returned back to the UI."
-                example="github_pat_11A... or ghp_..."
+                title={isGitlab ? 'GitLab Token Scope & Encryption' : 'GitHub PAT Scope & Encryption Hint'}
+                description={
+                  isGitlab
+                    ? 'Use a GitLab Personal or Project Access Token (glpat-...) with api + write_repository scopes. Stored write-only using AES-256-GCM.'
+                    : 'Use a Fine-grained PAT scoped strictly to this repo with Contents (Read & Write) and Pull Requests (Read & Write). Stored write-only using AES-256-GCM; never returned back to the UI.'
+                }
+                example={isGitlab ? 'glpat-xxxxxxxxxxxxxxxxxxxx' : 'github_pat_11A... or ghp_...'}
               />
             </label>
             {savedConfig?.hasGithubToken && !draft.clearGithubToken && (
@@ -578,12 +664,20 @@ export function ProjectCredentialsFields({
               autoComplete="new-password"
               disabled={!isProd}
               value={draft.githubToken ?? ''}
-              onChange={(e) =>
-                onChange({ githubToken: e.target.value, clearGithubToken: false })
-              }
+              onChange={(e) => {
+                const val = e.target.value;
+                const looksGitlabToken = val.trim().startsWith('glpat-');
+                onChange({
+                  githubToken: val,
+                  clearGithubToken: false,
+                  ...(looksGitlabToken && !isGitlab ? { gitProvider: 'gitlab' } : {}),
+                });
+              }}
               placeholder={
                 savedConfig?.hasGithubToken
-                  ? 'Leave blank to keep encrypted PAT, or paste new token to rotate'
+                  ? 'Leave blank to keep encrypted token, or paste new token to rotate'
+                  : isGitlab
+                  ? 'glpat-... (blank = inherit server GITLAB_TOKEN)'
                   : 'github_pat_... (blank = inherit server GITHUB_TOKEN)'
               }
               className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-3 pr-9 font-mono disabled:bg-slate-100 disabled:text-ink-400"
@@ -592,15 +686,26 @@ export function ProjectCredentialsFields({
               type="button"
               onClick={() => setShowGhPat((v) => !v)}
               className="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-500 hover:text-ink-900"
-              aria-label="Toggle GitHub token visibility"
+              aria-label="Toggle Git token visibility"
             >
               {showGhPat ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             </button>
           </div>
           <p className="mt-1 text-[10px] text-ink-500">
-            Hint: GitHub Settings → Developer settings → Fine-grained tokens → Repo scopes:{' '}
-            <code className="font-mono">Contents: Read/Write</code>,{' '}
-            <code className="font-mono">Pull requests: Read/Write</code>.
+            {isGitlab ? (
+              <>
+                Hint: GitLab Project → Settings → Access Tokens → Role:{' '}
+                <code className="font-mono">Developer / Maintainer</code>, Scopes:{' '}
+                <code className="font-mono">api</code>,{' '}
+                <code className="font-mono">write_repository</code>.
+              </>
+            ) : (
+              <>
+                Hint: GitHub Settings → Developer settings → Fine-grained tokens → Repo scopes:{' '}
+                <code className="font-mono">Contents: Read/Write</code>,{' '}
+                <code className="font-mono">Pull requests: Read/Write</code>.
+              </>
+            )}
           </p>
         </div>
 
@@ -608,10 +713,14 @@ export function ProjectCredentialsFields({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="flex items-center font-semibold text-ink-800">
               <Webhook className="mr-1 h-3 w-3 text-emerald-600" />
-              GitHub Webhook HMAC Secret
+              {isGitlab ? 'GitLab Webhook Secret Token' : 'GitHub Webhook HMAC Secret'}
               <InfoTooltip
                 title="CSPRNG Random Webhook Secret"
-                description="Random cryptographic secret used to verify X-Hub-Signature-256 on incoming GitHub webhooks. Click Generate Random for a 24-byte CSPRNG key, or leave blank on creation to auto-generate."
+                description={
+                  isGitlab
+                    ? 'Random secret verified against the X-Gitlab-Token header on incoming GitLab webhooks (/api/webhooks/gitlab).'
+                    : 'Random cryptographic secret used to verify X-Hub-Signature-256 on incoming GitHub webhooks. Click Generate Random for a 24-byte CSPRNG key, or leave blank on creation to auto-generate.'
+                }
               />
             </label>
             <div className="flex items-center gap-2">

@@ -45,11 +45,16 @@ export function BranchPolicySelector({
     'develop';
   const currentProtected =
     project.integrationConfig?.protectedBranch?.trim() || 'master';
+  const gitProvider = project.integrationConfig?.gitProvider || 'github';
+  const gitlabBaseUrl = project.integrationConfig?.gitlabBaseUrl?.trim() || '';
   const rawRepoName =
     project.integrationConfig?.githubRepo?.trim() ||
     project.repositories[0]?.fullName?.trim() ||
     '';
-  const repoFullName = normalizeGithubRepoSlug(rawRepoName, defaultOwner) || rawRepoName;
+  const repoFullName =
+    gitProvider === 'gitlab'
+      ? rawRepoName
+      : normalizeGithubRepoSlug(rawRepoName, defaultOwner) || rawRepoName;
 
   const [branches, setBranches] = useState<RepoBranchOption[]>(FALLBACK_BRANCHES);
   const [branchSource, setBranchSource] = useState<'github' | 'fallback'>('fallback');
@@ -78,6 +83,10 @@ export function BranchPolicySelector({
     try {
       const qs = new URLSearchParams({ repo: repoFullName });
       if (project.id) qs.set('projectId', project.id);
+      if (gitProvider === 'gitlab') {
+        qs.set('gitProvider', 'gitlab');
+        if (gitlabBaseUrl) qs.set('gitlabBaseUrl', gitlabBaseUrl);
+      }
       const res = await fetch(`/api/prod/github/branches?${qs.toString()}`, {
         cache: 'no-store',
       });
@@ -85,7 +94,7 @@ export function BranchPolicySelector({
       const json = await res.json();
       if (json?.ok && Array.isArray(json.data?.branches) && json.data.branches.length > 0) {
         setBranches(json.data.branches as RepoBranchOption[]);
-        const live = json.data.source === 'github';
+        const live = json.data.source === 'github' || json.data.source === 'gitlab-live';
         setBranchSource(live ? 'github' : 'fallback');
         if (live) {
           setBranchNotice(
@@ -102,7 +111,7 @@ export function BranchPolicySelector({
     } finally {
       setLoadingBranches(false);
     }
-  }, [repoFullName, project.id]);
+  }, [repoFullName, project.id, gitProvider, gitlabBaseUrl]);
 
   useEffect(() => {
     if (expanded && repoFullName) {

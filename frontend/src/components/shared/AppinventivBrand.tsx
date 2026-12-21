@@ -124,14 +124,14 @@ export function AppinventivFooter() {
   return (
     <footer
       data-testid="appinventiv-footer"
-      className="mt-10 border-t border-neutral-200/80 bg-white/95 px-4 py-4 sm:px-6 lg:px-8"
+      className="mt-10 border-t border-neutral-200/80 bg-white px-4 py-4 sm:px-6 lg:px-8"
     >
       <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-3 md:flex-row md:items-center">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <AppinventivLogo variant="dark" height={20} />
-          <span className="hidden h-4 w-px bg-neutral-200 sm:inline-block" />
-          <span className="text-[11px] font-semibold text-neutral-700">
-            MSP AI Workspace
+        <div className="flex items-center gap-2.5">
+          <AppinventivLogo variant="dark" height={18} />
+          <span className="h-3.5 w-px bg-neutral-200" />
+          <span className="text-[11px] font-medium text-neutral-500">
+            MSP Workspace
           </span>
         </div>
 
@@ -143,7 +143,7 @@ export function AppinventivFooter() {
             Live Pipeline
           </Link>
           <Link href="/agents" className="transition hover:text-[#0092FF]">
-            5 Agents
+            Agents
           </Link>
           <Link href="/guide" className="transition hover:text-[#0092FF]">
             Setup Guide
@@ -152,13 +152,12 @@ export function AppinventivFooter() {
             API Docs
           </Link>
           <Link href="/login" className="transition hover:text-[#0092FF]">
-            Sign In
+            Sign in
           </Link>
         </div>
 
-        <div className="flex items-center gap-2 whitespace-nowrap text-[11px] text-neutral-400">
-          <AppinventivIcon size={18} className="rounded-md p-0.5 ring-neutral-200" />
-          <span>© {new Date().getFullYear()} Appinventiv Technologies</span>
+        <div className="whitespace-nowrap text-[11px] text-neutral-400">
+          © {new Date().getFullYear()} Appinventiv
         </div>
       </div>
     </footer>

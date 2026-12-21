@@ -2,6 +2,7 @@ import { assertAuthorized } from '@/domain/permissions/rbac';
 import { verifyAiCredentials, type AiProviderKind } from '@/server/ai/provider';
 import { checkRateLimit, requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { verifyGithubCredentials } from '@/server/github/gitExecutor';
+import { verifyGitlabCredentials } from '@/server/gitlab/gitlabExecutor';
 import { errorJson, okJson } from '@/server/http/response';
 import { verifyJiraCredentials } from '@/server/jira/syncService';
 import { getProjectDecryptedSecrets } from '@/server/repositories/mspRepository';
@@ -10,8 +11,10 @@ import { isMaskedSecretPlaceholder, redactSecretsInText } from '@/server/securit
 export const dynamic = 'force-dynamic';
 
 interface IntegrationTestBody {
-  kind?: 'github' | 'jira' | 'ai';
+  kind?: 'github' | 'gitlab' | 'jira' | 'ai';
   projectId?: string;
+  gitProvider?: 'github' | 'gitlab';
+  gitlabBaseUrl?: string;
   githubRepo?: string;
   githubToken?: string;
   jiraSiteUrl?: string;
@@ -31,7 +34,7 @@ function cleanSecretInput(raw?: string): string {
 }
 
 /**
- * Tests GitHub, Jira, or AI credentials live against the upstream API without persisting them
+ * Tests GitHub, GitLab, Jira, or AI credentials live against the upstream API without persisting them
  * or echoing raw secrets back in HTTP responses. Falls back to saved per-project encrypted
  * secrets when `projectId` is supplied and a token input is omitted/masked.
  */
@@ -61,10 +64,10 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const kind = body.kind;
-  if (kind !== 'github' && kind !== 'jira' && kind !== 'ai') {
+  if (kind !== 'github' && kind !== 'gitlab' && kind !== 'jira' && kind !== 'ai') {
     return errorJson(
       'INVALID_TEST_KIND',
-      'kind must be one of "github", "jira", or "ai".',
+      'kind must be one of "github", "gitlab", "jira", or "ai".',
       400
     );
   }
@@ -84,6 +87,42 @@ export async function POST(request: Request): Promise<Response> {
   ];
 
   try {
+    const resolvedGitProvider =
+      kind === 'gitlab'
+        ? 'gitlab'
+        : body.gitProvider || projectSecrets?.gitProvider || 'github';
+
+    if (kind === 'gitlab' || (kind === 'github' && resolvedGitProvider === 'gitlab')) {
+      const repoFullName = (
+        body.githubRepo ||
+        projectSecrets?.githubRepo ||
+        process.env.GITLAB_PROJECT ||
+        ''
+      ).trim();
+      const token =
+        cleanSecretInput(body.githubToken) ||
+        projectSecrets?.githubToken ||
+        (process.env.GITLAB_TOKEN || '').trim() ||
+        undefined;
+      const baseUrl = (
+        body.gitlabBaseUrl ||
+        projectSecrets?.gitlabBaseUrl ||
+        process.env.GITLAB_URL ||
+        ''
+      ).trim() || undefined;
+
+      const res = await verifyGitlabCredentials({
+        gitlabToken: token,
+        repoFullName,
+        baseUrl,
+      });
+      return okJson({
+        kind: 'gitlab',
+        ...res,
+        message: redactSecretsInText(res.message, extraSecrets),
+      });
+    }
+
     if (kind === 'github') {
       const repoFullName = (body.githubRepo || projectSecrets?.githubRepo || '').trim();
       const token =

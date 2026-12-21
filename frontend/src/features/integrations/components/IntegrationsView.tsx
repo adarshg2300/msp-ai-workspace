@@ -261,6 +261,8 @@ export function IntegrationsView() {
     try {
       const aiPayload = buildAiPayloadFromDraft(editForm, true);
       const payload: Partial<ProjectIntegrationConfig> = {
+        gitProvider: editForm.gitProvider || 'github',
+        gitlabBaseUrl: editForm.gitProvider === 'gitlab' ? editForm.gitlabBaseUrl?.trim() || 'https://gitlab.com' : '',
         githubRepo: editForm.githubRepo?.trim() || '',
         jiraSiteUrl: editForm.jiraSiteUrl?.trim() || '',
         jiraProjectKey: editForm.jiraProjectKey?.trim() || '',
@@ -578,7 +580,10 @@ export function IntegrationsView() {
                 const isOpen = Boolean(expandedProjects[proj.id]);
                 const isEditing = editingProjectId === proj.id;
                 const cfg = proj.integrationConfig;
-                const ghUrl = `${origin}/api/webhooks/github?project=${encodeURIComponent(proj.projectKey)}`;
+                const isGitlabProj = cfg.gitProvider === 'gitlab';
+                const ghUrl = isGitlabProj
+                  ? `${origin}/api/webhooks/gitlab?project=${encodeURIComponent(proj.projectKey)}`
+                  : `${origin}/api/webhooks/github?project=${encodeURIComponent(proj.projectKey)}`;
                 const jiraUrl = `${origin}/api/webhooks/jira?project=${encodeURIComponent(proj.projectKey)}`;
                 const ghSecretKey = `${proj.id}:github`;
                 const jiraSecretKey = `${proj.id}:jira`;
@@ -606,8 +611,15 @@ export function IntegrationsView() {
                           {proj.projectKey}
                         </span>
                         <div className="min-w-0">
-                          <div className="truncate text-sm font-extrabold text-ink-900">
-                            {proj.name}
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-extrabold text-ink-900">
+                              {proj.name}
+                            </span>
+                            {isGitlabProj && (
+                              <span className="rounded bg-orange-100 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-orange-800">
+                                GitLab
+                              </span>
+                            )}
                           </div>
                           <div className="truncate font-mono text-[11px] text-ink-500">
                             {cfg.githubRepo || 'No repo set'} · {cfg.jiraSiteUrl || 'Global Jira / Not set'}
@@ -619,7 +631,7 @@ export function IntegrationsView() {
                         {cfg.hasGithubToken && (
                           <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[10px] font-bold text-ink-700">
                             <Lock className="h-2.5 w-2.5 text-emerald-600" />
-                            GH PAT {cfg.githubTokenMask || ''}
+                            {isGitlabProj ? 'GL Token' : 'GH PAT'} {cfg.githubTokenMask || ''}
                           </span>
                         )}
                         {cfg.hasJiraApiToken && (

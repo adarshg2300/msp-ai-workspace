@@ -149,7 +149,13 @@ export interface ProjectAiKeyProfile {
   apiKeyMask?: string;
 }
 
+export type GitProviderChoice = 'github' | 'gitlab';
+
 export interface ProjectIntegrationConfig {
+  /** Git host provider for this project (default: 'github') */
+  gitProvider?: GitProviderChoice;
+  /** GitLab base URL for GitLab.com or self-hosted instances (e.g. https://gitlab.com) */
+  gitlabBaseUrl?: string;
   githubRepo: string;
   /** Write-only / on-demand reveal; never returned raw in read/status list responses */
   githubWebhookSecret?: string;

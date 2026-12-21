@@ -31,7 +31,7 @@ export function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () 
             <AppinventivIcon size={36} className="rounded-xl p-1" />
             <div>
               <h2 id="how-it-works-title" className="text-base font-bold text-ink-900">
-                How Appinventiv MSP AI WORKSPACE Works
+                How MSP Workspace Works
               </h2>
               <p className="text-xs text-ink-500">
                 Deterministic Orchestrator + Five Independent AI Agents (Architecture v1.2)
@@ -171,10 +171,7 @@ export function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () 
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-surface-50 px-6 py-3">
-          <div className="flex items-center gap-2">
-            <AppinventivLogo variant="dark" height={18} />
-            <span className="text-[11px] text-ink-500">· Engineered by Appinventiv</span>
-          </div>
+          <AppinventivLogo variant="dark" height={18} />
           <button
             type="button"
             onClick={onClose}

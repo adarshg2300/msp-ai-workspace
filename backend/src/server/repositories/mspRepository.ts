@@ -23,6 +23,12 @@ import {
 import { dbQuery, isDatabaseConfigured, withTransaction } from '@/server/db/pool';
 import { normalizeGithubRepoSlug } from '@/server/github/gitExecutor';
 import {
+  isLikelyGitlabUrl,
+  normalizeGitlabBaseUrl,
+  normalizeGitlabRepoSlug,
+} from '@/server/gitlab/gitlabExecutor';
+import type { GitProviderChoice } from '@/domain/models/types';
+import {
   decryptSecret,
   encryptSecret,
   generateRandomSecret,
@@ -48,6 +54,8 @@ export interface DecryptedProjectAiKey {
 }
 
 interface StoredProjectIntegration {
+  gitProvider?: GitProviderChoice;
+  gitlabBaseUrl?: string;
   githubRepo: string;
   githubWebhookSecret?: string;
   githubToken?: string;
@@ -69,6 +77,8 @@ interface StoredProjectIntegration {
 export interface DecryptedProjectSecrets {
   projectId: string;
   projectKey: string;
+  gitProvider: GitProviderChoice;
+  gitlabBaseUrl: string;
   githubRepo: string;
   githubToken: string;
   githubWebhookSecret: string;
@@ -444,7 +454,17 @@ function sanitizeIntegrationConfig(
     ? decryptSecret(activeStoredEntry.apiKey)
     : decryptSecret(stored.aiApiKey);
 
+  const resolvedGitProvider: GitProviderChoice =
+    stored.gitProvider === 'gitlab' || isLikelyGitlabUrl(stored.githubRepo || '')
+      ? 'gitlab'
+      : 'github';
+
   return {
+    gitProvider: resolvedGitProvider,
+    gitlabBaseUrl:
+      resolvedGitProvider === 'gitlab'
+        ? normalizeGitlabBaseUrl(stored.gitlabBaseUrl)
+        : stored.gitlabBaseUrl || '',
     githubRepo: stored.githubRepo || defaultRepo,
     githubWebhookSecret: '',
     hasGithubWebhookSecret: Boolean(ghWhPlain),
@@ -786,8 +806,34 @@ function buildStoredIntegration(params: {
   });
 
   const rawGithubRepo = (incoming.githubRepo ?? existing?.githubRepo ?? '').trim();
-  const githubRepo =
-    normalizeGithubRepoSlug(rawGithubRepo, (process.env.GITHUB_ORG || '').trim()) || rawGithubRepo;
+  const gitProvider: GitProviderChoice =
+    incoming.gitProvider === 'gitlab'
+      ? 'gitlab'
+      : incoming.gitProvider === 'github'
+      ? 'github'
+      : isLikelyGitlabUrl(rawGithubRepo)
+      ? 'gitlab'
+      : existing?.gitProvider === 'gitlab'
+      ? 'gitlab'
+      : 'github';
+
+  let githubRepo = rawGithubRepo;
+  let gitlabBaseUrl = (incoming.gitlabBaseUrl ?? existing?.gitlabBaseUrl ?? '').trim();
+  if (gitProvider === 'gitlab') {
+    const parsedGl = normalizeGitlabRepoSlug(rawGithubRepo);
+    githubRepo = parsedGl.repoPath || rawGithubRepo;
+    gitlabBaseUrl = normalizeGitlabBaseUrl(gitlabBaseUrl || parsedGl.detectedBaseUrl);
+    if (gitlabBaseUrl) {
+      const glUrlCheck = validateExternalHttpsUrl(gitlabBaseUrl);
+      if (!glUrlCheck.ok) {
+        throw new Error(glUrlCheck.error);
+      }
+      gitlabBaseUrl = glUrlCheck.normalized;
+    }
+  } else {
+    githubRepo =
+      normalizeGithubRepoSlug(rawGithubRepo, (process.env.GITHUB_ORG || '').trim()) || rawGithubRepo;
+  }
 
   const rawJiraUrl =
     incoming.jiraSiteUrl !== undefined
@@ -815,6 +861,8 @@ function buildStoredIntegration(params: {
   const aiResolved = resolveMultiAiIntegration({ incoming, existing, isCreate });
 
   return {
+    gitProvider,
+    gitlabBaseUrl: gitProvider === 'gitlab' ? gitlabBaseUrl : '',
     githubRepo,
     githubWebhookSecret: resolveWebhookSecretUpdate(
       'gh',
@@ -1428,18 +1476,31 @@ export async function getProjectByRepo(
   tenantId: string,
   repoFullName: string
 ): Promise<DbProjectRecord | null> {
-  const normalized = normalizeGithubRepoSlug(repoFullName);
-  if (!normalized) return null;
+  const normalizedGh = normalizeGithubRepoSlug(repoFullName);
+  const normalizedGl = normalizeGitlabRepoSlug(repoFullName).repoPath;
+  const targets = new Set(
+    [normalizedGh, normalizedGl, repoFullName.trim()]
+      .filter(Boolean)
+      .map((s) => s.toLowerCase())
+  );
+  if (targets.size === 0) return null;
   const projects = await listProjects(tenantId);
   return (
-    projects.find(
-      (p) =>
-        normalizeGithubRepoSlug(p.integrationConfig.githubRepo).toLowerCase() ===
-          normalized.toLowerCase() ||
-        p.repositories.some(
-          (r) => normalizeGithubRepoSlug(r.fullName).toLowerCase() === normalized.toLowerCase()
-        )
-    ) ?? null
+    projects.find((p) => {
+      const candidates = [
+        p.integrationConfig.githubRepo,
+        normalizeGithubRepoSlug(p.integrationConfig.githubRepo),
+        normalizeGitlabRepoSlug(p.integrationConfig.githubRepo).repoPath,
+        ...p.repositories.flatMap((r) => [
+          r.fullName,
+          normalizeGithubRepoSlug(r.fullName),
+          normalizeGitlabRepoSlug(r.fullName).repoPath,
+        ]),
+      ]
+        .filter(Boolean)
+        .map((s) => s.toLowerCase());
+      return candidates.some((c) => targets.has(c));
+    }) ?? null
   );
 }
 
@@ -1464,6 +1525,8 @@ async function getRawStoredProjectIntegration(
     );
     if (!target) return null;
     const raw = mem.projectSecrets[target.id] ?? {
+      gitProvider: target.integrationConfig.gitProvider || 'github',
+      gitlabBaseUrl: target.integrationConfig.gitlabBaseUrl || '',
       githubRepo: target.integrationConfig.githubRepo,
       jiraSiteUrl: target.integrationConfig.jiraSiteUrl,
       jiraProjectKey: target.integrationConfig.jiraProjectKey,
@@ -1507,6 +1570,8 @@ async function getRawStoredProjectIntegration(
     projectId: String(row.id),
     projectKey: String(row.project_key),
     stored: {
+      gitProvider: rawInt.gitProvider === 'gitlab' ? 'gitlab' : 'github',
+      gitlabBaseUrl: rawInt.gitlabBaseUrl || '',
       githubRepo: rawInt.githubRepo || '',
       githubWebhookSecret: rawInt.githubWebhookSecret,
       githubToken: rawInt.githubToken,
@@ -1557,9 +1622,15 @@ export async function getProjectDecryptedSecrets(
     ? decryptedAiKeys.find((k) => k.id === resolvedActiveKeyId)
     : undefined;
 
+  const resolvedGitProvider: GitProviderChoice =
+    s.gitProvider === 'gitlab' || isLikelyGitlabUrl(s.githubRepo || '') ? 'gitlab' : 'github';
+
   return {
     projectId: raw.projectId,
     projectKey: raw.projectKey,
+    gitProvider: resolvedGitProvider,
+    gitlabBaseUrl:
+      resolvedGitProvider === 'gitlab' ? normalizeGitlabBaseUrl(s.gitlabBaseUrl) : '',
     githubRepo: s.githubRepo || '',
     githubToken: decryptSecret(s.githubToken),
     githubWebhookSecret: decryptSecret(s.githubWebhookSecret),
@@ -3154,7 +3225,7 @@ export async function listAuditEvents(
  */
 export async function recordWebhookDeliveryDurable(params: {
   deliveryKey: string;
-  source: 'jira' | 'github' | 'linear' | 'ado' | 'slack';
+  source: 'jira' | 'github' | 'gitlab' | 'linear' | 'ado' | 'slack';
   eventType: string;
   decision: string;
   rawBody: string;

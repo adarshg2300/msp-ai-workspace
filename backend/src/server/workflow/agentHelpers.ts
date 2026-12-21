@@ -10,6 +10,10 @@ import {
   selectKeyRepoContextFiles,
   type RepoFileContent,
 } from '@/server/github/gitExecutor';
+import {
+  fetchGitlabRepoFileContent,
+  listGitlabRepoFilesWithFallback,
+} from '@/server/gitlab/gitlabExecutor';
 
 export type JsonExtractionResult =
   | { ok: true; data: Record<string, unknown> }
@@ -572,6 +576,8 @@ export async function loadRepoContextForTicket(params: {
   repoName: string;
   candidateRefs: string[];
   githubToken: string;
+  gitProvider?: 'github' | 'gitlab';
+  gitlabBaseUrl?: string;
   searchHintText: string;
   priorityPaths?: string[];
   maxFiles?: number;
@@ -598,11 +604,19 @@ export async function loadRepoContextForTicket(params: {
   }
 
   params.onProgress?.('Scanning repository file tree...');
-  const treeRes = await listRepoFilesWithFallback(
-    params.repoName,
-    params.candidateRefs,
-    params.githubToken
-  );
+  const isGitlab = params.gitProvider === 'gitlab';
+  const treeRes = isGitlab
+    ? await listGitlabRepoFilesWithFallback(
+        params.repoName,
+        params.candidateRefs,
+        params.githubToken,
+        { baseUrl: params.gitlabBaseUrl }
+      )
+    : await listRepoFilesWithFallback(
+        params.repoName,
+        params.candidateRefs,
+        params.githubToken
+      );
   const repoFiles = treeRes.files;
   const resolvedRef = treeRes.resolvedRef || params.candidateRefs[0] || 'develop';
   const compactTree = selectCompactRepoTree(repoFiles, maxTreeEntries);
@@ -673,7 +687,11 @@ export async function loadRepoContextForTicket(params: {
 
     const results = await Promise.all(
       batchPaths.map((filePath) =>
-        fetchRepoFileContent(params.repoName, filePath, resolvedRef, params.githubToken)
+        isGitlab
+          ? fetchGitlabRepoFileContent(params.repoName, filePath, resolvedRef, params.githubToken, {
+              baseUrl: params.gitlabBaseUrl,
+            })
+          : fetchRepoFileContent(params.repoName, filePath, resolvedRef, params.githubToken)
       )
     );
 

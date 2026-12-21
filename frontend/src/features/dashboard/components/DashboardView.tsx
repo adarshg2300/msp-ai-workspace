@@ -23,7 +23,7 @@ import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatCurrency, formatTimeShort } from '@/lib/utils/format';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
 import { BranchPolicySelector } from '@/components/shared/BranchPolicySelector';
-import { AppinventivIcon, AppinventivLogo } from '@/components/shared/AppinventivBrand';
+import { AppinventivLogo } from '@/components/shared/AppinventivBrand';
 import { DashboardWorkbench } from './DashboardWorkbench';
 
 export function DashboardView() {
@@ -65,48 +65,27 @@ export function DashboardView() {
 
   return (
     <div className="mx-auto max-w-6xl space-y-7">
-      {/* Flagship Appinventiv Product Hero Banner */}
+      {/* Clean Appinventiv Hero Banner */}
       <section
         data-testid="appinventiv-hero-banner"
-        className="relative overflow-hidden rounded-2xl border border-[#0092FF]/25 bg-[#07162E] p-6 text-white shadow-elevated sm:p-7"
+        className="relative overflow-hidden rounded-2xl border border-[#0092FF]/20 bg-[#07162E] p-6 text-white shadow-card sm:p-7"
       >
-        {/* Appinventiv Blue Ambient Glow & Engineering Grid */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0"
           style={{
             backgroundImage:
-              'radial-gradient(circle at 8% 12%, rgba(0, 146, 255, 0.30), transparent 46%), radial-gradient(circle at 92% 85%, rgba(56, 189, 248, 0.20), transparent 44%), linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px)',
-            backgroundSize: '100% 100%, 100% 100%, 34px 34px, 34px 34px',
+              'radial-gradient(circle at 8% 12%, rgba(0, 146, 255, 0.26), transparent 46%), radial-gradient(circle at 92% 85%, rgba(56, 189, 248, 0.14), transparent 44%)',
           }}
         />
 
-        {/* Subtle Oversized Appinventiv Icon Watermark */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -right-10 -top-10 hidden opacity-[0.07] sm:block"
-        >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src="/brand/appinventiv-icon.png"
-            alt=""
-            className="h-56 w-56 rounded-[2.5rem] object-contain"
-          />
-        </div>
-
         <div className="relative z-10 flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
           <div className="max-w-2xl">
-            {/* Brand Lockup + Live Environment Badges */}
             <div className="flex flex-wrap items-center gap-2.5">
-              <div className="inline-flex items-center gap-2.5 rounded-xl border border-white/15 bg-white/[0.07] px-3 py-1.5 backdrop-blur-sm">
-                <AppinventivLogo variant="light" height={20} />
-                <span className="h-3.5 w-px bg-white/20" />
-                <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#93CFFD]">
-                  MSP AI SUITE
-                </span>
-              </div>
+              <AppinventivLogo variant="light" height={20} />
+              <span className="h-3.5 w-px bg-white/20" />
 
-              <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[11px] font-medium text-slate-200 backdrop-blur-sm">
+              <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-2.5 py-0.5 text-[11px] font-medium text-slate-200">
                 <span
                   className={`h-1.5 w-1.5 rounded-full ${
                     isProd
@@ -118,15 +97,15 @@ export function DashboardView() {
                 />
                 {isProd
                   ? prodLive.database.connected
-                    ? `Live Production · PostgreSQL (${prodLive.database.latencyMs ?? 0}ms)`
-                    : 'Live Production Workspace'
-                  : 'Interactive Sandbox Workspace'}
+                    ? `Production · PostgreSQL (${prodLive.database.latencyMs ?? 0}ms)`
+                    : 'Production'
+                  : 'Sandbox'}
               </div>
 
               {isProd && prodLive.jira.connected && (
                 <div
                   data-testid="jira-autosync-badge"
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#0092FF]/40 bg-[#0092FF]/20 px-3 py-1 text-[11px] font-semibold text-[#DBEFFE]"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#0092FF]/40 bg-[#0092FF]/20 px-2.5 py-0.5 text-[11px] font-semibold text-[#DBEFFE]"
                 >
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
@@ -137,8 +116,8 @@ export function DashboardView() {
                   />
                   <span>
                     {jiraAutoSyncing || prodLive.jira.autoSync?.syncing
-                      ? 'Jira Auto-Syncing...'
-                      : 'Jira Auto-Sync ON'}
+                      ? 'Jira Syncing...'
+                      : 'Jira Sync ON'}
                     {prodLive.jira.autoSync?.lastSyncedAt
                       ? ` · ${formatTimeShort(prodLive.jira.autoSync.lastSyncedAt)}`
                       : ''}
@@ -158,15 +137,15 @@ export function DashboardView() {
               )}
             </div>
 
-            <h1 className="mt-4 text-2xl font-extrabold tracking-tight text-white sm:text-3xl">
+            <h1 className="mt-4 text-2xl font-bold tracking-tight text-white sm:text-3xl">
               From Ticket to Verified Code in{' '}
-              <code className="rounded-lg border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 font-mono text-emerald-300">
+              <code className="rounded-md border border-emerald-400/25 bg-emerald-500/15 px-2 py-0.5 font-mono text-emerald-300">
                 develop
               </code>
               .
             </h1>
-            <p className="mt-2.5 text-sm leading-relaxed text-slate-300">
-              Engineered by <strong className="font-semibold text-white">Appinventiv</strong> — five independent AI agents automatically sync Jira tickets, author specs, write tested code &amp; PRs, and let you approve &amp; review everything right here.
+            <p className="mt-2 text-sm leading-relaxed text-slate-300">
+              Sync Jira tickets, generate specs and code across GitHub &amp; GitLab, run automated QA and review, and approve merges from one dashboard.
             </p>
           </div>
 
@@ -177,7 +156,7 @@ export function DashboardView() {
                   type="button"
                   data-testid="dashboard-pause-auto-btn"
                   onClick={pauseAutoRun}
-                  className="inline-flex items-center gap-2 rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-amber-600"
+                  className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-600"
                 >
                   <Pause className="h-4 w-4" />
                   Pause Auto
@@ -186,7 +165,7 @@ export function DashboardView() {
                   <button
                     type="button"
                     onClick={() => stopWorkflow(autoRun.ticketId!)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/40 bg-rose-500/20 px-3.5 py-2.5 text-xs font-bold text-rose-100 hover:bg-rose-500/30"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-500/20 px-3.5 py-2.5 text-xs font-semibold text-rose-100 hover:bg-rose-500/30"
                   >
                     <Square className="h-3.5 w-3.5 fill-current" />
                     Stop
@@ -199,7 +178,7 @@ export function DashboardView() {
                 data-testid="dashboard-start-auto-btn"
                 disabled={autoLaunching || (isProd && prodActionLoading)}
                 onClick={() => void startAutoPipeline()}
-                className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-emerald-600 disabled:opacity-50"
+                className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-600 disabled:opacity-50"
               >
                 {autoLaunching ? (
                   <>
@@ -220,7 +199,7 @@ export function DashboardView() {
             <Link
               href="/workflow"
               data-testid="dashboard-open-workflow-btn"
-              className="inline-flex items-center gap-2 rounded-xl bg-[#0092FF] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#0077DB]"
+              className="inline-flex items-center gap-2 rounded-lg bg-[#0092FF] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#0077DB]"
             >
               <Workflow className="h-4 w-4" />
               Open Live Pipeline
@@ -228,29 +207,12 @@ export function DashboardView() {
             </Link>
             <Link
               href="/guide"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white backdrop-blur-sm transition hover:bg-white/20"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-white/15"
             >
               <BookOpen className="h-4 w-4 text-[#60B4FA]" />
               Setup Guide
             </Link>
           </div>
-        </div>
-
-        {/* Bottom Subtle Brand Capability Strip */}
-        <div className="relative z-10 mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3.5 text-[11px] text-slate-300">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span className="inline-flex items-center gap-1.5 font-medium text-white">
-              <AppinventivIcon size={18} className="rounded-md p-0.5 ring-white/20" />
-              Appinventiv AI Delivery Engine
-            </span>
-            <span className="text-white/25">·</span>
-            <span>5 Isolated Agents (A1–A5)</span>
-            <span className="hidden text-white/25 sm:inline">·</span>
-            <span className="hidden sm:inline">9 Deterministic Merge Gates</span>
-          </div>
-          <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-[#93CFFD]">
-            master Protected · develop Auto-Merge
-          </span>
         </div>
       </section>
 
@@ -437,7 +399,7 @@ export function DashboardView() {
       {/* Clear 3-Step "How You Use This Platform" */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-bold text-neutral-900">How to Use Appinventiv MSP Delivery</h2>
+          <h2 className="text-sm font-bold text-neutral-900">How It Works</h2>
           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-500">
             <Lock className="h-3 w-3 text-rose-600" /> AI merges to develop only
           </span>

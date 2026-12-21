@@ -44,6 +44,7 @@ export async function GET(): Promise<Response> {
       'POST /api/prod/tickets/:id/stop',
       'POST /api/webhooks/jira',
       'POST /api/webhooks/github',
+      'POST /api/webhooks/gitlab',
     ],
   });
 }

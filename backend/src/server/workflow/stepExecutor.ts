@@ -34,6 +34,12 @@ import {
   type RepoFileContent,
 } from '@/server/github/gitExecutor';
 import {
+  executeGitlabBranchCommitAndMr,
+  fetchGitlabRepoFileContent,
+  hasOpenGitlabMergeRequestForBranch,
+  mergeGitlabMergeRequestToDevelop,
+} from '@/server/gitlab/gitlabExecutor';
+import {
   createApprovalRecord,
   getProjectDecryptedSecrets,
   getTenantBudget,
@@ -441,7 +447,27 @@ export async function executeProdTicketStep(params: {
               apiKey: k.apiKey.trim(),
             }))
         : [];
-    const projectGithubToken = (projectSecrets?.githubToken || process.env.GITHUB_TOKEN || '').trim();
+    const projectGitProvider: 'github' | 'gitlab' =
+      projectSecrets?.gitProvider ?? project?.integrationConfig?.gitProvider ?? 'github';
+    const projectGitlabBaseUrl =
+      (
+        projectSecrets?.gitlabBaseUrl ??
+        project?.integrationConfig?.gitlabBaseUrl ??
+        process.env.GITLAB_URL ??
+        ''
+      ).trim() || undefined;
+    const isGitlabProject = projectGitProvider === 'gitlab';
+    const projectGithubToken = (
+      projectSecrets?.githubToken ||
+      (isGitlabProject ? process.env.GITLAB_TOKEN : process.env.GITHUB_TOKEN) ||
+      ''
+    ).trim();
+    const readRepoFile = (rName: string, filePath: string, ref: string) =>
+      isGitlabProject
+        ? fetchGitlabRepoFileContent(rName, filePath, ref, projectGithubToken, {
+            baseUrl: projectGitlabBaseUrl,
+          })
+        : fetchRepoFileContent(rName, filePath, ref, projectGithubToken);
     const knownSecrets = [
       projectGithubToken,
       projectAiApiKey,
@@ -607,6 +633,8 @@ export async function executeProdTicketStep(params: {
         repoName,
         candidateRefs: [targetBranch, protectedBranch, 'main', 'master'],
         githubToken: githubTokenConfiguredForA1 ? projectGithubToken : '',
+        gitProvider: projectGitProvider,
+        gitlabBaseUrl: projectGitlabBaseUrl,
         searchHintText: a1SearchHint,
         maxFiles: 9,
         maxTotalChars: 34_000,
@@ -989,12 +1017,19 @@ export async function executeProdTicketStep(params: {
 
       const hasPriorOpenPr =
         githubTokenConfigured && (implVersion > 1 || Boolean(ticket.pullRequestNumber))
-          ? await hasOpenPullRequestForBranch(
-              repoName,
-              requestedBranch,
-              targetBranch,
-              projectGithubToken
-            )
+          ? isGitlabProject
+            ? await hasOpenGitlabMergeRequestForBranch(
+                repoName,
+                requestedBranch,
+                projectGithubToken,
+                projectGitlabBaseUrl
+              )
+            : await hasOpenPullRequestForBranch(
+                repoName,
+                requestedBranch,
+                targetBranch,
+                projectGithubToken
+              )
           : false;
 
       // 7a. Inspect real repository tree (using active PR branch on retry, else targetBranch with fallback) and fetch candidate files + local imports
@@ -1023,6 +1058,8 @@ export async function executeProdTicketStep(params: {
         repoName,
         candidateRefs,
         githubToken: githubTokenConfigured ? projectGithubToken : '',
+        gitProvider: projectGitProvider,
+        gitlabBaseUrl: projectGitlabBaseUrl,
         searchHintText,
         priorityPaths: a1PriorityPaths,
         maxFiles: 10,
@@ -1190,9 +1227,7 @@ export async function executeProdTicketStep(params: {
           if (reqPaths.length > 0) {
             reportProgress(`Fetching ${reqPaths.length} requested repo file(s)...`);
             const fetchedExtra = await Promise.all(
-              reqPaths.map((rp) =>
-                fetchRepoFileContent(repoName, rp, readRef, projectGithubToken)
-              )
+              reqPaths.map((rp) => readRepoFile(repoName, rp, readRef))
             );
             for (const fc of fetchedExtra) {
               if (fc) {
@@ -1227,7 +1262,7 @@ export async function executeProdTicketStep(params: {
               }
             }
             if (!existing && githubTokenConfigured) {
-              existing = await fetchRepoFileContent(repoName, editPath, readRef, projectGithubToken);
+              existing = await readRepoFile(repoName, editPath, readRef);
               if (existing) contextFiles.push(existing);
             }
 
@@ -1346,7 +1381,7 @@ export async function executeProdTicketStep(params: {
         const safeSlug = slugify(ticket.title);
         const modPath = `docs/ai-changes/${ticket.ticketKey}.md`;
         const existingNote = githubTokenConfigured
-          ? await fetchRepoFileContent(repoName, modPath, readRef, projectGithubToken)
+          ? await readRepoFile(repoName, modPath, readRef)
           : null;
 
         const safeNoteAiErr = aiRes.error
@@ -1473,28 +1508,52 @@ export async function executeProdTicketStep(params: {
         });
       }
 
-      // 7e. Execute REAL GitHub NEW feature branch creation, file commit(s), and Pull Request targeting `targetBranch` with full Title & Description
+      // 7e. Execute REAL GitHub/GitLab feature branch creation, file commit(s), and PR/MR targeting `targetBranch`
       if (githubTokenConfigured && plannedEdits.length > 0) {
         reportProgress(
-          `Committing ${plannedEdits.length} file edit(s) & opening PR to ${targetBranch}...`
+          `Committing ${plannedEdits.length} file edit(s) & opening ${isGitlabProject ? 'GitLab MR' : 'PR'} to ${targetBranch}...`
         );
       }
+      const mrDescription = [
+        `## ${ticket.ticketKey}: ${ticket.title}`,
+        latestSpec?.summary ? `\n${latestSpec.summary}` : '',
+        ticket.description ? `\n### Ticket Description\n${ticket.description}` : '',
+        formattedAcceptanceCriteria.length > 0
+          ? `\n### Acceptance Criteria\n${formattedAcceptanceCriteria.map((ac) => `- ${ac}`).join('\n')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
       const ghExec =
         githubTokenConfigured && plannedEdits.length > 0
-          ? await executeGithubBranchCommitAndPr({
-              repoFullName: repoName,
-              branchName: requestedBranch,
-              baseBranch: targetBranch,
-              protectedBranch,
-              githubToken: projectGithubToken,
-              ticketKey: ticket.ticketKey,
-              ticketTitle: ticket.title,
-              ticketDescription: ticket.description,
-              expectedBehaviour: ticket.expectedBehaviour || undefined,
-              acceptanceCriteria: formattedAcceptanceCriteria,
-              specSummary: latestSpec?.summary,
-              edits: plannedEdits,
-            })
+          ? isGitlabProject
+            ? await executeGitlabBranchCommitAndMr({
+                repoFullName: repoName,
+                ticketKey: ticket.ticketKey,
+                title: ticket.title,
+                branchName: requestedBranch,
+                targetBranch,
+                protectedBranch,
+                edits: plannedEdits,
+                prBody: mrDescription,
+                githubToken: projectGithubToken,
+                baseUrl: projectGitlabBaseUrl,
+              })
+            : await executeGithubBranchCommitAndPr({
+                repoFullName: repoName,
+                branchName: requestedBranch,
+                baseBranch: targetBranch,
+                protectedBranch,
+                githubToken: projectGithubToken,
+                ticketKey: ticket.ticketKey,
+                ticketTitle: ticket.title,
+                ticketDescription: ticket.description,
+                expectedBehaviour: ticket.expectedBehaviour || undefined,
+                acceptanceCriteria: formattedAcceptanceCriteria,
+                specSummary: latestSpec?.summary,
+                edits: plannedEdits,
+              })
           : null;
 
       if (ghExec && (!ghExec.ok || ghExec.filesCommitted.length === 0)) {
@@ -1781,9 +1840,7 @@ export async function executeProdTicketStep(params: {
         if (snapshotPaths.length > 0) {
           reportProgress(`Agent A3 inspecting ${snapshotPaths.length} committed branch file(s)...`);
           const fetched = await Promise.all(
-            snapshotPaths.map((fp) =>
-              fetchRepoFileContent(repoName, fp, ticket.branch!, projectGithubToken)
-            )
+            snapshotPaths.map((fp) => readRepoFile(repoName, fp, ticket.branch!))
           );
           branchFiles = fetched.filter((fc): fc is RepoFileContent => Boolean(fc));
         }
@@ -2109,9 +2166,7 @@ export async function executeProdTicketStep(params: {
         if (snapshotPaths.length > 0) {
           reportProgress(`Agent A4 fetching ${snapshotPaths.length} PR file(s) for review...`);
           const fetched = await Promise.all(
-            snapshotPaths.map((fp) =>
-              fetchRepoFileContent(repoName, fp, ticket.branch!, projectGithubToken)
-            )
+            snapshotPaths.map((fp) => readRepoFile(repoName, fp, ticket.branch!))
           );
           branchFiles = fetched.filter((fc): fc is RepoFileContent => Boolean(fc));
         }
@@ -2471,15 +2526,26 @@ export async function executeProdTicketStep(params: {
       );
 
       const ghMerge = githubReadyForMerge
-        ? await mergeGithubPullRequestToDevelop({
-            repoFullName: repoName,
-            prNumber: ticket.pullRequestNumber!,
-            branchName: ticket.branch,
-            expectedBaseBranch: targetBranch,
-            protectedBranch,
-            githubToken: projectGithubToken,
-            commitTitle: `${ticket.ticketKey}: ${ticket.title} (merged to ${targetBranch})`,
-          })
+        ? isGitlabProject
+          ? await mergeGitlabMergeRequestToDevelop({
+              repoFullName: repoName,
+              prNumber: ticket.pullRequestNumber!,
+              branchName: ticket.branch,
+              baseBranch: targetBranch,
+              protectedBranch,
+              githubToken: projectGithubToken,
+              baseUrl: projectGitlabBaseUrl,
+              commitTitle: `${ticket.ticketKey}: ${ticket.title} (merged to ${targetBranch})`,
+            })
+          : await mergeGithubPullRequestToDevelop({
+              repoFullName: repoName,
+              prNumber: ticket.pullRequestNumber!,
+              branchName: ticket.branch,
+              expectedBaseBranch: targetBranch,
+              protectedBranch,
+              githubToken: projectGithubToken,
+              commitTitle: `${ticket.ticketKey}: ${ticket.title} (merged to ${targetBranch})`,
+            })
         : null;
 
       const finalMerged = gateEval.allPassed && (!ghMerge || ghMerge.ok);

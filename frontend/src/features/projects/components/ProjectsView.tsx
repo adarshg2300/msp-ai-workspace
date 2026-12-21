@@ -233,7 +233,15 @@ export function ProjectsView() {
     };
 
     const aiPayload = buildAiPayloadFromDraft(newCreds, isProd);
+    const resolvedGitProvider =
+      newCreds.gitProvider === 'gitlab' || /gitlab/i.test(newRepo) ? 'gitlab' : 'github';
+    const resolvedGitlabBaseUrl =
+      resolvedGitProvider === 'gitlab'
+        ? newCreds.gitlabBaseUrl?.trim() || 'https://gitlab.com'
+        : '';
     const integrationConfig = {
+      gitProvider: resolvedGitProvider as 'github' | 'gitlab',
+      gitlabBaseUrl: resolvedGitlabBaseUrl || undefined,
       githubRepo: fullRepoName,
       ...(isProd && newCreds.githubToken?.trim()
         ? { githubToken: newCreds.githubToken.trim() }
@@ -319,6 +327,8 @@ export function ProjectsView() {
         },
       ],
       integrationConfig: {
+        gitProvider: resolvedGitProvider as 'github' | 'gitlab',
+        gitlabBaseUrl: resolvedGitlabBaseUrl || undefined,
         githubRepo: fullRepoName,
         githubWebhookSecret: newCreds.githubWebhookSecret?.trim() || '',
         jiraSiteUrl: newCreds.jiraSiteUrl?.trim() || '',
@@ -357,35 +367,53 @@ export function ProjectsView() {
   };
 
   const fetchModalRepoBranches = async () => {
-    const repoSlug = normalizeGithubRepoSlug(newRepo, defaultOwner);
+    const isGitlabModal = newCreds.gitProvider === 'gitlab' || /gitlab/i.test(newRepo);
+    const repoSlug = isGitlabModal
+      ? newRepo.trim()
+      : normalizeGithubRepoSlug(newRepo, defaultOwner);
     if (!repoSlug) {
       setModalBranchNotice({
         tone: 'error',
-        text: 'Enter a valid GitHub repo in owner/repo format (or paste a https://github.com/owner/repo URL) first.',
+        text: isGitlabModal
+          ? 'Enter a valid GitLab project path (group/project) or full GitLab URL first.'
+          : 'Enter a valid GitHub repo in owner/repo format (or paste a https://github.com/owner/repo URL) first.',
       });
       return;
     }
-    if (repoSlug !== newRepo.trim()) {
+    if (!isGitlabModal && repoSlug !== newRepo.trim()) {
       setNewRepo(repoSlug);
     }
     setLoadingModalBranches(true);
     setModalBranchNotice(null);
     try {
       const transientToken = isProd ? newCreds.githubToken?.trim() : undefined;
+      const gitlabBaseUrl = isGitlabModal
+        ? newCreds.gitlabBaseUrl?.trim() || 'https://gitlab.com'
+        : undefined;
+      const qs = new URLSearchParams({ repo: repoSlug });
+      if (isGitlabModal) {
+        qs.set('gitProvider', 'gitlab');
+        if (gitlabBaseUrl) qs.set('gitlabBaseUrl', gitlabBaseUrl);
+      }
       const res = transientToken
         ? await fetch('/api/prod/github/branches', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ repo: repoSlug, githubToken: transientToken }),
+            body: JSON.stringify({
+              repo: repoSlug,
+              githubToken: transientToken,
+              gitProvider: isGitlabModal ? 'gitlab' : 'github',
+              gitlabBaseUrl,
+            }),
           })
-        : await fetch(`/api/prod/github/branches?repo=${encodeURIComponent(repoSlug)}`, {
+        : await fetch(`/api/prod/github/branches?${qs.toString()}`, {
             cache: 'no-store',
           });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.ok) {
         setModalBranchNotice({
           tone: 'error',
-          text: json?.error?.message || 'Could not load branches from GitHub.',
+          text: json?.error?.message || `Could not load branches from ${isGitlabModal ? 'GitLab' : 'GitHub'}.`,
         });
         return;
       }
@@ -405,7 +433,7 @@ export function ProjectsView() {
         names.find((n) => n !== detectedMaster && !['main', 'master'].includes(n.toLowerCase())) ||
         'develop';
       setNewWorkingBranch(detectedWorking);
-      if (json.data?.source === 'github') {
+      if (json.data?.source === 'github' || json.data?.source === 'gitlab-live') {
         const warningText = json.data?.warning ? ` — ${json.data.warning}` : '';
         setModalBranchNotice({
           tone: json.data?.warning ? 'warn' : 'ok',
@@ -414,7 +442,7 @@ export function ProjectsView() {
       } else {
         setModalBranchNotice({
           tone: 'warn',
-          text: `Using default branch presets (${json.data?.error || 'GitHub token not connected'}).`,
+          text: `Using default branch presets (${json.data?.error || 'Git token not connected'}).`,
         });
       }
     } catch {
@@ -524,6 +552,11 @@ export function ProjectsView() {
     try {
       const aiPayload = buildAiPayloadFromDraft(editCredsDraft, isProd);
       const payload = {
+        gitProvider: editCredsDraft.gitProvider || 'github',
+        gitlabBaseUrl:
+          editCredsDraft.gitProvider === 'gitlab'
+            ? editCredsDraft.gitlabBaseUrl?.trim() || 'https://gitlab.com'
+            : '',
         githubRepo: editCredsDraft.githubRepo?.trim() || '',
         jiraSiteUrl: editCredsDraft.jiraSiteUrl?.trim() || '',
         jiraProjectKey: editCredsDraft.jiraProjectKey?.trim() || editCredsProject.key,
@@ -1129,13 +1162,21 @@ export function ProjectsView() {
                   <div className="grid gap-3 md:grid-cols-2">
                     <div className="rounded-lg border border-slate-200 bg-surface-50 p-3">
                       <div className="flex items-center justify-between">
-                        <span className="font-bold text-ink-900">GitHub Webhook URL</span>
+                        <span className="font-bold text-ink-900">
+                          {selectedProject.integrationConfig?.gitProvider === 'gitlab'
+                            ? 'GitLab Webhook URL'
+                            : 'GitHub Webhook URL'}
+                        </span>
                         <button
                           type="button"
                           onClick={() =>
                             copyValue(
                               'proj-gh-url',
-                              `${origin}/api/webhooks/github?project=${encodeURIComponent(selectedProject.key)}`
+                              `${origin}/api/webhooks/${
+                                selectedProject.integrationConfig?.gitProvider === 'gitlab'
+                                  ? 'gitlab'
+                                  : 'github'
+                              }?project=${encodeURIComponent(selectedProject.key)}`
                             )
                           }
                           className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 hover:underline"
@@ -1148,7 +1189,11 @@ export function ProjectsView() {
                         </button>
                       </div>
                       <div className="mt-1 break-all font-mono text-[11px] text-blue-700">
-                        {`${origin}/api/webhooks/github?project=${encodeURIComponent(selectedProject.key)}`}
+                        {`${origin}/api/webhooks/${
+                          selectedProject.integrationConfig?.gitProvider === 'gitlab'
+                            ? 'gitlab'
+                            : 'github'
+                        }?project=${encodeURIComponent(selectedProject.key)}`}
                       </div>
                       {(selectedProject.integrationConfig?.hasGithubWebhookSecret ||
                         selectedProject.integrationConfig?.githubWebhookSecret) && (

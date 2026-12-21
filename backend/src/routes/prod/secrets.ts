@@ -85,14 +85,15 @@ export async function postRevealProjectSecret(
     return errorJson('INVALID_JSON', 'Request body must be valid JSON.', 400);
   }
 
-  const kind = (body.kind || '').trim().toLowerCase();
-  if (kind !== 'github' && kind !== 'jira') {
+  const rawKind = (body.kind || '').trim().toLowerCase();
+  if (rawKind !== 'github' && rawKind !== 'gitlab' && rawKind !== 'jira') {
     return errorJson(
       'INVALID_SECRET_KIND',
-      'Only webhook secrets ("github" | "jira") can be revealed. PATs and API keys are strictly write-only.',
+      'Only webhook secrets ("github" | "gitlab" | "jira") can be revealed. PATs and API keys are strictly write-only.',
       400
     );
   }
+  const kind: 'github' | 'jira' = rawKind === 'jira' ? 'jira' : 'github';
 
   try {
     const revealed = await revealProjectWebhookSecret(
@@ -106,7 +107,7 @@ export async function postRevealProjectSecret(
     }
     return okJson({
       projectKey: revealed.projectKey,
-      kind,
+      kind: rawKind,
       secret: revealed.secret,
     });
   } catch (err) {
@@ -119,7 +120,7 @@ export async function postRevealProjectSecret(
 }
 
 /**
- * Rotates a project's GitHub or Jira webhook HMAC secret to a fresh CSPRNG value and audits the rotation.
+ * Rotates a project's GitHub, GitLab, or Jira webhook secret to a fresh CSPRNG value and audits the rotation.
  */
 export async function postRotateProjectSecret(
   request: Request,
@@ -145,10 +146,11 @@ export async function postRotateProjectSecret(
     return errorJson('INVALID_JSON', 'Request body must be valid JSON.', 400);
   }
 
-  const kind = (body.kind || '').trim().toLowerCase();
-  if (kind !== 'github' && kind !== 'jira') {
-    return errorJson('INVALID_SECRET_KIND', 'kind must be "github" or "jira".', 400);
+  const rawKind = (body.kind || '').trim().toLowerCase();
+  if (rawKind !== 'github' && rawKind !== 'gitlab' && rawKind !== 'jira') {
+    return errorJson('INVALID_SECRET_KIND', 'kind must be "github", "gitlab", or "jira".', 400);
   }
+  const kind: 'github' | 'jira' = rawKind === 'jira' ? 'jira' : 'github';
 
   try {
     const rotated = await rotateProjectWebhookSecret(

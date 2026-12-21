@@ -42,6 +42,7 @@ import {
 import { POST as postProdIntegrationsTest } from '@/routes/prod/integrationsTest';
 import { POST as postJiraWebhook } from '@/routes/webhooks/jira';
 import { POST as postGithubWebhook } from '@/routes/webhooks/github';
+import { POST as postGitlabWebhook } from '@/routes/webhooks/gitlab';
 import { errorJson } from '@/server/http/response';
 import { startJiraAutoSyncPoller } from '@/server/jira/syncService';
 
@@ -121,7 +122,7 @@ function applyCorsHeaders(res: http.ServerResponse, req: http.IncomingMessage): 
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-API-Key, X-Tenant-Id, X-Actor-Name, X-User-Role, X-Jira-Signature, X-Hub-Signature, X-Hub-Signature-256, X-GitHub-Event, X-GitHub-Delivery, X-Atlassian-Webhook-Identifier'
+    'Content-Type, Authorization, X-API-Key, X-Tenant-Id, X-Actor-Name, X-User-Role, X-Jira-Signature, X-Hub-Signature, X-Hub-Signature-256, X-GitHub-Event, X-GitHub-Delivery, X-Gitlab-Token, X-Gitlab-Event, X-Gitlab-Event-UUID, X-Atlassian-Webhook-Identifier'
   );
   res.setHeader('Access-Control-Allow-Credentials', 'true');
 }
@@ -279,6 +280,7 @@ export async function routeRequest(request: Request): Promise<Response> {
   // Webhooks
   if (pathname === '/api/webhooks/jira' && method === 'POST') return postJiraWebhook(request);
   if (pathname === '/api/webhooks/github' && method === 'POST') return postGithubWebhook(request);
+  if (pathname === '/api/webhooks/gitlab' && method === 'POST') return postGitlabWebhook(request);
 
   return errorJson('NOT_FOUND', `Backend route ${method} ${pathname} not found.`, 404);
 }

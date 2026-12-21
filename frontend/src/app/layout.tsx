@@ -8,7 +8,7 @@ export const metadata: Metadata = {
     template: '%s | MSP AI WORKSPACE',
   },
   description:
-    'Engineered by Appinventiv — From Development Ticket to Verified Code Automatically. Five independent AI agents controlled by a deterministic orchestrator merging verified code into develop.',
+    'Multi-agent software delivery platform for GitHub, GitLab, and Jira — automating specs, code, tests, and review into develop.',
   applicationName: 'Appinventiv MSP AI WORKSPACE',
   authors: [{ name: 'Appinventiv' }],
   creator: 'Appinventiv',

@@ -5,8 +5,6 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
   ArrowRight,
-  Bot,
-  CheckCircle2,
   Eye,
   EyeOff,
   GitBranch,
@@ -14,7 +12,6 @@ import {
   Lock,
   Mail,
   ShieldCheck,
-  Sparkles,
   Workflow,
 } from 'lucide-react';
 import type { AppMode, UserRole } from '@/domain/models/types';
@@ -27,23 +24,23 @@ import {
 import { cn } from '@/lib/utils/format';
 
 const PIPELINE_HIGHLIGHTS = [
-  { id: 'A1', label: 'Spec & Analysis', desc: 'Reads Jira + CLAUDE.md' },
-  { id: 'A2', label: 'Code & Unit Tests', desc: 'Isolated ai/* branch PR' },
-  { id: 'A3', label: 'Independent QA', desc: 'Runs before review' },
-  { id: 'A4', label: 'Code Review', desc: 'Fresh read-only audit' },
-  { id: 'A5', label: '9-Gate Merge', desc: 'Merges to develop only' },
+  { id: 'A1', label: 'Spec & Analysis', desc: 'Jira + repo context' },
+  { id: 'A2', label: 'Implementation', desc: 'Feature branch & PR/MR' },
+  { id: 'A3', label: 'Automated QA', desc: 'Tests before review' },
+  { id: 'A4', label: 'Code Review', desc: 'Read-only diff review' },
+  { id: 'A5', label: 'Merge Gate', desc: 'Merges to develop only' },
 ];
 
 const ROLES: { value: UserRole; label: string }[] = [
   { value: 'Admin', label: 'Workspace Admin' },
   { value: 'Tech Lead', label: 'Tech Lead' },
-  { value: 'Developer', label: 'Software Engineer' },
+  { value: 'Developer', label: 'Developer' },
   { value: 'QA', label: 'QA Engineer' },
-  { value: 'Viewer', label: 'Stakeholder (Viewer)' },
+  { value: 'Viewer', label: 'Viewer' },
 ];
 
 function deriveDisplayName(email: string): string {
-  const local = email.split('@')[0] || 'Appinventiv Engineer';
+  const local = email.split('@')[0] || 'Engineering';
   return local
     .split(/[._-]+/)
     .filter(Boolean)
@@ -96,127 +93,92 @@ export function LoginView() {
       data-testid="appinventiv-login-page"
       className="flex min-h-screen flex-col bg-[#F5F8FC] text-neutral-900 lg:flex-row"
     >
-      {/* Signature Top Appinventiv Accent Bar (Mobile) */}
-      <div className="h-1 w-full bg-gradient-to-r from-[#0092FF] via-[#0077DB] to-[#00C2FF] lg:hidden" />
+      <div className="h-[2px] w-full bg-[#0092FF] lg:hidden" />
 
-      {/* Left Enterprise Brand Showcase Panel */}
+      {/* Left Brand Showcase Panel */}
       <section className="relative hidden flex-col justify-between overflow-hidden bg-[#07162E] p-10 text-white lg:flex lg:w-[54%] xl:w-[56%] xl:p-14">
-        {/* Ambient Appinventiv Blue Glow + Subtle Engineering Grid */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0"
           style={{
             backgroundImage:
-              'radial-gradient(circle at 18% 18%, rgba(0, 146, 255, 0.28), transparent 46%), radial-gradient(circle at 88% 82%, rgba(0, 194, 255, 0.16), transparent 44%), linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px)',
+              'radial-gradient(circle at 18% 18%, rgba(0, 146, 255, 0.24), transparent 46%), radial-gradient(circle at 88% 82%, rgba(56, 189, 248, 0.12), transparent 44%), linear-gradient(rgba(255,255,255,0.025) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.025) 1px, transparent 1px)',
             backgroundSize: '100% 100%, 100% 100%, 40px 40px, 40px 40px',
           }}
         />
 
-        {/* Watermark Icon in Corner */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute -bottom-16 -right-12 opacity-[0.06]"
-        >
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src="/brand/appinventiv-icon.png"
-            alt=""
-            className="h-80 w-80 rounded-[3rem] object-contain"
-          />
-        </div>
-
         {/* Top Brand Row */}
-        <div className="relative z-10 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5">
-            <AppinventivLogo variant="light" height={34} />
-            <span className="h-6 w-px bg-white/15" />
-            <span className="rounded-full border border-[#0092FF]/40 bg-[#0092FF]/15 px-3 py-1 font-mono text-[10px] font-bold uppercase tracking-wider text-[#93CFFD]">
-              MSP AI WORKSPACE
-            </span>
-          </div>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3 py-1 text-[11px] font-semibold text-emerald-300">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            Enterprise v2.0
+        <div className="relative z-10 flex items-center gap-3.5">
+          <AppinventivLogo variant="light" height={30} />
+          <span className="h-5 w-px bg-white/15" />
+          <span className="text-xs font-medium tracking-wide text-slate-300">
+            MSP Workspace
           </span>
         </div>
 
-        {/* Center Hero Pitch + 5-Agent Banner Card */}
+        {/* Center Pitch & Pipeline Overview */}
         <div className="relative z-10 my-auto max-w-xl py-10">
-          <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3.5 py-1.5 text-xs font-medium text-[#BFE2FE] backdrop-blur-sm">
-            <Sparkles className="h-3.5 w-3.5 text-[#0092FF]" />
-            <span>An Appinventiv AI Engineering Product</span>
-          </div>
-
-          <h1 className="mt-5 text-3xl font-extrabold leading-tight tracking-tight text-white xl:text-4xl">
-            From Development Ticket to{' '}
-            <span className="bg-gradient-to-r from-[#60B4FA] via-[#0092FF] to-[#38BDF8] bg-clip-text text-transparent">
-              Verified Code
-            </span>{' '}
-            — Automatically.
+          <h1 className="text-3xl font-bold leading-tight tracking-tight text-white xl:text-4xl">
+            From Jira ticket to verified code in{' '}
+            <span className="text-[#38BDF8]">develop</span>.
           </h1>
 
           <p className="mt-4 text-sm leading-relaxed text-slate-300">
-            Appinventiv&apos;s multi-agent software delivery platform orchestrates five independent
-            AI agents from Jira intake to tested, code-reviewed Pull Requests merged safely into{' '}
-            <code className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-xs text-[#93CFFD]">
-              develop
-            </code>
-            .
+            Automate requirement analysis, implementation, testing, and code review across your
+            GitHub and GitLab repositories with deterministic merge checks and human release control.
           </p>
 
-          {/* 5-Agent Visual Strip */}
-          <div className="mt-8 rounded-2xl border border-white/10 bg-white/[0.04] p-4 backdrop-blur-md">
-            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-300">
+          {/* 5-Stage Pipeline Strip */}
+          <div className="mt-8 rounded-xl border border-white/10 bg-white/[0.04] p-4">
+            <div className="flex items-center justify-between text-[11px] font-medium text-slate-300">
               <span className="inline-flex items-center gap-1.5">
                 <Workflow className="h-3.5 w-3.5 text-[#0092FF]" />
-                Deterministic 5-Agent SDLC Pipeline
+                Delivery Pipeline
               </span>
-              <span className="font-mono text-[10px] text-[#60B4FA]">A1 → A2 → CI → A3 → A4 → A5</span>
+              <span className="font-mono text-[10px] text-slate-400">
+                A1 → A2 → CI → A3 → A4 → A5
+              </span>
             </div>
             <div className="mt-3 grid grid-cols-5 gap-2">
-              {PIPELINE_HIGHLIGHTS.map((agent) => (
+              {PIPELINE_HIGHLIGHTS.map((stage) => (
                 <div
-                  key={agent.id}
-                  className="rounded-xl border border-white/10 bg-[#0B2545]/75 p-2.5 transition hover:border-[#0092FF]/50"
+                  key={stage.id}
+                  className="rounded-lg border border-white/10 bg-[#0B2545]/70 p-2.5"
                 >
-                  <div className="font-mono text-[11px] font-extrabold text-[#0092FF]">
-                    {agent.id}
+                  <div className="font-mono text-[11px] font-bold text-[#38BDF8]">
+                    {stage.id}
                   </div>
                   <div className="mt-1 text-[11px] font-semibold leading-tight text-white">
-                    {agent.label}
+                    {stage.label}
                   </div>
                   <div className="mt-1 text-[10px] leading-snug text-slate-400">
-                    {agent.desc}
+                    {stage.desc}
                   </div>
                 </div>
               ))}
             </div>
           </div>
 
-          {/* Enterprise Guardrails */}
-          <div className="mt-6 grid grid-cols-3 gap-3 text-xs">
-            <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-slate-200">
-              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-400" />
-              <span className="text-[11px] font-medium">master Protected</span>
-            </div>
-            <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-slate-200">
-              <Lock className="h-4 w-4 shrink-0 text-[#0092FF]" />
-              <span className="text-[11px] font-medium">AES-256-GCM Vault</span>
-            </div>
-            <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-slate-200">
-              <Bot className="h-4 w-4 shrink-0 text-[#60B4FA]" />
-              <span className="text-[11px] font-medium">Fresh Agent Context</span>
-            </div>
+          <div className="mt-6 flex flex-wrap items-center gap-4 text-xs text-slate-300">
+            <span className="inline-flex items-center gap-1.5">
+              <GitBranch className="h-3.5 w-3.5 text-[#38BDF8]" />
+              GitHub &amp; GitLab
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+              Protected master branch
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Lock className="h-3.5 w-3.5 text-[#38BDF8]" />
+              Encrypted credentials
+            </span>
           </div>
         </div>
 
-        {/* Bottom Footer of Showcase */}
+        {/* Bottom Copyright */}
         <div className="relative z-10 flex items-center justify-between border-t border-white/10 pt-5 text-xs text-slate-400">
-          <div className="flex items-center gap-2.5">
-            <AppinventivIcon size={26} className="rounded-lg p-0.5 ring-white/20" />
-            <span>Engineered by Appinventiv Technologies</span>
-          </div>
-          <span className="font-mono text-[11px] text-slate-400">SOC2-Ready · Zero Bot Push to main</span>
+          <span>© {new Date().getFullYear()} Appinventiv</span>
+          <span className="text-[11px] text-slate-500">Multi-Agent Delivery Console</span>
         </div>
       </section>
 
@@ -225,29 +187,24 @@ export function LoginView() {
         <div className="w-full max-w-md">
           {/* Mobile Brand Header */}
           <div className="mb-8 flex flex-col items-center text-center lg:hidden">
-            <AppinventivLogo variant="dark" height={34} />
-            <span className="mt-2 rounded-full border border-[#0092FF]/25 bg-[#EFF8FF] px-3 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#0077DB]">
-              MSP AI WORKSPACE
+            <AppinventivLogo variant="dark" height={32} />
+            <span className="mt-1.5 text-xs font-medium text-neutral-500">
+              MSP Workspace
             </span>
           </div>
 
-          {/* Crisp Enterprise Login Card */}
-          <div className="rounded-2xl border border-neutral-200/90 bg-white p-7 shadow-elevated sm:p-8">
-            <div className="flex items-center justify-between">
-              <AppinventivIcon size={46} className="rounded-2xl p-1.5 ring-[#0092FF]/25" />
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#0092FF]/20 bg-[#EFF8FF] px-2.5 py-1 text-[11px] font-semibold text-[#0077DB]">
-                <GitBranch className="h-3 w-3" />
-                Appinventiv Product
-              </span>
-            </div>
-
-            <div className="mt-5">
-              <h2 className="text-xl font-extrabold tracking-tight text-neutral-900">
-                Sign in to MSP AI Workspace
-              </h2>
-              <p className="mt-1 text-xs leading-relaxed text-neutral-500">
-                Authenticate with your Appinventiv workspace credentials or launch directly into the multi-agent delivery console.
-              </p>
+          {/* Sign-In Card */}
+          <div className="rounded-2xl border border-neutral-200 bg-white p-7 shadow-card sm:p-8">
+            <div className="flex items-center gap-3">
+              <AppinventivIcon size={40} className="rounded-xl p-1" />
+              <div>
+                <h2 className="text-lg font-bold tracking-tight text-neutral-900">
+                  Sign in
+                </h2>
+                <p className="text-xs text-neutral-500">
+                  Access your MSP Workspace console
+                </p>
+              </div>
             </div>
 
             {error && (
@@ -260,9 +217,9 @@ export function LoginView() {
               <div>
                 <label
                   htmlFor="login-email"
-                  className="block text-xs font-semibold text-neutral-700"
+                  className="block text-xs font-medium text-neutral-700"
                 >
-                  Work Email
+                  Work email
                 </label>
                 <div className="relative mt-1.5">
                   <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400" />
@@ -274,21 +231,18 @@ export function LoginView() {
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="name@appinventiv.com"
-                    className="w-full rounded-xl border border-neutral-300 bg-white py-2.5 pl-9 pr-3 text-xs font-medium text-neutral-900 transition focus:border-[#0092FF] focus:outline-none focus:ring-2 focus:ring-[#0092FF]/20"
+                    className="w-full rounded-lg border border-neutral-300 bg-white py-2.5 pl-9 pr-3 text-xs text-neutral-900 transition focus:border-[#0092FF] focus:outline-none focus:ring-2 focus:ring-[#0092FF]/20"
                   />
                 </div>
               </div>
 
               <div>
-                <div className="flex items-center justify-between">
-                  <label
-                    htmlFor="login-password"
-                    className="block text-xs font-semibold text-neutral-700"
-                  >
-                    Password / Access Token
-                  </label>
-                  <span className="text-[11px] font-medium text-[#0077DB]">SSO Enabled</span>
-                </div>
+                <label
+                  htmlFor="login-password"
+                  className="block text-xs font-medium text-neutral-700"
+                >
+                  Password
+                </label>
                 <div className="relative mt-1.5">
                   <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400" />
                   <input
@@ -298,8 +252,8 @@ export function LoginView() {
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter workspace password"
-                    className="w-full rounded-xl border border-neutral-300 bg-white py-2.5 pl-9 pr-10 text-xs font-medium text-neutral-900 transition focus:border-[#0092FF] focus:outline-none focus:ring-2 focus:ring-[#0092FF]/20"
+                    placeholder="Enter password"
+                    className="w-full rounded-lg border border-neutral-300 bg-white py-2.5 pl-9 pr-10 text-xs text-neutral-900 transition focus:border-[#0092FF] focus:outline-none focus:ring-2 focus:ring-[#0092FF]/20"
                   />
                   <button
                     type="button"
@@ -312,18 +266,17 @@ export function LoginView() {
                 </div>
               </div>
 
-              {/* Workspace Mode & Role Row */}
               <div className="grid grid-cols-2 gap-3 pt-1">
                 <div>
-                  <label className="block text-[11px] font-semibold text-neutral-600">
-                    Environment
+                  <label className="block text-[11px] font-medium text-neutral-600">
+                    Mode
                   </label>
-                  <div className="mt-1.5 grid grid-cols-2 rounded-xl border border-neutral-200 bg-neutral-100 p-0.5 text-[11px] font-semibold">
+                  <div className="mt-1.5 grid grid-cols-2 rounded-lg border border-neutral-200 bg-neutral-100 p-0.5 text-[11px] font-semibold">
                     <button
                       type="button"
                       onClick={() => setSelectedMode('demo')}
                       className={cn(
-                        'rounded-lg py-1.5 transition',
+                        'rounded-md py-1.5 transition',
                         selectedMode === 'demo'
                           ? 'bg-white text-neutral-900 shadow-sm'
                           : 'text-neutral-500 hover:text-neutral-800'
@@ -335,7 +288,7 @@ export function LoginView() {
                       type="button"
                       onClick={() => setSelectedMode('prod')}
                       className={cn(
-                        'rounded-lg py-1.5 transition',
+                        'rounded-md py-1.5 transition',
                         selectedMode === 'prod'
                           ? 'bg-[#0092FF] text-white shadow-sm'
                           : 'text-neutral-500 hover:text-neutral-800'
@@ -349,15 +302,15 @@ export function LoginView() {
                 <div>
                   <label
                     htmlFor="login-role"
-                    className="block text-[11px] font-semibold text-neutral-600"
+                    className="block text-[11px] font-medium text-neutral-600"
                   >
-                    Workspace Role
+                    Role
                   </label>
                   <select
                     id="login-role"
                     value={selectedRole}
                     onChange={(e) => setSelectedRole(e.target.value as UserRole)}
-                    className="mt-1.5 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-2.5 py-2 text-[11px] font-semibold text-neutral-800 focus:border-[#0092FF] focus:outline-none focus:ring-2 focus:ring-[#0092FF]/20"
+                    className="mt-1.5 w-full rounded-lg border border-neutral-200 bg-neutral-50 px-2.5 py-2 text-[11px] font-semibold text-neutral-800 focus:border-[#0092FF] focus:outline-none focus:ring-2 focus:ring-[#0092FF]/20"
                   >
                     {ROLES.map((r) => (
                       <option key={r.value} value={r.value}>
@@ -372,9 +325,9 @@ export function LoginView() {
                 type="submit"
                 data-testid="login-submit-btn"
                 disabled={submitting}
-                className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#0092FF] px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:bg-[#0077DB] disabled:opacity-60"
+                className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#0092FF] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#0077DB] disabled:opacity-60"
               >
-                <span>{submitting ? 'Entering Workspace...' : 'Sign In to Workspace'}</span>
+                <span>{submitting ? 'Signing in...' : 'Sign in'}</span>
                 <ArrowRight className="h-4 w-4" />
               </button>
             </form>
@@ -384,35 +337,29 @@ export function LoginView() {
                 <div className="w-full border-t border-neutral-200" />
               </div>
               <div className="relative flex justify-center text-[11px]">
-                <span className="bg-white px-2.5 font-medium text-neutral-400">
-                  Instant Enterprise Access
-                </span>
+                <span className="bg-white px-2.5 text-neutral-400">or</span>
               </div>
             </div>
 
             <button
               type="button"
               data-testid="login-sso-btn"
-              onClick={() => completeSignIn('engineering@appinventiv.com', 'Appinventiv Engineer')}
-              className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-2.5 text-xs font-semibold text-neutral-800 transition hover:border-[#0092FF]/40 hover:bg-[#EFF8FF] hover:text-[#07162E]"
+              onClick={() => completeSignIn('engineering@appinventiv.com', 'Appinventiv Team')}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-neutral-200 bg-white px-4 py-2.5 text-xs font-semibold text-neutral-800 transition hover:bg-neutral-50"
             >
-              <AppinventivIcon size={20} className="rounded-md p-0.5 ring-neutral-200" />
-              <span>Continue with Appinventiv SSO</span>
+              <AppinventivIcon size={18} className="rounded p-0.5 ring-neutral-200 shadow-none" />
+              <span>Continue with SSO</span>
             </button>
 
-            <div className="mt-5 flex items-center justify-between border-t border-neutral-100 pt-4 text-[11px] text-neutral-500">
-              <span className="inline-flex items-center gap-1 text-emerald-700">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Zero-Trust Pipeline
-              </span>
-              <Link href="/dashboard" className="font-semibold text-[#0077DB] hover:underline">
-                Skip to Overview →
+            <div className="mt-5 flex justify-end border-t border-neutral-100 pt-4 text-[11px]">
+              <Link href="/dashboard" className="font-medium text-neutral-500 hover:text-[#0077DB]">
+                Go to dashboard →
               </Link>
             </div>
           </div>
 
           <p className="mt-6 text-center text-[11px] text-neutral-400">
-            © {new Date().getFullYear()} Appinventiv Technologies. All rights reserved.
+            © {new Date().getFullYear()} Appinventiv
           </p>
         </div>
       </main>
