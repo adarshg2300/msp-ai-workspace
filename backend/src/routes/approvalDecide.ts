@@ -11,6 +11,7 @@ import {
   type EscalationAiConfigInput,
 } from '@/server/repositories/mspRepository';
 import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
+import { distillKnowledgeFromApprovalRejection } from '@/server/ai/projectMemory';
 
 export const dynamic = 'force-dynamic';
 
@@ -79,6 +80,24 @@ export async function POST(
     });
     if (!result.ok) {
       return errorJson(result.code, result.message, result.status);
+    }
+
+    if (body.decision === 'Rejected') {
+      const rejectedDetail = await getTicketDetail(
+        auth.ctx.tenantId,
+        result.approval.ticketId
+      ).catch(() => null);
+      if (rejectedDetail?.ticket.projectId) {
+        await distillKnowledgeFromApprovalRejection({
+          tenantId: auth.ctx.tenantId,
+          projectId: rejectedDetail.ticket.projectId,
+          ticketKey: rejectedDetail.ticket.ticketKey,
+          ticketTitle: rejectedDetail.ticket.title,
+          reason: body.reason.trim(),
+          actor: auth.ctx.actor,
+          relatedFiles: rejectedDetail.ticket.relevantModules || [],
+        }).catch(() => 0);
+      }
     }
 
     if (body.decision === 'Approved') {

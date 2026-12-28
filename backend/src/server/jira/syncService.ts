@@ -11,6 +11,7 @@ import {
 } from '@/server/repositories/mspRepository';
 import { redactSecretsInText, validateExternalHttpsUrl } from '@/server/security/secretVault';
 import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
+import { routeIncomingTicketToRepository } from '@/server/workflow/repoRouter';
 
 export interface JiraSyncResult {
   ok: true;
@@ -333,6 +334,7 @@ export async function syncJiraIssuesForTenant(
                 'project',
                 'reporter',
                 'labels',
+                'components',
               ],
             }),
           });
@@ -428,6 +430,8 @@ export async function syncJiraIssuesForTenant(
               issuetype?: { name?: string };
               project?: { key?: string };
               reporter?: { displayName?: string };
+              labels?: string[];
+              components?: Array<{ name?: string }>;
             };
           }>;
         };
@@ -474,6 +478,21 @@ export async function syncJiraIssuesForTenant(
             `Synced automatically from Jira Cloud (${baseUrl}/browse/${issueKey}).`
           );
           const sections = extractJiraRequirementSections(parsedDesc);
+          const issueTitle = issue.fields?.summary || `Jira Issue ${issueKey}`;
+          const issueLabels = Array.isArray(issue.fields?.labels) ? issue.fields.labels : [];
+          const issueComponents = Array.isArray(issue.fields?.components)
+            ? issue.fields.components.map((c) => c?.name || '').filter(Boolean)
+            : [];
+
+          const routing = routeIncomingTicketToRepository(targetProject, {
+            title: issueTitle,
+            description: sections.description,
+            labels: issueLabels,
+            components: issueComponents,
+          });
+
+          const routedRepo = routing.matched ? routing.repo : null;
+          const isAmbiguousMultiRepo = routing.ambiguous;
 
           const created = await createTicket(
             tenantId,
@@ -481,7 +500,7 @@ export async function syncJiraIssuesForTenant(
             {
               projectId: targetProject?.id,
               ticketKey: issueKey,
-              title: issue.fields?.summary || `Jira Issue ${issueKey}`,
+              title: issueTitle,
               description: sections.description,
               expectedBehaviour: sections.expectedBehaviour || undefined,
               rawAcceptanceCriteria:
@@ -491,11 +510,18 @@ export async function syncJiraIssuesForTenant(
               category: mapJiraIssueType(issue.fields?.issuetype?.name),
               priority: mapJiraPriority(issue.fields?.priority?.name),
               risk: 'low',
-              repositoryName:
-                targetProject?.integrationConfig.githubRepo ||
-                targetProject?.repositories[0]?.fullName ||
-                envRepo,
-              targetBranch: targetProject?.integrationConfig.workingBranch?.trim() || 'develop',
+              repositoryId: routedRepo?.id,
+              repositoryName: isAmbiguousMultiRepo
+                ? ''
+                : routedRepo?.fullName ||
+                  targetProject?.integrationConfig.githubRepo ||
+                  targetProject?.repositories[0]?.fullName ||
+                  envRepo,
+              allowUnresolvedRepo: isAmbiguousMultiRepo,
+              targetBranch:
+                routedRepo?.defaultBranch?.trim() ||
+                targetProject?.integrationConfig.workingBranch?.trim() ||
+                'develop',
             }
           );
 

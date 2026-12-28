@@ -19,6 +19,9 @@ import type {
   ProdConnectionConfig,
   ProdLiveSnapshot,
   Project,
+  Repository,
+  RepositoryInput,
+  RepositoryRole,
   Ticket,
   ToastNotification,
   UserRole,
@@ -145,6 +148,21 @@ export interface EscalationAiOverride {
   activeAiKeyId?: string;
 }
 
+export interface ClarificationAttachmentInput {
+  name: string;
+  mimeType?: string;
+  contentBase64?: string;
+  textContent?: string;
+}
+
+export interface ClarificationSubmitOptions {
+  attachments?: ClarificationAttachmentInput[];
+  links?: string[];
+  additionalNotes?: string;
+  saveAsProjectRule?: boolean;
+  selectedRepositoryId?: string;
+}
+
 interface WorkspaceContextValue {
   state: WorkspaceState;
   hydrated: boolean;
@@ -165,6 +183,9 @@ interface WorkspaceContextValue {
   trackerTicketId: string | null;
   taskCreatedPopup: TaskCreatedPopupInfo | null;
   dismissedPopupTicketId: string | null;
+  clarificationModalTicketId: string | null;
+  openClarificationModal: (ticketId: string) => void;
+  dismissClarificationModal: () => void;
   startAutoRun: (ticketId?: string, preloadedAutoRun?: Partial<AutoRunState>) => void;
   startAutoPipeline: (ticketId?: string) => Promise<void>;
   pauseAutoRun: () => void;
@@ -192,7 +213,11 @@ interface WorkspaceContextValue {
   restartScenario: () => EngineActionResult;
   resetDemoWorkspace: () => void;
   // Interactions
-  answerClarification: (ticketId: string, answers: Record<string, string>) => EngineActionResult;
+  answerClarification: (
+    ticketId: string,
+    answers: Record<string, string>,
+    options?: ClarificationSubmitOptions
+  ) => EngineActionResult;
   triggerClarificationTimer: (ticketId: string, mode: '24h_reminder' | '72h_stalled') => EngineActionResult;
   actOnApproval: (
     approvalId: string,
@@ -230,6 +255,20 @@ interface WorkspaceContextValue {
   // Projects, Integrations, Settings, Budget
   createDemoProject: (project: Omit<Project, 'id' | 'tenantId'>) => { ok: boolean; message: string };
   deleteProject: (projectId: string) => Promise<{ ok: boolean; message: string }>;
+  addProjectRepository: (
+    projectId: string,
+    repo: RepositoryInput
+  ) => Promise<{ ok: boolean; message: string; repository?: Repository }>;
+  updateProjectRepository: (
+    projectId: string,
+    repoId: string,
+    updates: Partial<RepositoryInput>
+  ) => Promise<{ ok: boolean; message: string; repository?: Repository }>;
+  removeProjectRepository: (
+    projectId: string,
+    repoId: string,
+    options?: { archiveOnly?: boolean }
+  ) => Promise<{ ok: boolean; message: string; action?: 'deleted' | 'archived' }>;
   updateProjectBranches: (
     projectId: string,
     branches: { workingBranch: string; protectedBranch: string }
@@ -275,6 +314,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [trackerTicketId, setTrackerTicketId] = useState<string | null>(null);
   const [taskCreatedPopup, setTaskCreatedPopup] = useState<TaskCreatedPopupInfo | null>(null);
   const [dismissedPopupTicketId, setDismissedPopupTicketId] = useState<string | null>(null);
+  const [clarificationModalTicketId, setClarificationModalTicketId] = useState<string | null>(null);
+  const autoOpenedClarificationKeysRef = useRef<Set<string>>(new Set());
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -291,6 +332,29 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const localPauseOverrideRef = useRef<{ ticketId: string; untilMs: number } | null>(null);
   const lastNotifiedBackendStateRef = useRef<Record<string, string>>({});
   const jiraAutoSyncedOnBootRef = useRef(false);
+
+  const openClarificationModal = useCallback((ticketId: string) => {
+    setClarificationModalTicketId(ticketId);
+  }, []);
+
+  const dismissClarificationModal = useCallback(() => {
+    setClarificationModalTicketId(null);
+  }, []);
+
+  // Automatically open the Human Clarification Popup when a Production ticket pauses in NEEDS_INFO
+  useEffect(() => {
+    if (state.appMode !== 'prod') return;
+    const needsInfoTicket = state.tickets.find(
+      (t) => t.tenantId === state.activeTenantId && t.state === 'NEEDS_INFO'
+    );
+    if (!needsInfoTicket) return;
+    const latestSpec = needsInfoTicket.requirementSpecs[needsInfoTicket.requirementSpecs.length - 1];
+    const key = `${needsInfoTicket.id}:v${latestSpec?.version ?? 1}`;
+    if (!autoOpenedClarificationKeysRef.current.has(key)) {
+      autoOpenedClarificationKeysRef.current.add(key);
+      setClarificationModalTicketId(needsInfoTicket.id);
+    }
+  }, [state.appMode, state.activeTenantId, state.tickets]);
 
   const notify = useCallback((level: EventLevel, title: string, message: string) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -475,11 +539,24 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           new Set([projectProtectedBranch, 'master', 'main', projectWorkingBranch])
         );
 
-        const dbRepos = Array.isArray(p.repositories)
+        const dbRepos: Repository[] = Array.isArray(p.repositories)
           ? (p.repositories as Array<Record<string, unknown>>).map((r) => ({
               id: String(r.id),
               name: String(r.name),
               fullName: String(r.fullName),
+              role: (r.role as RepositoryRole | undefined) || 'other',
+              label: typeof r.label === 'string' ? r.label : '',
+              gitProvider: r.gitProvider === 'gitlab' ? 'gitlab' : 'github',
+              gitlabBaseUrl: typeof r.gitlabBaseUrl === 'string' ? r.gitlabBaseUrl : '',
+              hasTokenOverride: Boolean(r.hasTokenOverride),
+              tokenOverrideMask:
+                typeof r.tokenOverrideMask === 'string' ? r.tokenOverrideMask : undefined,
+              routingTags: Array.isArray(r.routingTags) ? (r.routingTags as string[]) : [],
+              techStack: Array.isArray(r.techStack) ? (r.techStack as string[]) : [],
+              testCommand: typeof r.testCommand === 'string' ? r.testCommand : '',
+              description: typeof r.description === 'string' ? r.description : '',
+              isDefault: Boolean(r.isDefault),
+              isActive: r.isActive === undefined ? true : Boolean(r.isActive),
               defaultBranch: String(r.defaultBranch || projectWorkingBranch),
               protectedBranches: Array.isArray(r.protectedBranches)
                 ? (r.protectedBranches as string[])
@@ -491,7 +568,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           : [];
 
         const repoFromInt = rawInt?.githubRepo?.trim();
-        const resolvedRepos =
+        const resolvedRepos: Repository[] =
           dbRepos.length > 0
             ? dbRepos
             : repoFromInt
@@ -500,6 +577,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                   id: `repo-${String(p.id)}`,
                   name: repoFromInt.split('/').pop() || repoFromInt,
                   fullName: repoFromInt,
+                  role: 'other',
+                  isDefault: true,
+                  isActive: true,
                   defaultBranch: projectWorkingBranch,
                   protectedBranches: defaultProtectedList,
                   connectionState: 'Connected' as const,
@@ -513,6 +593,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                   id: `repo-${String(p.id)}`,
                   name: String(live.githubRepo),
                   fullName: `${live.githubOrg}/${live.githubRepo}`,
+                  role: 'other',
+                  isDefault: true,
+                  isActive: true,
                   defaultBranch: projectWorkingBranch,
                   protectedBranches: defaultProtectedList,
                   connectionState: 'Connected' as const,
@@ -626,6 +709,18 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             }))
           : [];
 
+        const matchedProj = liveProjects.find((lp) => lp.id === String(t.projectId || ''));
+        const rawRepoName = String(t.repositoryName || '');
+        const resolvedTicketRepoId =
+          (typeof t.repositoryId === 'string' && t.repositoryId.trim()) ||
+          matchedProj?.repositories.find(
+            (r) =>
+              rawRepoName &&
+              (r.fullName.toLowerCase() === rawRepoName.toLowerCase() ||
+                r.name.toLowerCase() === rawRepoName.toLowerCase())
+          )?.id ||
+          '';
+
         return {
           id: String(t.id),
           tenantId: String(t.tenantId || 'tenant-msp-default'),
@@ -635,8 +730,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           description: String(t.description || ''),
           category: (t.category as Ticket['category']) || 'Bug fix',
           projectId: String(t.projectId || ''),
-          repositoryId: `repo-${String(t.projectId || '')}`,
-          repositoryName: String(t.repositoryName || ''),
+          repositoryId: resolvedTicketRepoId,
+          repositoryName: rawRepoName,
           priority: (t.priority as Ticket['priority']) || 'Medium',
           risk: (t.risk as Ticket['risk']) || 'low',
           reporter: String(t.reporter || 'Workspace Admin'),
@@ -1066,14 +1161,32 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     async (
       ticketId: string,
       clarificationAnswers?: Record<string, string>,
-      silentSuccessToast = false
+      silentSuccessToast = false,
+      clarificationOptions?: ClarificationSubmitOptions
     ): Promise<{ ok: boolean; ticketState?: string; errorCode?: string; message: string }> => {
       setProdActionLoading(true);
       try {
+        const payload: Record<string, unknown> = {};
+        if (clarificationAnswers) payload.clarificationAnswers = clarificationAnswers;
+        if (clarificationOptions?.attachments?.length) {
+          payload.clarificationAttachments = clarificationOptions.attachments;
+        }
+        if (clarificationOptions?.links?.length) {
+          payload.clarificationLinks = clarificationOptions.links;
+        }
+        if (clarificationOptions?.additionalNotes?.trim()) {
+          payload.additionalNotes = clarificationOptions.additionalNotes.trim();
+        }
+        if (typeof clarificationOptions?.saveAsProjectRule === 'boolean') {
+          payload.saveAsProjectRule = clarificationOptions.saveAsProjectRule;
+        }
+        if (clarificationOptions?.selectedRepositoryId?.trim()) {
+          payload.selectedRepositoryId = clarificationOptions.selectedRepositoryId.trim();
+        }
         const res = await fetch(`/api/prod/tickets/${encodeURIComponent(ticketId)}/step`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(clarificationAnswers ? { clarificationAnswers } : {}),
+          body: JSON.stringify(payload),
         });
         const json = await res.json();
         await refreshProdStatus();
@@ -1609,26 +1722,55 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   }, [clearPopupDismissal, notify, refreshProdStatus]);
 
   const answerClarification = useCallback(
-    (ticketId: string, answers: Record<string, string>): EngineActionResult => {
+    (
+      ticketId: string,
+      answers: Record<string, string>,
+      options?: ClarificationSubmitOptions
+    ): EngineActionResult => {
       const current = stateRef.current;
       const shouldResume =
         autoRunRef.current.ticketId === ticketId && autoRunRef.current.status === 'waiting_human';
       if (current.appMode === 'prod') {
-        void executeProdStep(ticketId, answers).then((r) => {
-          if (r.ok && shouldResume) {
+        setClarificationModalTicketId(null);
+        void executeProdStep(ticketId, answers, false, options).then((r) => {
+          if (r.ok) {
             startAutoRun(ticketId);
           }
         });
-        return { state: current, ok: true, level: 'INFO', message: 'Submitting clarification answers to PostgreSQL...' };
+        return {
+          state: current,
+          ok: true,
+          level: 'INFO',
+          message: 'Submitting clarification answers & references to PostgreSQL...',
+        };
+      }
+      const enrichedAnswers: Record<string, string> = { ...answers };
+      if (options?.additionalNotes?.trim() || options?.links?.length || options?.attachments?.length) {
+        const refSummary = [
+          options.additionalNotes?.trim() ? `Notes: ${options.additionalNotes.trim()}` : '',
+          options.links?.length ? `Links: ${options.links.join(', ')}` : '',
+          options.attachments?.length
+            ? `Docs: ${options.attachments.map((a) => a.name).join(', ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' | ');
+        const firstKey = Object.keys(enrichedAnswers)[0];
+        if (firstKey && refSummary) {
+          enrichedAnswers[firstKey] = `${enrichedAnswers[firstKey]} (${refSummary})`;
+        }
       }
       const res = submitClarificationAnswers(
         current,
         ticketId,
-        answers,
+        enrichedAnswers,
         current.currentUserName,
         current.currentUserRole
       );
       setState(res.state);
+      if (res.ok) {
+        setClarificationModalTicketId(null);
+      }
       if (res.ok && shouldResume) {
         setAutoRun((prev) => ({
           ...prev,
@@ -2170,6 +2312,270 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [notify, refreshProdStatus]
   );
 
+  const addProjectRepository = useCallback(
+    async (
+      projectId: string,
+      repo: RepositoryInput
+    ): Promise<{ ok: boolean; message: string; repository?: Repository }> => {
+      const current = stateRef.current;
+      const perm = assertAuthorized(current.currentUserRole, 'settings:edit', 'add project repository');
+      if (!perm.allowed) {
+        notify('BLOCKED', 'Permission Denied', perm.reason);
+        return { ok: false, message: perm.reason };
+      }
+
+      const fullName = (repo.fullName || '').trim();
+      const workingBranch = (repo.workingBranch || 'develop').trim();
+      const protectedBranch = (repo.protectedBranch || 'master').trim() || 'master';
+      if (!fullName) {
+        return { ok: false, message: 'Repository slug/URL is required.' };
+      }
+      if (
+        ['master', 'main'].includes(workingBranch.toLowerCase()) ||
+        workingBranch.toLowerCase() === protectedBranch.toLowerCase()
+      ) {
+        const msg = `Working branch ("${workingBranch}") cannot be master/main or equal to protected branch ("${protectedBranch}").`;
+        notify('BLOCKED', 'Invalid Branch Policy', msg);
+        return { ok: false, message: msg };
+      }
+
+      if (current.appMode === 'prod') {
+        setProdActionLoading(true);
+        try {
+          const res = await fetch(
+            `/api/prod/projects/${encodeURIComponent(projectId)}/repositories`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(repo),
+            }
+          );
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok || !json?.ok) {
+            const msg = json?.error?.message || 'Failed to add repository.';
+            notify('ERROR', 'Add Repository Failed', msg);
+            return { ok: false, message: msg };
+          }
+          await refreshProdStatus();
+          const created = json.data?.repository as Repository | undefined;
+          const msg = `Added repository "${created?.fullName || fullName}".`;
+          notify('SUCCESS', 'Repository Added', msg);
+          return { ok: true, message: msg, repository: created };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Network error adding repository.';
+          notify('ERROR', 'Add Repository Failed', msg);
+          return { ok: false, message: msg };
+        } finally {
+          setProdActionLoading(false);
+        }
+      }
+
+      const targetProj = current.projects.find((p) => p.id === projectId);
+      if (!targetProj) return { ok: false, message: 'Project not found.' };
+      if (
+        targetProj.repositories.some(
+          (r) => r.fullName.toLowerCase() === fullName.toLowerCase()
+        )
+      ) {
+        return { ok: false, message: `Repository "${fullName}" already exists on this project.` };
+      }
+      const shortName = repo.name?.trim() || fullName.split('/').pop() || fullName;
+      const newRepo: Repository = {
+        id: `repo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: shortName,
+        fullName,
+        role: repo.role || 'other',
+        label: repo.label?.trim() || '',
+        gitProvider: repo.gitProvider || 'github',
+        gitlabBaseUrl: repo.gitlabBaseUrl?.trim() || '',
+        hasTokenOverride: Boolean(repo.gitToken?.trim()),
+        routingTags: repo.routingTags || [],
+        techStack: repo.techStack || [],
+        testCommand: repo.testCommand?.trim() || '',
+        description: repo.description?.trim() || '',
+        isDefault: Boolean(repo.isDefault || targetProj.repositories.length === 0),
+        isActive: true,
+        defaultBranch: workingBranch,
+        protectedBranches: Array.from(new Set([protectedBranch, 'master', 'main', workingBranch])),
+        connectionState: 'Connected (demo)',
+        lastSyncedAt: new Date().toISOString(),
+        activeModuleLocks: [],
+      };
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) =>
+          p.id !== projectId
+            ? p
+            : {
+                ...p,
+                repositories: [
+                  ...p.repositories.map((r) => (newRepo.isDefault ? { ...r, isDefault: false } : r)),
+                  newRepo,
+                ],
+              }
+        ),
+      }));
+      const msg = `Added repository "${newRepo.fullName}".`;
+      notify('SUCCESS', 'Repository Added', msg);
+      return { ok: true, message: msg, repository: newRepo };
+    },
+    [notify, refreshProdStatus]
+  );
+
+  const updateProjectRepository = useCallback(
+    async (
+      projectId: string,
+      repoId: string,
+      updates: Partial<RepositoryInput>
+    ): Promise<{ ok: boolean; message: string; repository?: Repository }> => {
+      const current = stateRef.current;
+      const perm = assertAuthorized(current.currentUserRole, 'settings:edit', 'update project repository');
+      if (!perm.allowed) {
+        notify('BLOCKED', 'Permission Denied', perm.reason);
+        return { ok: false, message: perm.reason };
+      }
+
+      if (current.appMode === 'prod') {
+        setProdActionLoading(true);
+        try {
+          const res = await fetch(
+            `/api/prod/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}`,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(updates),
+            }
+          );
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok || !json?.ok) {
+            const msg = json?.error?.message || 'Failed to update repository.';
+            notify('ERROR', 'Update Repository Failed', msg);
+            return { ok: false, message: msg };
+          }
+          await refreshProdStatus();
+          const updated = json.data?.repository as Repository | undefined;
+          const msg = `Updated repository "${updated?.fullName || repoId}".`;
+          notify('SUCCESS', 'Repository Updated', msg);
+          return { ok: true, message: msg, repository: updated };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Network error updating repository.';
+          notify('ERROR', 'Update Repository Failed', msg);
+          return { ok: false, message: msg };
+        } finally {
+          setProdActionLoading(false);
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) => {
+          if (p.id !== projectId) return p;
+          return {
+            ...p,
+            repositories: p.repositories.map((r) => {
+              if (r.id !== repoId) {
+                return updates.isDefault ? { ...r, isDefault: false } : r;
+              }
+              const nextWorking = updates.workingBranch?.trim() || r.defaultBranch;
+              const nextProt = updates.protectedBranch?.trim() || 'master';
+              const nextFull = updates.fullName?.trim() || r.fullName;
+              return {
+                ...r,
+                name: updates.name?.trim() || nextFull.split('/').pop() || r.name,
+                fullName: nextFull,
+                role: updates.role ?? r.role,
+                label: updates.label ?? r.label,
+                gitProvider: updates.gitProvider ?? r.gitProvider,
+                gitlabBaseUrl: updates.gitlabBaseUrl ?? r.gitlabBaseUrl,
+                routingTags: updates.routingTags ?? r.routingTags,
+                techStack: updates.techStack ?? r.techStack,
+                testCommand: updates.testCommand ?? r.testCommand,
+                description: updates.description ?? r.description,
+                isDefault: updates.isDefault ?? r.isDefault,
+                isActive: updates.isActive ?? r.isActive,
+                defaultBranch: nextWorking,
+                protectedBranches: Array.from(
+                  new Set([nextProt, 'master', 'main', nextWorking])
+                ),
+              };
+            }),
+          };
+        }),
+      }));
+      const msg = 'Repository updated.';
+      notify('SUCCESS', 'Repository Updated', msg);
+      return { ok: true, message: msg };
+    },
+    [notify, refreshProdStatus]
+  );
+
+  const removeProjectRepository = useCallback(
+    async (
+      projectId: string,
+      repoId: string,
+      options?: { archiveOnly?: boolean }
+    ): Promise<{ ok: boolean; message: string; action?: 'deleted' | 'archived' }> => {
+      const current = stateRef.current;
+      const perm = assertAuthorized(current.currentUserRole, 'settings:edit', 'remove project repository');
+      if (!perm.allowed) {
+        notify('BLOCKED', 'Permission Denied', perm.reason);
+        return { ok: false, message: perm.reason };
+      }
+
+      if (current.appMode === 'prod') {
+        setProdActionLoading(true);
+        try {
+          const qs = options?.archiveOnly ? '?archive=true' : '';
+          const res = await fetch(
+            `/api/prod/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}${qs}`,
+            { method: 'DELETE' }
+          );
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok || !json?.ok) {
+            const msg = json?.error?.message || 'Could not remove repository.';
+            notify('BLOCKED', 'Repository Action Blocked', msg);
+            return { ok: false, message: msg };
+          }
+          await refreshProdStatus();
+          const action = (json.data?.action as 'deleted' | 'archived' | undefined) ?? 'deleted';
+          const msg = action === 'archived' ? 'Repository archived.' : 'Repository removed.';
+          notify('SUCCESS', action === 'archived' ? 'Repository Archived' : 'Repository Removed', msg);
+          return { ok: true, message: msg, action };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Network error removing repository.';
+          notify('ERROR', 'Remove Repository Failed', msg);
+          return { ok: false, message: msg };
+        } finally {
+          setProdActionLoading(false);
+        }
+      }
+
+      setState((prev) => ({
+        ...prev,
+        projects: prev.projects.map((p) => {
+          if (p.id !== projectId) return p;
+          if (options?.archiveOnly) {
+            return {
+              ...p,
+              repositories: p.repositories.map((r) =>
+                r.id === repoId ? { ...r, isActive: false, isDefault: false } : r
+              ),
+            };
+          }
+          return {
+            ...p,
+            repositories: p.repositories.filter((r) => r.id !== repoId),
+          };
+        }),
+      }));
+      const action = options?.archiveOnly ? 'archived' : 'deleted';
+      const msg = action === 'archived' ? 'Repository archived.' : 'Repository removed.';
+      notify('SUCCESS', action === 'archived' ? 'Repository Archived' : 'Repository Removed', msg);
+      return { ok: true, message: msg, action };
+    },
+    [notify, refreshProdStatus]
+  );
+
   const updateProjectBranches = useCallback(
     async (
       projectId: string,
@@ -2616,6 +3022,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     trackerTicketId,
     taskCreatedPopup,
     dismissedPopupTicketId,
+    clarificationModalTicketId,
+    openClarificationModal,
+    dismissClarificationModal,
     startAutoRun,
     startAutoPipeline,
     pauseAutoRun,
@@ -2650,6 +3059,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     syncJiraTickets,
     createDemoProject,
     deleteProject,
+    addProjectRepository,
+    updateProjectRepository,
+    removeProjectRepository,
     updateProjectBranches,
     switchProjectAiKey,
     toggleIntegration,

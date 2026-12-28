@@ -74,12 +74,19 @@ export function validateCreateTaskInput(
     errors.projectId = 'Selected project is invalid or unavailable in the current tenant.';
   }
 
+  const activeRepos = (project?.repositories ?? []).filter((r) => r.isActive !== false);
+  const isMultiRepo = activeRepos.length > 1;
   const repository = project?.repositories.find((r) => r.id === input.repositoryId);
   const hasIntegrationRepo = Boolean(project?.integrationConfig?.githubRepo?.trim());
   if (!repository) {
-    if (!hasIntegrationRepo) {
+    if (isMultiRepo) {
+      errors.repositoryId =
+        'This project has multiple repositories (e.g. Web, Mobile, Backend). Explicitly select the target repository to prevent wrong-repo changes.';
+    } else if (!hasIntegrationRepo) {
       errors.repositoryId = 'A valid repository must be selected.';
     }
+  } else if (repository.isActive === false) {
+    errors.repositoryId = `Repository "${repository.fullName}" is archived and cannot receive new tasks.`;
   } else if (
     repository.connectionState !== 'Connected' &&
     repository.connectionState !== 'Connected (demo)'
@@ -104,14 +111,17 @@ export function validateCreateTaskInput(
   }
 
   const projectWorkingBranch =
+    repository?.defaultBranch?.trim() ||
     project?.integrationConfig?.workingBranch?.trim() ||
     project?.repositories[0]?.defaultBranch?.trim() ||
     'develop';
-  const projectProtectedBranch =
-    project?.integrationConfig?.protectedBranch?.trim() || 'master';
+  const repoPrimaryProtected =
+    repository?.protectedBranches?.find((b) => ['master', 'main'].includes(b.toLowerCase())) ||
+    project?.integrationConfig?.protectedBranch?.trim() ||
+    'master';
   const branchCheck = validateBranchTarget(input.targetBranch, {
     allowedTargetBranch: projectWorkingBranch,
-    protectedBranch: projectProtectedBranch,
+    protectedBranch: repoPrimaryProtected,
   });
   if (!branchCheck.allowed) {
     errors.targetBranch =

@@ -21,6 +21,7 @@ interface ProdCreateTicketBody {
   category?: TicketCategory;
   priority?: PriorityLevel;
   risk?: RiskLevel;
+  repositoryId?: string;
   repositoryName?: string;
   targetBranch?: string;
   expectedBehaviour?: string;
@@ -158,11 +159,32 @@ export async function POST(request: Request) {
       project?.integrationConfig.jiraSiteUrl ||
       process.env.JIRA_BASE_URL ||
       '';
+    const activeRepos = (project?.repositories ?? []).filter((r) => r.isActive !== false);
+    const isMultiRepo = activeRepos.length > 1;
+    const explicitRepo =
+      (body.repositoryId?.trim()
+        ? project?.repositories.find((r) => r.id === body.repositoryId?.trim())
+        : undefined) ??
+      (body.repositoryName?.trim()
+        ? project?.repositories.find(
+            (r) =>
+              r.fullName.toLowerCase() === body.repositoryName?.trim().toLowerCase() ||
+              r.name.toLowerCase() === body.repositoryName?.trim().toLowerCase()
+          )
+        : undefined);
     const repoName =
+      explicitRepo?.fullName ||
       body.repositoryName?.trim() ||
-      project?.integrationConfig.githubRepo ||
-      project?.repositories[0]?.fullName ||
-      '';
+      (isMultiRepo
+        ? ''
+        : project?.integrationConfig.githubRepo ||
+          project?.repositories[0]?.fullName ||
+          '');
+    const resolvedTargetBranch =
+      body.targetBranch?.trim() ||
+      explicitRepo?.defaultBranch?.trim() ||
+      project?.integrationConfig.workingBranch?.trim() ||
+      'develop';
 
     let finalTicketKey = body.ticketKey?.trim().toUpperCase() || '';
     let jiraIssueUrl: string | null = null;
@@ -230,11 +252,9 @@ export async function POST(request: Request) {
       category: body.category ?? 'Small feature',
       priority: body.priority ?? 'Medium',
       risk: body.risk ?? 'low',
+      repositoryId: explicitRepo?.id || body.repositoryId?.trim() || undefined,
       repositoryName: repoName,
-      targetBranch:
-        body.targetBranch?.trim() ||
-        project?.integrationConfig.workingBranch?.trim() ||
-        'develop',
+      targetBranch: resolvedTargetBranch,
       expectedBehaviour: body.expectedBehaviour,
       rawAcceptanceCriteria: body.rawAcceptanceCriteria?.filter((c) => c.trim()),
       relevantModules: body.relevantModules?.filter((m) => m.trim()),

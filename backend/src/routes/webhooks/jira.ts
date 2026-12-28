@@ -1,3 +1,4 @@
+import type { RequirementSpec } from '@/domain/contracts/schemas';
 import type { PriorityLevel, TicketCategory } from '@/domain/models/types';
 import { dbQuery, isDatabaseConfigured } from '@/server/db/pool';
 import { errorJson, okJson } from '@/server/http/response';
@@ -5,6 +6,10 @@ import {
   extractJiraRequirementSections,
   parseJiraDescription,
 } from '@/server/jira/adfParser';
+import {
+  isMspBotCommentBody,
+  parseHumanJiraClarificationComment,
+} from '@/server/jira/commentService';
 import {
   createTicket,
   getProjectByKey,
@@ -19,6 +24,11 @@ import {
   verifyHmacSha256,
 } from '@/server/webhooks/verifySignature';
 import { scheduleTicketAutoRun } from '@/server/workflow/autoRunner';
+import {
+  parseRepositorySelectionFromAnswer,
+  routeIncomingTicketToRepository,
+} from '@/server/workflow/repoRouter';
+import { executeProdTicketStep } from '@/server/workflow/stepExecutor';
 
 interface JiraWebhookPayload {
   webhookEvent?: string;
@@ -29,6 +39,7 @@ interface JiraWebhookPayload {
       summary?: string;
       description?: unknown;
       labels?: string[];
+      components?: Array<{ name?: string }>;
       priority?: { name?: string };
       issuetype?: { name?: string };
       project?: { key?: string };
@@ -36,7 +47,7 @@ interface JiraWebhookPayload {
   };
   user?: { displayName?: string; accountId?: string };
   actor?: { displayName?: string };
-  comment?: { author?: { displayName?: string } };
+  comment?: { author?: { displayName?: string }; body?: unknown };
 }
 
 function mapJiraPriority(name?: string): PriorityLevel {
@@ -143,7 +154,7 @@ export async function POST(request: Request) {
     payload.actor?.displayName ||
     payload.user?.displayName;
 
-  if (isBotActor(actor)) {
+  if (isBotActor(actor) || isMspBotCommentBody(payload.comment?.body)) {
     return okJson({
       decision: 'IGNORED_BOT',
       deliveryId,
@@ -157,10 +168,61 @@ export async function POST(request: Request) {
   const ticketKey = payload.issue?.key ?? 'UNKNOWN';
   const eventName = payload.webhookEvent ?? 'jira:issue_updated';
 
+  // If a human replies with a Jira comment on a ticket paused in NEEDS_INFO, auto-resume A1!
+  let clarificationResumed = false;
+  if (
+    ticketKey !== 'UNKNOWN' &&
+    payload.comment?.body &&
+    (eventName === 'comment_created' || eventName === 'jira:issue_updated')
+  ) {
+    try {
+      const existing = await getTicketDetail('tenant-msp-default', ticketKey);
+      if (existing && existing.ticket.state === 'NEEDS_INFO') {
+        const latestSpec = [...existing.contracts]
+          .reverse()
+          .find((c) => c.contractKind === 'RequirementSpec')?.payload as RequirementSpec | undefined;
+        const parsedReply = parseHumanJiraClarificationComment(
+          payload.comment.body,
+          latestSpec?.open_questions || []
+        );
+        const targetProject =
+          matchedProject ||
+          (await listProjects('tenant-msp-default').catch(() => [])).find(
+            (p) => p.id === existing.ticket.projectId
+          ) ||
+          null;
+        const matchedRepo = targetProject
+          ? parseRepositorySelectionFromAnswer(targetProject, parsedReply.text)
+          : null;
+
+        if (parsedReply.text || matchedRepo) {
+          const stepRes = await executeProdTicketStep({
+            tenantId: 'tenant-msp-default',
+            ticketIdOrKey: existing.ticket.id,
+            actor: actor || 'Jira Comment',
+            clarificationAnswers: parsedReply.answers,
+            additionalNotes: parsedReply.additionalNotes,
+            selectedRepositoryId: matchedRepo?.id,
+          });
+          if (stepRes.ok) {
+            clarificationResumed = true;
+            if (!labels.includes('ai:stop') && process.env.NODE_ENV !== 'test') {
+              await scheduleTicketAutoRun('tenant-msp-default', existing.ticket.id, {
+                actor: actor || 'Jira Comment',
+              });
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[jira-webhook] NEEDS_INFO reply resume warning:', err instanceof Error ? err.message : err);
+    }
+  }
+
   // Persist real incoming Jira issues routed to their matched project in PostgreSQL
-  let syncedToDb = false;
+  let syncedToDb = clarificationResumed;
   let autoStarted = false;
-  if (isDatabaseConfigured() && ticketKey !== 'UNKNOWN') {
+  if (!clarificationResumed && isDatabaseConfigured() && ticketKey !== 'UNKNOWN') {
     try {
       const existing = await getTicketDetail('tenant-msp-default', ticketKey);
       if (!existing && (eventName === 'jira:issue_created' || eventName === 'jira:issue_updated')) {
@@ -172,6 +234,18 @@ export async function POST(request: Request) {
           `Imported automatically from Jira Cloud webhook (${eventName}).`
         );
         const sections = extractJiraRequirementSections(parsedDesc);
+        const components = Array.isArray(payload.issue?.fields?.components)
+          ? payload.issue.fields.components.map((c) => c?.name || '').filter(Boolean)
+          : [];
+        const routing = routeIncomingTicketToRepository(targetProject, {
+          title,
+          description: sections.description,
+          labels,
+          components,
+        });
+        const routedRepo = routing.matched ? routing.repo : null;
+        const isAmbiguousMultiRepo = routing.ambiguous;
+
         const created = await createTicket('tenant-msp-default', actor || 'Jira Webhook', {
           projectId: targetProject?.id,
           ticketKey,
@@ -184,13 +258,20 @@ export async function POST(request: Request) {
               : undefined,
           category: mapJiraIssueType(payload.issue?.fields?.issuetype?.name),
           priority: mapJiraPriority(payload.issue?.fields?.priority?.name),
-          targetBranch: targetProject?.integrationConfig.workingBranch?.trim() || 'develop',
-          repositoryName:
-            targetProject?.integrationConfig.githubRepo ||
-            targetProject?.repositories[0]?.fullName ||
-            (process.env.GITHUB_ORG && process.env.GITHUB_REPO
-              ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
-              : ''),
+          repositoryId: routedRepo?.id,
+          allowUnresolvedRepo: isAmbiguousMultiRepo,
+          targetBranch:
+            routedRepo?.defaultBranch?.trim() ||
+            targetProject?.integrationConfig.workingBranch?.trim() ||
+            'develop',
+          repositoryName: isAmbiguousMultiRepo
+            ? ''
+            : routedRepo?.fullName ||
+              targetProject?.integrationConfig.githubRepo ||
+              targetProject?.repositories[0]?.fullName ||
+              (process.env.GITHUB_ORG && process.env.GITHUB_REPO
+                ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
+                : ''),
         });
         syncedToDb = created.ok;
         if (created.ok && created.ticket.aiEligible && !labels.includes('ai:stop')) {
@@ -232,13 +313,20 @@ export async function POST(request: Request) {
 
   return okJson({
     decision: 'ACCEPTED',
-    action: labels.includes('ai-eligible') || autoStarted ? 'START_WORKFLOW' : 'SIGNAL_TICKET',
+    action: clarificationResumed
+      ? 'CLARIFICATION_RESUMED'
+      : labels.includes('ai-eligible') || autoStarted
+      ? 'START_WORKFLOW'
+      : 'SIGNAL_TICKET',
     deliveryId,
     ticketKey,
     projectKey: projectTag,
     event: eventName,
     syncedToDb,
     autoStarted,
-    temporalCommand: `start_workflow("TicketWorkflow", id="ticket-${ticketKey}")`,
+    clarificationResumed,
+    temporalCommand: clarificationResumed
+      ? `signal("clarification_received") on ticket-${ticketKey}`
+      : `start_workflow("TicketWorkflow", id="ticket-${ticketKey}")`,
   });
 }

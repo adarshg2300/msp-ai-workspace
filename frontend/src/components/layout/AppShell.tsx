@@ -38,6 +38,7 @@ import { HowItWorksModal } from '@/components/shared/HowItWorksModal';
 import { EventLevelBadge } from '@/components/shared/StatusBadges';
 import { TaskTrackerDrawer } from '@/components/tasks/TaskTrackerDrawer';
 import { TaskExecutionPopup } from '@/components/tasks/TaskExecutionPopup';
+import { ClarificationModal } from '@/components/tasks/ClarificationModal';
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -514,6 +515,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Global Floating Task Created & Auto-Run Progress Popup */}
       <TaskExecutionPopup />
+
+      {/* Global Auto-Opening Human Clarification Popup (NEEDS_INFO) */}
+      <ClarificationModal />
 
       {/* Clean Toast Notifications */}
       <div

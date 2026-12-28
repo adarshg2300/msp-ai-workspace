@@ -27,7 +27,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { IntegrationConnectionState, Project } from '@/domain/models/types';
+import type { IntegrationConnectionState, Project, RepositoryInput } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
 import { normalizeGithubRepoSlug } from '@/lib/utils/github';
@@ -39,6 +39,13 @@ import {
   buildCredentialsDraftFromSaved,
   type ProjectCredentialsDraft,
 } from '@/components/shared/ProjectCredentialsFields';
+import {
+  MultiRepoSetupBuilder,
+  ProjectRepositoriesPanel,
+  createEmptyDraftRepo,
+  getRepoRoleBadge,
+  type DraftRepoEntry,
+} from '@/features/projects/components/ProjectRepositoriesPanel';
 
 const READINESS_LABELS: Array<{ key: keyof Project['readiness']; label: string }> = [
   { key: 'rootClaudeMd', label: 'Root CLAUDE.md' },
@@ -57,6 +64,9 @@ export function ProjectsView() {
     tenantProjects,
     createDemoProject,
     deleteProject,
+    addProjectRepository,
+    updateProjectRepository,
+    removeProjectRepository,
     switchProjectAiKey,
     refreshProdStatus,
   } = useWorkspace();
@@ -78,20 +88,10 @@ export function ProjectsView() {
     context: false,
   });
 
-  // Full multi-project form inputs (including per-project encrypted keys, tokens & branch policy)
+  // Full multi-project & multi-repository form inputs (including per-project encrypted keys, tokens & branch policy)
   const [newName, setNewName] = useState('');
   const [newKey, setNewKey] = useState('');
-  const [newRepo, setNewRepo] = useState('');
-  const [newProtectedBranch, setNewProtectedBranch] = useState('master');
-  const [newWorkingBranch, setNewWorkingBranch] = useState('develop');
-  const [modalBranches, setModalBranches] = useState<Array<{ name: string; protected: boolean }>>(
-    []
-  );
-  const [loadingModalBranches, setLoadingModalBranches] = useState(false);
-  const [modalBranchNotice, setModalBranchNotice] = useState<{
-    tone: 'ok' | 'warn' | 'error';
-    text: string;
-  } | null>(null);
+  const [newRepos, setNewRepos] = useState<DraftRepoEntry[]>(() => [createEmptyDraftRepo('web')]);
   const [newCreds, setNewCreds] = useState<ProjectCredentialsDraft>({ aiProvider: 'inherit' });
   const [credsOpen, setCredsOpen] = useState(true);
   const [newStack, setNewStack] = useState('TypeScript, Next.js, PostgreSQL');
@@ -148,11 +148,7 @@ export function ProjectsView() {
   const resetForm = () => {
     setNewName('');
     setNewKey('');
-    setNewRepo('');
-    setNewProtectedBranch('master');
-    setNewWorkingBranch('develop');
-    setModalBranches([]);
-    setModalBranchNotice(null);
+    setNewRepos([createEmptyDraftRepo('web')]);
     setNewCreds({ aiProvider: 'inherit' });
     setCredsOpen(true);
     setNewOverview('');
@@ -168,18 +164,12 @@ export function ProjectsView() {
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newName.trim() || !newKey.trim() || !newRepo.trim()) return;
+    if (!newName.trim() || !newKey.trim()) return;
     setFormError(null);
 
-    const protectedBranch = newProtectedBranch.trim() || 'master';
-    const workingBranch = newWorkingBranch.trim() || 'develop';
-    if (
-      ['master', 'main'].includes(workingBranch.toLowerCase()) ||
-      workingBranch.toLowerCase() === protectedBranch.toLowerCase()
-    ) {
-      setFormError(
-        `Working target branch ("${workingBranch}") cannot be master/main or equal to protected branch ("${protectedBranch}").`
-      );
+    const filledDrafts = newRepos.filter((r) => r.fullName.trim().length > 0);
+    if (filledDrafts.length === 0) {
+      setFormError('Add at least one repository (owner/repo) to create a project.');
       return;
     }
 
@@ -188,24 +178,88 @@ export function ProjectsView() {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    const fullRepoName = normalizeGithubRepoSlug(newRepo, defaultOwner);
-    if (!fullRepoName) {
-      setFormError(
-        'Enter a valid GitHub repository in owner/repo format (or paste a https://github.com/owner/repo URL).'
-      );
-      return;
+
+    const validatedRepoInputs: RepositoryInput[] = [];
+    const seenSlugs = new Set<string>();
+    for (let i = 0; i < filledDrafts.length; i += 1) {
+      const draft = filledDrafts[i];
+      const isGitlab =
+        draft.gitProvider === 'gitlab' ||
+        newCreds.gitProvider === 'gitlab' ||
+        /gitlab/i.test(draft.fullName);
+      const slug = isGitlab
+        ? draft.fullName.trim()
+        : normalizeGithubRepoSlug(draft.fullName, defaultOwner);
+      if (!slug || !slug.includes('/')) {
+        setFormError(
+          `Repository #${i + 1} ("${draft.fullName}") must be in owner/repo format (or paste a full repository URL).`
+        );
+        return;
+      }
+      const dedupKey = slug.toLowerCase();
+      if (seenSlugs.has(dedupKey)) {
+        setFormError(
+          `Duplicate repository "${slug}" detected in project setup. Each repository in a project must be unique.`
+        );
+        return;
+      }
+      seenSlugs.add(dedupKey);
+
+      const prot = draft.protectedBranch.trim() || 'master';
+      const work = draft.workingBranch.trim() || 'develop';
+      if (
+        ['master', 'main'].includes(work.toLowerCase()) ||
+        work.toLowerCase() === prot.toLowerCase()
+      ) {
+        setFormError(
+          `Repository "${slug}": working branch ("${work}") cannot be master/main or equal to protected branch ("${prot}").`
+        );
+        return;
+      }
+
+      validatedRepoInputs.push({
+        fullName: slug,
+        role: draft.role,
+        label: draft.label.trim(),
+        gitProvider: isGitlab ? 'gitlab' : 'github',
+        gitlabBaseUrl: isGitlab
+          ? draft.gitlabBaseUrl.trim() || newCreds.gitlabBaseUrl?.trim() || 'https://gitlab.com'
+          : '',
+        workingBranch: work,
+        protectedBranch: prot,
+        routingTags: draft.routingTags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        techStack: draft.techStack
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        testCommand: draft.testCommand.trim() || newTestCmd.trim(),
+        isDefault: i === 0,
+        isActive: true,
+        ...(isProd && draft.gitToken.trim() ? { gitToken: draft.gitToken.trim() } : {}),
+      });
     }
-    const shortRepoName = fullRepoName.split('/').pop() || fullRepoName;
+
+    const primaryRepo = validatedRepoInputs[0];
+    const fullRepoName = primaryRepo.fullName;
+    const workingBranch = primaryRepo.workingBranch || 'develop';
+    const protectedBranch = primaryRepo.protectedBranch || 'master';
+    const repoListSummary = validatedRepoInputs
+      .map((r) => `[${(r.role || 'repo').toUpperCase()}] ${r.fullName} (PR → ${r.workingBranch})`)
+      .join(', ');
 
     const overviewText =
-      newOverview.trim() || `${newName.trim()} (${fullRepoName}) connected to MSP AI Workspace.`;
+      newOverview.trim() ||
+      `${newName.trim()} (${validatedRepoInputs.length > 1 ? `${validatedRepoInputs.length} repos: ${repoListSummary}` : fullRepoName}) connected to MSP AI Workspace.`;
     const rulesText =
       newBusinessRules.trim() ||
-      `Target ${workingBranch} branch only (never ${protectedBranch}). Keep PR diffs within ${newMaxFiles} files / ${newMaxLines} lines.`;
+      `Target each repository's working branch only (never master/main). Keep PR diffs within ${newMaxFiles} files / ${newMaxLines} lines.`;
     const testGuideText = `Run "${newTestCmd.trim() || 'npm test'}" before code review. Minimum ${newCoveragePct}% changed-line coverage.`;
 
     const contextDocs = {
-      claudeMd: `# CLAUDE.md — ${newName.trim()}\n- Repository: ${fullRepoName}\n- Project Key: ${cleanKey}\n- Overview: ${overviewText}\n- Tech Stack: ${stackList.join(', ')}\n- Test Command: ${newTestCmd.trim() || 'npm test'}\n- Branching: Create NEW branch ai/<TICKET>-<slug> from ${workingBranch} ONLY and open PR targeting ${workingBranch}. Never push to ${protectedBranch}/master/main.`,
+      claudeMd: `# CLAUDE.md — ${newName.trim()}\n- Repositories: ${repoListSummary}\n- Project Key: ${cleanKey}\n- Overview: ${overviewText}\n- Tech Stack: ${stackList.join(', ')}\n- Test Command: ${newTestCmd.trim() || 'npm test'}\n- Branching: Create NEW branch ai/<TICKET>-<slug> from the ticket repository's working branch ONLY. Never push to master/main.`,
       architectureSummary: overviewText,
       businessRules: rulesText,
       testingGuide: testGuideText,
@@ -234,10 +288,12 @@ export function ProjectsView() {
 
     const aiPayload = buildAiPayloadFromDraft(newCreds, isProd);
     const resolvedGitProvider =
-      newCreds.gitProvider === 'gitlab' || /gitlab/i.test(newRepo) ? 'gitlab' : 'github';
+      primaryRepo.gitProvider === 'gitlab' || newCreds.gitProvider === 'gitlab'
+        ? 'gitlab'
+        : 'github';
     const resolvedGitlabBaseUrl =
       resolvedGitProvider === 'gitlab'
-        ? newCreds.gitlabBaseUrl?.trim() || 'https://gitlab.com'
+        ? newCreds.gitlabBaseUrl?.trim() || primaryRepo.gitlabBaseUrl || 'https://gitlab.com'
         : '';
     const integrationConfig = {
       gitProvider: resolvedGitProvider as 'github' | 'gitlab',
@@ -272,6 +328,7 @@ export function ProjectsView() {
             techStack: stackList,
             ticketSystem: newTicketSys,
             repoFullName: fullRepoName,
+            repositories: validatedRepoInputs,
             readiness,
             workflowSettings,
             integrationConfig,
@@ -307,6 +364,7 @@ export function ProjectsView() {
       return;
     }
 
+    const nowIso = new Date().toISOString();
     const res = createDemoProject({
       key: cleanKey,
       name: newName.trim(),
@@ -314,18 +372,30 @@ export function ProjectsView() {
       techStack: stackList,
       ticketSystem: newTicketSys,
       ticketSystemState: 'Connected (demo)',
-      repositories: [
-        {
-          id: `repo-${Date.now().toString(36)}`,
-          name: shortRepoName,
-          fullName: fullRepoName,
-          defaultBranch: workingBranch,
-          protectedBranches: Array.from(new Set([protectedBranch, 'master', 'main', workingBranch])),
+      repositories: validatedRepoInputs.map((ri, idx) => {
+        const shortName = ri.fullName.split('/').pop() || ri.fullName;
+        const wb = ri.workingBranch || 'develop';
+        const pb = ri.protectedBranch || 'master';
+        return {
+          id: `repo-${Date.now().toString(36)}-${idx}`,
+          name: shortName,
+          fullName: ri.fullName,
+          role: ri.role || 'other',
+          label: ri.label || '',
+          gitProvider: ri.gitProvider || 'github',
+          gitlabBaseUrl: ri.gitlabBaseUrl || '',
+          routingTags: ri.routingTags || [],
+          techStack: ri.techStack || [],
+          testCommand: ri.testCommand || '',
+          isDefault: idx === 0,
+          isActive: true,
+          defaultBranch: wb,
+          protectedBranches: Array.from(new Set([pb, 'master', 'main', wb])),
           connectionState: 'Connected (demo)',
-          lastSyncedAt: new Date().toISOString(),
+          lastSyncedAt: nowIso,
           activeModuleLocks: [],
-        },
-      ],
+        };
+      }),
       integrationConfig: {
         gitProvider: resolvedGitProvider as 'github' | 'gitlab',
         gitlabBaseUrl: resolvedGitlabBaseUrl || undefined,
@@ -363,95 +433,6 @@ export function ProjectsView() {
       }
     } finally {
       setDeletingId(null);
-    }
-  };
-
-  const fetchModalRepoBranches = async () => {
-    const isGitlabModal = newCreds.gitProvider === 'gitlab' || /gitlab/i.test(newRepo);
-    const repoSlug = isGitlabModal
-      ? newRepo.trim()
-      : normalizeGithubRepoSlug(newRepo, defaultOwner);
-    if (!repoSlug) {
-      setModalBranchNotice({
-        tone: 'error',
-        text: isGitlabModal
-          ? 'Enter a valid GitLab project path (group/project) or full GitLab URL first.'
-          : 'Enter a valid GitHub repo in owner/repo format (or paste a https://github.com/owner/repo URL) first.',
-      });
-      return;
-    }
-    if (!isGitlabModal && repoSlug !== newRepo.trim()) {
-      setNewRepo(repoSlug);
-    }
-    setLoadingModalBranches(true);
-    setModalBranchNotice(null);
-    try {
-      const transientToken = isProd ? newCreds.githubToken?.trim() : undefined;
-      const gitlabBaseUrl = isGitlabModal
-        ? newCreds.gitlabBaseUrl?.trim() || 'https://gitlab.com'
-        : undefined;
-      const qs = new URLSearchParams({ repo: repoSlug });
-      if (isGitlabModal) {
-        qs.set('gitProvider', 'gitlab');
-        if (gitlabBaseUrl) qs.set('gitlabBaseUrl', gitlabBaseUrl);
-      }
-      const res = transientToken
-        ? await fetch('/api/prod/github/branches', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              repo: repoSlug,
-              githubToken: transientToken,
-              gitProvider: isGitlabModal ? 'gitlab' : 'github',
-              gitlabBaseUrl,
-            }),
-          })
-        : await fetch(`/api/prod/github/branches?${qs.toString()}`, {
-            cache: 'no-store',
-          });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json?.ok) {
-        setModalBranchNotice({
-          tone: 'error',
-          text: json?.error?.message || `Could not load branches from ${isGitlabModal ? 'GitLab' : 'GitHub'}.`,
-        });
-        return;
-      }
-      const list = Array.isArray(json.data?.branches)
-        ? (json.data.branches as Array<{ name: string; protected: boolean }>)
-        : [];
-      setModalBranches(list);
-      const names = list.map((b) => b.name);
-      const detectedMaster =
-        json.data?.defaultBranch ||
-        names.find((n) => n === 'main' || n === 'master') ||
-        'main';
-      setNewProtectedBranch(detectedMaster);
-      const detectedWorking =
-        names.find((n) => n === 'develop') ||
-        names.find((n) => n === 'dev') ||
-        names.find((n) => n !== detectedMaster && !['main', 'master'].includes(n.toLowerCase())) ||
-        'develop';
-      setNewWorkingBranch(detectedWorking);
-      if (json.data?.source === 'github' || json.data?.source === 'gitlab-live') {
-        const warningText = json.data?.warning ? ` — ${json.data.warning}` : '';
-        setModalBranchNotice({
-          tone: json.data?.warning ? 'warn' : 'ok',
-          text: `Loaded ${list.length} live branch(es) from ${json.data?.repo || repoSlug}.${warningText}`,
-        });
-      } else {
-        setModalBranchNotice({
-          tone: 'warn',
-          text: `Using default branch presets (${json.data?.error || 'Git token not connected'}).`,
-        });
-      }
-    } catch {
-      setModalBranchNotice({
-        tone: 'error',
-        text: 'Failed to contact backend branch API.',
-      });
-    } finally {
-      setLoadingModalBranches(false);
     }
   };
 
@@ -633,8 +614,6 @@ export function ProjectsView() {
           type="button"
           onClick={() => {
             setFormError(null);
-            setModalBranches([]);
-            setModalBranchNotice(null);
             if (!newCreds.jiraSiteUrl && isProd && defaultJiraUrl) {
               setNewCreds((prev) => ({ ...prev, jiraSiteUrl: defaultJiraUrl }));
             }
@@ -657,15 +636,13 @@ export function ProjectsView() {
             No {isProd ? 'production ' : ''}projects added yet
           </h2>
           <p className="mx-auto mt-1 max-w-md text-xs text-neutral-500">
-            Add your project with its own GitHub repository and Jira key — dedicated webhooks will be generated automatically.
+            Add your project with one or multiple GitHub/GitLab repositories (Web, Mobile, Backend) and Jira key — dedicated webhooks will be generated automatically.
           </p>
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
               onClick={() => {
                 setFormError(null);
-                setModalBranches([]);
-                setModalBranchNotice(null);
                 if (!newCreds.jiraSiteUrl && isProd && defaultJiraUrl) {
                   setNewCreds((prev) => ({ ...prev, jiraSiteUrl: defaultJiraUrl }));
                 }
@@ -750,10 +727,32 @@ export function ProjectsView() {
 
               <h2 className="mt-2.5 text-sm font-extrabold text-ink-900">{project.name}</h2>
               <p className="mt-1 line-clamp-2 text-xs text-ink-600">{project.description}</p>
-              {(project.integrationConfig?.githubRepo || project.repositories[0]?.fullName) && (
-                <div className="mt-1.5 truncate font-mono text-[10px] text-blue-700">
-                  {project.integrationConfig?.githubRepo || project.repositories[0]?.fullName}
+              {project.repositories.filter((r) => r.isActive !== false).length > 1 ? (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                  <span className="rounded bg-blue-100 px-1.5 py-0.5 font-mono text-[9px] font-bold text-blue-800">
+                    {project.repositories.filter((r) => r.isActive !== false).length} REPOS
+                  </span>
+                  {project.repositories
+                    .filter((r) => r.isActive !== false)
+                    .slice(0, 4)
+                    .map((r) => {
+                      const badge = getRepoRoleBadge(r.role);
+                      return (
+                        <span
+                          key={r.id}
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                      );
+                    })}
                 </div>
+              ) : (
+                (project.integrationConfig?.githubRepo || project.repositories[0]?.fullName) && (
+                  <div className="mt-1.5 truncate font-mono text-[10px] text-blue-700">
+                    {project.integrationConfig?.githubRepo || project.repositories[0]?.fullName}
+                  </div>
+                )
               )}
 
               <div className="mt-3 flex flex-wrap gap-1">
@@ -1083,9 +1082,15 @@ export function ProjectsView() {
                   />
                 </div>
                 <div className="mt-0.5 truncate font-mono font-bold text-ink-900">
-                  {selectedProject.integrationConfig?.githubRepo ||
-                    selectedProject.repositories[0]?.fullName ||
-                    'Not set'}
+                  {selectedProject.repositories.filter((r) => r.isActive !== false).length > 1
+                    ? `${selectedProject.repositories.filter((r) => r.isActive !== false).length} repos (${selectedProject.repositories
+                        .filter((r) => r.isActive !== false)
+                        .map((r) => (r.role && r.role !== 'other' ? r.role : r.name))
+                        .slice(0, 3)
+                        .join(', ')})`
+                    : selectedProject.integrationConfig?.githubRepo ||
+                      selectedProject.repositories[0]?.fullName ||
+                      'Not set'}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-surface-50 p-3 text-xs">
@@ -1129,6 +1134,16 @@ export function ProjectsView() {
               </div>
             </div>
           </div>
+
+          {/* Multi-Repository Management Panel (Add / Edit / Archive / Remove Web, Mobile, Backend repos) */}
+          <ProjectRepositoriesPanel
+            project={selectedProject}
+            isProd={isProd}
+            defaultOwner={defaultOwner}
+            onAddRepo={addProjectRepository}
+            onUpdateRepo={updateProjectRepository}
+            onRemoveRepo={removeProjectRepository}
+          />
 
           {/* Per-Project Branch Policy Selector (Protected Master + Working Target Branch) */}
           <BranchPolicySelector project={selectedProject} />
@@ -1494,7 +1509,7 @@ export function ProjectsView() {
       {/* Add Project Modal (With Per-Project Integration Fields + Collapsible Advanced Rules) */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-elevated">
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-elevated">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <div>
                 <h2 className="text-sm font-extrabold text-ink-900">
@@ -1571,116 +1586,23 @@ export function ProjectsView() {
                 </div>
               </div>
 
-              <div>
-                <label className="flex items-center font-bold text-ink-800">
-                  GitHub Repository (owner/repo) *
-                  <InfoTooltip
-                    title="GitHub Repository"
-                    description="Your GitHub username/organization and repo name separated by a slash (or paste full https://github.com/owner/repo URL). AI agents branch ai/* from your working branch and open PRs here."
-                    example="my-org/payments-api"
-                  />
-                </label>
-                <div className="mt-1 flex gap-2">
-                  <input
-                    required
-                    type="text"
-                    value={newRepo}
-                    onChange={(e) => setNewRepo(e.target.value)}
-                    placeholder={defaultOwner ? `${defaultOwner}/my-repo` : 'owner/my-repo'}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={fetchModalRepoBranches}
-                    disabled={loadingModalBranches || !newRepo.trim()}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-[11px] font-bold text-ink-800 hover:bg-slate-100 disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${loadingModalBranches ? 'animate-spin' : ''}`}
-                    />
-                    {loadingModalBranches ? 'Loading...' : 'Load Branches'}
-                  </button>
-                </div>
-                {modalBranchNotice && (
-                  <p
-                    className={`mt-1 text-[11px] font-medium ${
-                      modalBranchNotice.tone === 'ok'
-                        ? 'text-emerald-700'
-                        : modalBranchNotice.tone === 'error'
-                        ? 'text-rose-700'
-                        : 'text-amber-700'
-                    }`}
-                  >
-                    {modalBranchNotice.text}
-                  </p>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="flex items-center font-bold text-rose-800">
-                    Protected Master Branch *
-                    <InfoTooltip
-                      title="Master / Production Branch"
-                      description="Protected production branch (e.g. main or master). AI agents are strictly blocked from targeting this branch."
-                    />
-                  </label>
-                  <input
-                    required
-                    type="text"
-                    list="modal-github-branches"
-                    value={newProtectedBranch}
-                    onChange={(e) => setNewProtectedBranch(e.target.value)}
-                    placeholder="master or main"
-                    className="mt-1 w-full rounded-lg border border-rose-200 bg-rose-50/40 px-3 py-2 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="flex items-center font-bold text-emerald-800">
-                    Working / Target PR Branch *
-                    <InfoTooltip
-                      title="Working Target Branch"
-                      description="Branch AI creates new ai/* feature branches from and opens Pull Requests into (e.g. develop, dev, staging)."
-                    />
-                  </label>
-                  <input
-                    required
-                    type="text"
-                    list="modal-github-branches"
-                    value={newWorkingBranch}
-                    onChange={(e) => setNewWorkingBranch(e.target.value)}
-                    placeholder="develop or dev"
-                    className="mt-1 w-full rounded-lg border border-emerald-200 bg-emerald-50/40 px-3 py-2 font-mono"
-                  />
-                </div>
-                <datalist id="modal-github-branches">
-                  {modalBranches.map((b) => (
-                    <option key={b.name} value={b.name} />
-                  ))}
-                </datalist>
-              </div>
-              {modalBranches.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-surface-50 px-2.5 py-2 text-[10px]">
-                  <span className="font-bold text-ink-600">Repo branches:</span>
-                  {modalBranches.map((b) => (
-                    <span
-                      key={b.name}
-                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-ink-800"
-                    >
-                      {b.name}
-                      {b.protected && <Lock className="h-2.5 w-2.5 text-rose-600" />}
-                    </span>
-                  ))}
-                </div>
-              )}
+              <MultiRepoSetupBuilder
+                repos={newRepos}
+                onChange={setNewRepos}
+                defaultOwner={defaultOwner}
+                projectGitToken={newCreds.githubToken}
+                projectGitProvider={newCreds.gitProvider || 'github'}
+                projectGitlabBaseUrl={newCreds.gitlabBaseUrl}
+                isProd={isProd}
+              />
 
               <div>
                 <label className="flex items-center font-bold text-ink-800">
-                  Tech Stack (comma separated)
+                  Overall Project Tech Stack (comma separated)
                   <InfoTooltip
                     title="Tech Stack"
-                    description="Languages, frameworks, and databases used in this repo. Saved into CLAUDE.md so A1–A4 write idiomatic code and tests."
-                    example="Kotlin, Android, Jetpack Compose, Room"
+                    description="High-level languages, frameworks, and databases across this project. Each repository above can also specify its own tech stack."
+                    example="Next.js, Flutter, Node.js, PostgreSQL"
                   />
                 </label>
                 <input
@@ -1715,7 +1637,7 @@ export function ProjectsView() {
                 {credsOpen && (
                   <div className="border-t border-slate-200 bg-white p-3">
                     <ProjectCredentialsFields
-                      draft={{ ...newCreds, githubRepo: newRepo }}
+                      draft={{ ...newCreds, githubRepo: newRepos[0]?.fullName || '' }}
                       onChange={(patch) =>
                         setNewCreds((prev) => ({
                           ...prev,

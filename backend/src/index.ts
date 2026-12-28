@@ -22,8 +22,16 @@ import {
   PATCH as patchProdProjectById,
   DELETE as deleteProdProjectById,
 } from '@/routes/prod/projectById';
+import {
+  POST as postProdProjectRepository,
+  PATCH as patchProdProjectRepository,
+  DELETE as deleteProdProjectRepository,
+} from '@/routes/prod/projectRepositories';
 import { POST as postProdTicket } from '@/routes/prod/tickets';
-import { DELETE as deleteProdTicketById } from '@/routes/prod/ticketById';
+import {
+  DELETE as deleteProdTicketById,
+  PATCH_REPOSITORY as patchProdTicketRepository,
+} from '@/routes/prod/ticketById';
 import { POST as postProdTicketStep } from '@/routes/prod/ticketStep';
 import { POST as postProdTicketAutoStart } from '@/routes/prod/ticketAutoStart';
 import { POST as postProdTicketPause } from '@/routes/prod/ticketPause';
@@ -40,6 +48,12 @@ import {
   postRotateProjectSecret,
 } from '@/routes/prod/secrets';
 import { POST as postProdIntegrationsTest } from '@/routes/prod/integrationsTest';
+import {
+  GET as getProdProjectMemory,
+  POST_CARD as postProdProjectMemoryCard,
+  DELETE_CARD as deleteProdProjectMemoryCard,
+  POST_REINDEX as postProdProjectMemoryReindex,
+} from '@/routes/prod/projectMemory';
 import { POST as postJiraWebhook } from '@/routes/webhooks/jira';
 import { POST as postGithubWebhook } from '@/routes/webhooks/github';
 import { POST as postGitlabWebhook } from '@/routes/webhooks/gitlab';
@@ -223,6 +237,60 @@ export async function routeRequest(request: Request): Promise<Response> {
     });
   }
 
+  const prodProjectMemoryCardByIdMatch = pathname.match(
+    /^\/api\/prod\/projects\/([^/]+)\/memory\/cards\/([^/]+)$/
+  );
+  if (prodProjectMemoryCardByIdMatch && method === 'DELETE') {
+    return deleteProdProjectMemoryCard(request, {
+      params: {
+        id: decodeURIComponent(prodProjectMemoryCardByIdMatch[1]),
+        cardId: decodeURIComponent(prodProjectMemoryCardByIdMatch[2]),
+      },
+    });
+  }
+
+  const prodProjectMemoryCardsMatch = pathname.match(
+    /^\/api\/prod\/projects\/([^/]+)\/memory\/cards$/
+  );
+  if (prodProjectMemoryCardsMatch && method === 'POST') {
+    return postProdProjectMemoryCard(request, {
+      params: { id: decodeURIComponent(prodProjectMemoryCardsMatch[1]) },
+    });
+  }
+
+  const prodProjectMemoryReindexMatch = pathname.match(
+    /^\/api\/prod\/projects\/([^/]+)\/memory\/reindex$/
+  );
+  if (prodProjectMemoryReindexMatch && method === 'POST') {
+    return postProdProjectMemoryReindex(request, {
+      params: { id: decodeURIComponent(prodProjectMemoryReindexMatch[1]) },
+    });
+  }
+
+  const prodProjectMemoryMatch = pathname.match(/^\/api\/prod\/projects\/([^/]+)\/memory$/);
+  if (prodProjectMemoryMatch && method === 'GET') {
+    return getProdProjectMemory(request, {
+      params: { id: decodeURIComponent(prodProjectMemoryMatch[1]) },
+    });
+  }
+
+  const prodProjectRepoByIdMatch = pathname.match(
+    /^\/api\/prod\/projects\/([^/]+)\/repositories\/([^/]+)$/
+  );
+  if (prodProjectRepoByIdMatch) {
+    const id = decodeURIComponent(prodProjectRepoByIdMatch[1]);
+    const repoId = decodeURIComponent(prodProjectRepoByIdMatch[2]);
+    if (method === 'PATCH') return patchProdProjectRepository(request, { params: { id, repoId } });
+    if (method === 'DELETE') return deleteProdProjectRepository(request, { params: { id, repoId } });
+  }
+
+  const prodProjectReposMatch = pathname.match(/^\/api\/prod\/projects\/([^/]+)\/repositories$/);
+  if (prodProjectReposMatch && method === 'POST') {
+    return postProdProjectRepository(request, {
+      params: { id: decodeURIComponent(prodProjectReposMatch[1]) },
+    });
+  }
+
   const prodProjectByIdMatch = pathname.match(/^\/api\/prod\/projects\/([^/]+)$/);
   if (prodProjectByIdMatch) {
     const id = decodeURIComponent(prodProjectByIdMatch[1]);
@@ -233,6 +301,13 @@ export async function routeRequest(request: Request): Promise<Response> {
   if (pathname === '/api/prod/tickets' && method === 'POST') return postProdTicket(request);
   if (pathname === '/api/prod/tickets/sync-jira' && method === 'POST') {
     return postProdSyncJira(request);
+  }
+
+  const prodTicketRepoMatch = pathname.match(/^\/api\/prod\/tickets\/([^/]+)\/repository$/);
+  if (prodTicketRepoMatch && method === 'PATCH') {
+    return patchProdTicketRepository(request, {
+      params: { id: decodeURIComponent(prodTicketRepoMatch[1]) },
+    });
   }
 
   const prodTicketStepMatch = pathname.match(/^\/api\/prod\/tickets\/([^/]+)\/step$/);

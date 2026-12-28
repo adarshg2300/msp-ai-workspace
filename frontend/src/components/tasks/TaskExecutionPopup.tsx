@@ -36,6 +36,7 @@ export function TaskExecutionPopup() {
     pauseAutoRun,
     resumeAutoRun,
     openTaskTracker,
+    openClarificationModal,
     dismissTaskCreatedPopup,
   } = useWorkspace();
 
@@ -259,7 +260,17 @@ export function TaskExecutionPopup() {
         {/* Controls Row */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-neutral-100 pt-3">
           <div className="flex items-center gap-1.5">
-            {ticket.aiEligible && !progress.isTerminal && (
+            {ticket.state === 'NEEDS_INFO' && (
+              <button
+                type="button"
+                data-testid="popup-clarify-btn"
+                onClick={() => openClarificationModal(ticket.id)}
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-600"
+              >
+                <AlertTriangle className="h-3.5 w-3.5" /> Clarify Now
+              </button>
+            )}
+            {ticket.aiEligible && !progress.isTerminal && ticket.state !== 'NEEDS_INFO' && (
               isRunning ? (
                 <button
                   type="button"

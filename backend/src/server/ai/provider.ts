@@ -15,6 +15,8 @@ export interface AiCompletionRequest {
   agentId: AgentId;
   risk: RiskLevel;
   systemPrompt: string;
+  /** Optional stable project context (repo blueprint + permanent rules) placed in cacheable prefix */
+  staticContextPrefix?: string;
   userPrompt: string;
   maxOutputTokens?: number;
   jsonMode?: boolean;
@@ -31,6 +33,7 @@ export interface AiCompletionResponse {
   text: string;
   inputTokens: number;
   outputTokens: number;
+  cachedTokens?: number;
   estimatedCostUsd: number;
   finishReason?: string;
   /** Label of the fallback LLM key if a fallback key handled the request */
@@ -140,7 +143,11 @@ async function callGroqChatCompletion(params: {
 
   const json = (await res.json()) as {
     choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
-    usage?: { prompt_tokens?: number; completion_tokens?: number };
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      prompt_tokens_details?: { cached_tokens?: number };
+    };
   };
   return {
     provider: 'groq',
@@ -148,6 +155,7 @@ async function callGroqChatCompletion(params: {
     text: json.choices?.[0]?.message?.content ?? '',
     inputTokens: json.usage?.prompt_tokens ?? 0,
     outputTokens: json.usage?.completion_tokens ?? 0,
+    cachedTokens: json.usage?.prompt_tokens_details?.cached_tokens ?? 0,
     estimatedCostUsd: 0,
     finishReason: json.choices?.[0]?.finish_reason,
   };
@@ -186,6 +194,9 @@ async function runSingleProviderCompletion(
       );
     }
 
+    const combinedGeminiSystem = req.staticContextPrefix?.trim()
+      ? `${req.systemPrompt}\n\n${req.staticContextPrefix.trim()}`
+      : req.systemPrompt;
     const thinkingBudget = req.agentId === 'A2' ? 2048 : 1024;
     const sendGemini = (withJsonMime: boolean, withThinkingBudget: boolean) =>
       fetch(
@@ -198,7 +209,7 @@ async function runSingleProviderCompletion(
           },
           signal: aiTimeoutSignal(req.agentId),
           body: JSON.stringify({
-            systemInstruction: { parts: [{ text: req.systemPrompt }] },
+            systemInstruction: { parts: [{ text: combinedGeminiSystem }] },
             contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
             generationConfig: {
               maxOutputTokens: maxTokens,
@@ -241,7 +252,7 @@ async function runSingleProviderCompletion(
             apiKey: fallbackGroqKey,
             model: groqModel,
             maxTokens: Math.min(maxTokens, 8192),
-            systemPrompt: req.systemPrompt,
+            systemPrompt: combinedGeminiSystem,
             userPrompt: req.userPrompt,
             jsonMode: req.jsonMode,
           });
@@ -257,7 +268,11 @@ async function runSingleProviderCompletion(
         finishReason?: string;
         content?: { parts?: Array<{ text?: string; thought?: boolean }> };
       }>;
-      usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        cachedContentTokenCount?: number;
+      };
     };
     const rawParts = json.candidates?.[0]?.content?.parts ?? [];
     const answerParts = rawParts.filter((p) => !p.thought && typeof p.text === 'string');
@@ -266,12 +281,14 @@ async function runSingleProviderCompletion(
       .join('');
     const inputTokens = json.usageMetadata?.promptTokenCount ?? 0;
     const outputTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
+    const cachedTokens = json.usageMetadata?.cachedContentTokenCount ?? 0;
     return {
       provider: 'gemini',
       model,
       text,
       inputTokens,
       outputTokens,
+      cachedTokens,
       estimatedCostUsd: 0, // Free tier on Google AI Studio
       finishReason: json.candidates?.[0]?.finishReason,
     };
@@ -285,12 +302,16 @@ async function runSingleProviderCompletion(
       );
     }
 
+    const combinedGroqSystem = req.staticContextPrefix?.trim()
+      ? `${req.systemPrompt}\n\n${req.staticContextPrefix.trim()}`
+      : req.systemPrompt;
+
     return callGroqChatCompletion({
       agentId: req.agentId,
       apiKey,
       model,
       maxTokens,
-      systemPrompt: req.systemPrompt,
+      systemPrompt: combinedGroqSystem,
       userPrompt: req.userPrompt,
       jsonMode: req.jsonMode,
     });
@@ -302,6 +323,25 @@ async function runSingleProviderCompletion(
     throw new Error(
       'Anthropic API key is required when AI_PROVIDER=anthropic (configure per-project AI key or ANTHROPIC_API_KEY env).'
     );
+  }
+
+  const anthropicSystemBlocks: Array<{
+    type: 'text';
+    text: string;
+    cache_control?: { type: 'ephemeral' };
+  }> = [
+    {
+      type: 'text',
+      text: req.systemPrompt,
+      cache_control: { type: 'ephemeral' },
+    },
+  ];
+  if (req.staticContextPrefix?.trim()) {
+    anthropicSystemBlocks.push({
+      type: 'text',
+      text: req.staticContextPrefix.trim(),
+      cache_control: { type: 'ephemeral' },
+    });
   }
 
   const res = await fetchWithTransientAiRetry(() =>
@@ -318,13 +358,7 @@ async function runSingleProviderCompletion(
         model,
         max_tokens: maxTokens,
         temperature: 0.2,
-        system: [
-          {
-            type: 'text',
-            text: req.systemPrompt,
-            cache_control: { type: 'ephemeral' },
-          },
-        ],
+        system: anthropicSystemBlocks,
         messages: [{ role: 'user', content: req.userPrompt }],
       }),
     })
@@ -336,12 +370,20 @@ async function runSingleProviderCompletion(
   const json = (await res.json()) as {
     stop_reason?: string;
     content?: Array<{ type?: string; text?: string }>;
-    usage?: { input_tokens?: number; output_tokens?: number };
+    usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_read_input_tokens?: number;
+    };
   };
   const inputTokens = json.usage?.input_tokens ?? 0;
   const outputTokens = json.usage?.output_tokens ?? 0;
-  // Conservative Sonnet-class estimate: $3/M input, $15/M output
-  const estimatedCostUsd = Number(((inputTokens * 3 + outputTokens * 15) / 1_000_000).toFixed(4));
+  const cachedTokens = json.usage?.cache_read_input_tokens ?? 0;
+  // Sonnet-class estimate with 90% discount on cached read tokens ($0.30/M cached, $3/M fresh input, $15/M output)
+  const freshInput = Math.max(0, inputTokens - cachedTokens);
+  const estimatedCostUsd = Number(
+    ((freshInput * 3 + cachedTokens * 0.3 + outputTokens * 15) / 1_000_000).toFixed(4)
+  );
   const rawBlocks = json.content ?? [];
   const textBlocks = rawBlocks.filter((c) => (!c.type || c.type === 'text') && typeof c.text === 'string');
 
@@ -351,6 +393,7 @@ async function runSingleProviderCompletion(
     text: (textBlocks.length > 0 ? textBlocks : rawBlocks).map((c) => c.text ?? '').join(''),
     inputTokens,
     outputTokens,
+    cachedTokens,
     estimatedCostUsd,
     finishReason: json.stop_reason,
   };

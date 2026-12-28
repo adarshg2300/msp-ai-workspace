@@ -6,9 +6,12 @@ import type {
   AiProviderChoice,
   ApprovalType,
   EventLevel,
+  GitProviderChoice,
   PriorityLevel,
   ProjectAiKeyProfile,
   ProjectIntegrationConfig,
+  RepositoryInput,
+  RepositoryRole,
   RiskLevel,
   TicketCategory,
   UserRole,
@@ -27,7 +30,6 @@ import {
   normalizeGitlabBaseUrl,
   normalizeGitlabRepoSlug,
 } from '@/server/gitlab/gitlabExecutor';
-import type { GitProviderChoice } from '@/domain/models/types';
 import {
   decryptSecret,
   encryptSecret,
@@ -36,6 +38,13 @@ import {
   maskSecret,
   validateExternalHttpsUrl,
 } from '@/server/security/secretVault';
+import { resetProjectMemoryForTest } from '@/server/ai/projectMemory';
+import {
+  getActiveRepositories,
+  getRepoPrimaryProtectedBranch,
+  normalizeRepoIdentifier,
+  resolveTicketRepository,
+} from '@/server/workflow/repoRouter';
 
 interface StoredProjectAiKey {
   id: string;
@@ -102,6 +111,18 @@ export interface DbRepoRecord {
   projectId: string;
   name: string;
   fullName: string;
+  role: RepositoryRole;
+  label: string;
+  gitProvider: GitProviderChoice;
+  gitlabBaseUrl: string;
+  hasTokenOverride: boolean;
+  tokenOverrideMask?: string;
+  routingTags: string[];
+  techStack: string[];
+  testCommand: string;
+  description: string;
+  isDefault: boolean;
+  isActive: boolean;
   defaultBranch: string;
   protectedBranches: string[];
   connectionState: string;
@@ -143,6 +164,7 @@ export interface DbTicketRecord {
   id: string;
   tenantId: string;
   projectId: string;
+  repositoryId: string | null;
   repositoryName: string;
   ticketKey: string;
   title: string;
@@ -206,6 +228,7 @@ export interface DbAgentRunRecord {
   maxTurns: number;
   inputTokens: number;
   outputTokens: number;
+  cachedTokens?: number;
   tokensUsed: number;
   estimatedCostUsd: number;
   inputSummary: string;
@@ -270,6 +293,8 @@ export interface CreateProjectInput {
   techStack?: string[];
   ticketSystem?: 'Jira' | 'Azure DevOps' | 'Linear';
   repoFullName?: string;
+  /** Optional multi-repository list (web, mobile, backend, shared, etc.) configured during project setup */
+  repositories?: RepositoryInput[];
   readiness?: Record<string, boolean>;
   workflowSettings?: Partial<DbProjectRecord['workflowSettings']>;
   integrationConfig?: Partial<ProjectIntegrationConfig>;
@@ -284,7 +309,10 @@ export interface CreateTicketInput {
   category?: TicketCategory;
   priority?: PriorityLevel;
   risk?: RiskLevel;
+  repositoryId?: string;
   repositoryName?: string;
+  /** Allows Jira sync/webhook to save an ambiguous multi-repo ticket without guessing so A1 pauses in NEEDS_INFO */
+  allowUnresolvedRepo?: boolean;
   targetBranch?: string;
   expectedBehaviour?: string;
   rawAcceptanceCriteria?: string[];
@@ -298,6 +326,8 @@ export interface CreateTicketInput {
 interface MemoryStore {
   projects: DbProjectRecord[];
   projectSecrets: Record<string, StoredProjectIntegration>;
+  /** Encrypted per-repository PAT overrides keyed by repository.id */
+  repoSecrets: Record<string, string>;
   tickets: DbTicketRecord[];
   transitions: DbTransitionRecord[];
   contracts: DbContractRecord[];
@@ -970,11 +1000,13 @@ function createMemoryStore(): MemoryStore {
     projectSecrets: {
       'proj-msp-core': seedStoredInt,
     },
+    repoSecrets: {},
     tickets: [
       {
         id: 'tkt-msp-1001',
         tenantId: 'tenant-msp-default',
         projectId: 'proj-msp-core',
+        repositoryId: null,
         repositoryName: envRepo,
         ticketKey: 'MSP-1001',
         title: 'Add rate limiting header to public health check endpoint',
@@ -1051,6 +1083,7 @@ function getMemoryStore(): MemoryStore {
 
 export function resetMemoryStoreForTest(): void {
   globalThis.__mspMemoryStore = createMemoryStore();
+  resetProjectMemoryForTest();
 }
 
 // =============================================================================
@@ -1078,10 +1111,188 @@ async function ensureFlexibleBranchConstraints(): Promise<void> {
       ALTER TABLE tickets DROP CONSTRAINT IF EXISTS tickets_target_branch_check;
       ALTER TABLE tickets ADD CONSTRAINT tickets_target_branch_check
         CHECK (length(trim(target_branch)) > 0 AND lower(trim(target_branch)) NOT IN ('master', 'main'));
+      ALTER TABLE repositories
+        ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'other',
+        ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS git_provider TEXT NOT NULL DEFAULT 'github',
+        ADD COLUMN IF NOT EXISTS gitlab_base_url TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS encrypted_token TEXT,
+        ADD COLUMN IF NOT EXISTS routing_tags TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+        ADD COLUMN IF NOT EXISTS tech_stack TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+        ADD COLUMN IF NOT EXISTS test_command TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE project_knowledge_cards
+        ADD COLUMN IF NOT EXISTS repository_id TEXT REFERENCES repositories(id) ON DELETE SET NULL;
     `);
   } catch {
     // Non-fatal if DB user lacks DDL privileges or constraints already updated
   }
+}
+
+const VALID_REPO_ROLES: RepositoryRole[] = ['web', 'mobile', 'backend', 'shared', 'infra', 'other'];
+
+function normalizeRepoRole(raw?: string): RepositoryRole {
+  const clean = (raw || 'other').trim().toLowerCase() as RepositoryRole;
+  return VALID_REPO_ROLES.includes(clean) ? clean : 'other';
+}
+
+function normalizeStringList(items?: string[]): string[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+interface NormalizedRepoPayload {
+  id: string;
+  name: string;
+  fullName: string;
+  role: RepositoryRole;
+  label: string;
+  gitProvider: GitProviderChoice;
+  gitlabBaseUrl: string;
+  encryptedToken?: string;
+  hasTokenOverride: boolean;
+  tokenOverrideMask?: string;
+  routingTags: string[];
+  techStack: string[];
+  testCommand: string;
+  description: string;
+  isDefault: boolean;
+  isActive: boolean;
+  workingBranch: string;
+  protectedBranch: string;
+  protectedBranches: string[];
+}
+
+function normalizeAndValidateRepositoryInput(params: {
+  input: RepositoryInput;
+  projectDefaults: {
+    gitProvider: GitProviderChoice;
+    gitlabBaseUrl: string;
+    workingBranch: string;
+    protectedBranch: string;
+    techStack?: string[];
+  };
+  existingEncryptedToken?: string;
+}): NormalizedRepoPayload {
+  const { input, projectDefaults, existingEncryptedToken } = params;
+  const rawFull = (input.fullName || '').trim();
+  if (!rawFull) {
+    throw new Error('Repository fullName (owner/repo or URL) is required.');
+  }
+
+  const gitProvider: GitProviderChoice =
+    input.gitProvider === 'gitlab' ||
+    (!input.gitProvider && (isLikelyGitlabUrl(rawFull) || projectDefaults.gitProvider === 'gitlab'))
+      ? 'gitlab'
+      : 'github';
+
+  let fullName = rawFull;
+  let gitlabBaseUrl = '';
+  if (gitProvider === 'gitlab') {
+    const parsed = normalizeGitlabRepoSlug(rawFull);
+    fullName = parsed.repoPath || rawFull;
+    const rawBase = (input.gitlabBaseUrl || parsed.detectedBaseUrl || projectDefaults.gitlabBaseUrl || '').trim();
+    if (rawBase) {
+      const check = validateExternalHttpsUrl(rawBase);
+      if (!check.ok) {
+        throw new Error(`Invalid GitLab Base URL for "${fullName}": ${check.error}`);
+      }
+      gitlabBaseUrl = normalizeGitlabBaseUrl(check.normalized);
+    } else {
+      gitlabBaseUrl = 'https://gitlab.com';
+    }
+    if (!fullName || !fullName.includes('/')) {
+      throw new Error(`Invalid GitLab repository path "${rawFull}". Expected group/project.`);
+    }
+  } else {
+    const normalized = normalizeGithubRepoSlug(rawFull);
+    if (!normalized || !normalized.includes('/')) {
+      throw new Error(`Invalid GitHub repository "${rawFull}". Expected owner/repo format.`);
+    }
+    fullName = normalized;
+  }
+
+  const { workingBranch, protectedBranch } = normalizeProjectBranches({
+    workingBranch: input.workingBranch ?? projectDefaults.workingBranch ?? 'develop',
+    protectedBranch: input.protectedBranch ?? projectDefaults.protectedBranch ?? 'master',
+  });
+
+  const protectedBranches = Array.from(new Set([protectedBranch, 'master', 'main', workingBranch]));
+  const encryptedToken = resolveSecretUpdate(
+    input.gitToken,
+    input.clearGitToken,
+    existingEncryptedToken
+  );
+  const decryptedOverride = decryptSecret(encryptedToken);
+
+  const shortName = (input.name?.trim() || fullName.split('/').pop() || fullName).trim();
+  const role = normalizeRepoRole(input.role);
+  const label = (input.label || '').trim();
+  const routingTags = normalizeStringList(input.routingTags);
+  const techStack = normalizeStringList(input.techStack ?? projectDefaults.techStack);
+
+  return {
+    id: input.id?.trim() || `repo-${crypto.randomUUID().slice(0, 8)}`,
+    name: shortName,
+    fullName,
+    role,
+    label,
+    gitProvider,
+    gitlabBaseUrl,
+    encryptedToken,
+    hasTokenOverride: Boolean(decryptedOverride),
+    tokenOverrideMask: decryptedOverride ? maskSecret(decryptedOverride) : undefined,
+    routingTags,
+    techStack,
+    testCommand: (input.testCommand || '').trim(),
+    description: (input.description || '').trim(),
+    isDefault: Boolean(input.isDefault),
+    isActive: input.isActive !== false,
+    workingBranch,
+    protectedBranch,
+    protectedBranches,
+  };
+}
+
+function mapRepoRow(r: Record<string, unknown>): DbRepoRecord {
+  const rawEncToken = typeof r.encrypted_token === 'string' ? r.encrypted_token : undefined;
+  const decryptedToken = decryptSecret(rawEncToken);
+  return {
+    id: String(r.id),
+    projectId: String(r.project_id),
+    name: String(r.name),
+    fullName: String(r.full_name),
+    role: normalizeRepoRole(r.role ? String(r.role) : 'other'),
+    label: String(r.label ?? ''),
+    gitProvider: String(r.git_provider || 'github') === 'gitlab' ? 'gitlab' : 'github',
+    gitlabBaseUrl: String(r.gitlab_base_url ?? ''),
+    hasTokenOverride: Boolean(decryptedToken),
+    tokenOverrideMask: decryptedToken ? maskSecret(decryptedToken) : undefined,
+    routingTags: Array.isArray(r.routing_tags) ? (r.routing_tags as string[]) : [],
+    techStack: Array.isArray(r.tech_stack) ? (r.tech_stack as string[]) : [],
+    testCommand: String(r.test_command ?? ''),
+    description: String(r.description ?? ''),
+    isDefault: Boolean(r.is_default),
+    isActive: r.is_active === undefined ? true : Boolean(r.is_active),
+    defaultBranch: String(r.default_branch || 'develop'),
+    protectedBranches: Array.isArray(r.protected_branches)
+      ? (r.protected_branches as string[])
+      : ['master', 'main', 'develop'],
+    connectionState: String(r.connection_state ?? 'Connected'),
+    lastSyncedAt: new Date(String(r.last_synced_at ?? r.created_at ?? new Date().toISOString())).toISOString(),
+  };
 }
 
 export function normalizeProjectBranches(params: {
@@ -1123,8 +1334,12 @@ function mapProjectRow(
   void _ignored;
 
   const projectKey = String(r.project_key);
+  const primaryRepo =
+    repos.find((repo) => repo.isDefault && repo.isActive !== false) ??
+    repos.find((repo) => repo.isActive !== false) ??
+    repos[0];
   const defaultRepo =
-    repos[0]?.fullName ||
+    primaryRepo?.fullName ||
     (process.env.GITHUB_ORG && process.env.GITHUB_REPO
       ? `${process.env.GITHUB_ORG}/${process.env.GITHUB_REPO}`
       : '');
@@ -1155,6 +1370,7 @@ function mapTicketRow(r: Record<string, unknown>): DbTicketRecord {
     id: String(r.id),
     tenantId: String(r.tenant_id),
     projectId: String(r.project_id),
+    repositoryId: r.repository_id ? String(r.repository_id) : null,
     repositoryName: String(r.repository_name ?? ''),
     ticketKey: String(r.ticket_key),
     title: String(r.title),
@@ -1257,6 +1473,7 @@ export async function listProjects(tenantId: string): Promise<DbProjectRecord[]>
   if (!isDatabaseConfigured()) {
     return getMemoryStore().projects.filter((p) => p.tenantId === tenantId);
   }
+  await ensureFlexibleBranchConstraints();
   const [projRes, repoRes] = await Promise.all([
     dbQuery(
       `SELECT id, tenant_id, project_key, name, description, tech_stack,
@@ -1268,10 +1485,13 @@ export async function listProjects(tenantId: string): Promise<DbProjectRecord[]>
       [tenantId]
     ),
     dbQuery(
-      `SELECT id, project_id, name, full_name, default_branch, protected_branches,
+      `SELECT id, project_id, name, full_name, role, label, git_provider, gitlab_base_url,
+              encrypted_token, routing_tags, tech_stack, test_command, description,
+              is_default, is_active, default_branch, protected_branches,
               connection_state, last_synced_at, created_at
        FROM repositories
-       WHERE tenant_id = $1`,
+       WHERE tenant_id = $1
+       ORDER BY is_default DESC, created_at ASC`,
       [tenantId]
     ),
   ]);
@@ -1280,18 +1500,7 @@ export async function listProjects(tenantId: string): Promise<DbProjectRecord[]>
   for (const r of repoRes.rows) {
     const pid = String(r.project_id);
     const list = reposByProject.get(pid) ?? [];
-    list.push({
-      id: String(r.id),
-      projectId: pid,
-      name: String(r.name),
-      fullName: String(r.full_name),
-      defaultBranch: String(r.default_branch || 'develop'),
-      protectedBranches: Array.isArray(r.protected_branches)
-        ? (r.protected_branches as string[])
-        : ['master', 'main', 'develop'],
-      connectionState: String(r.connection_state ?? 'Connected'),
-      lastSyncedAt: new Date(String(r.last_synced_at ?? r.created_at)).toISOString(),
-    });
+    list.push(mapRepoRow(r));
     reposByProject.set(pid, list);
   }
 
@@ -1322,26 +1531,130 @@ export async function createProject(
     ...(input.workflowSettings ?? {}),
   };
   const contextDocs = input.contextDocs ?? {};
-  const rawRepoFullName = (input.integrationConfig?.githubRepo || input.repoFullName || '').trim();
+
+  const firstInputRepo = Array.isArray(input.repositories) && input.repositories.length > 0
+    ? input.repositories.find((r) => r.isDefault) ?? input.repositories[0]
+    : undefined;
+  const rawRepoFullName = (
+    firstInputRepo?.fullName ||
+    input.integrationConfig?.githubRepo ||
+    input.repoFullName ||
+    ''
+  ).trim();
   const storedIntegration = buildStoredIntegration({
     projectKey: key,
     incoming: {
       ...(input.integrationConfig ?? {}),
       githubRepo: rawRepoFullName,
+      workingBranch: input.integrationConfig?.workingBranch || firstInputRepo?.workingBranch,
+      protectedBranch: input.integrationConfig?.protectedBranch || firstInputRepo?.protectedBranch,
+      gitProvider: input.integrationConfig?.gitProvider || firstInputRepo?.gitProvider,
+      gitlabBaseUrl: input.integrationConfig?.gitlabBaseUrl || firstInputRepo?.gitlabBaseUrl,
     },
     isCreate: true,
   });
 
-  const repoFullName = storedIntegration.githubRepo;
   const { workingBranch, protectedBranch } = storedIntegration;
-  const protectedList = Array.from(new Set([protectedBranch, 'master', 'main', workingBranch]));
-  const sanitizedConfig = sanitizeIntegrationConfig(storedIntegration, key, repoFullName);
+  const projectDefaults = {
+    gitProvider: storedIntegration.gitProvider || 'github',
+    gitlabBaseUrl: storedIntegration.gitlabBaseUrl || '',
+    workingBranch,
+    protectedBranch,
+    techStack,
+  };
+
+  // Build normalized repository list (multi-repo or legacy single repo)
+  const rawRepoInputs: RepositoryInput[] =
+    Array.isArray(input.repositories) && input.repositories.length > 0
+      ? input.repositories.filter((r) => Boolean(r?.fullName?.trim()))
+      : storedIntegration.githubRepo
+      ? [
+          {
+            fullName: storedIntegration.githubRepo,
+            role: 'other',
+            gitProvider: storedIntegration.gitProvider || 'github',
+            gitlabBaseUrl: storedIntegration.gitlabBaseUrl,
+            workingBranch,
+            protectedBranch,
+            techStack,
+            isDefault: true,
+            isActive: true,
+          },
+        ]
+      : [];
+
+  const normalizedRepos: NormalizedRepoPayload[] = [];
+  const seenRepoSlugs = new Set<string>();
+  for (const repoIn of rawRepoInputs) {
+    const normalized = normalizeAndValidateRepositoryInput({
+      input: repoIn,
+      projectDefaults,
+    });
+    const dedupKey = normalizeRepoIdentifier(normalized.fullName);
+    if (seenRepoSlugs.has(dedupKey)) {
+      throw new Error(
+        `Duplicate repository "${normalized.fullName}" in project setup. Each repository in a project must be unique.`
+      );
+    }
+    seenRepoSlugs.add(dedupKey);
+    normalizedRepos.push(normalized);
+  }
+
+  // Ensure exactly one default repository when at least one repo exists
+  if (normalizedRepos.length > 0 && !normalizedRepos.some((r) => r.isDefault)) {
+    normalizedRepos[0].isDefault = true;
+  }
+
+  const primaryNormalizedRepo =
+    normalizedRepos.find((r) => r.isDefault) ?? normalizedRepos[0];
+  if (primaryNormalizedRepo) {
+    storedIntegration.githubRepo = primaryNormalizedRepo.fullName;
+    storedIntegration.workingBranch = primaryNormalizedRepo.workingBranch;
+    storedIntegration.protectedBranch = primaryNormalizedRepo.protectedBranch;
+  }
+
+  const hasProjectGitToken = Boolean(
+    decryptSecret(storedIntegration.githubToken) ||
+      process.env.GITHUB_TOKEN?.trim() ||
+      process.env.GITLAB_TOKEN?.trim()
+  );
+
+  const now = new Date().toISOString();
+  const dbRepoRecords: DbRepoRecord[] = normalizedRepos.map((nr) => ({
+    id: nr.id,
+    projectId: id,
+    name: nr.name,
+    fullName: nr.fullName,
+    role: nr.role,
+    label: nr.label,
+    gitProvider: nr.gitProvider,
+    gitlabBaseUrl: nr.gitlabBaseUrl,
+    hasTokenOverride: nr.hasTokenOverride,
+    tokenOverrideMask: nr.tokenOverrideMask,
+    routingTags: nr.routingTags,
+    techStack: nr.techStack,
+    testCommand: nr.testCommand,
+    description: nr.description,
+    isDefault: nr.isDefault,
+    isActive: nr.isActive,
+    defaultBranch: nr.workingBranch,
+    protectedBranches: nr.protectedBranches,
+    connectionState:
+      nr.hasTokenOverride || hasProjectGitToken ? 'Connected' : 'Authentication required',
+    lastSyncedAt: now,
+  }));
+
+  const sanitizedConfig = sanitizeIntegrationConfig(
+    storedIntegration,
+    key,
+    storedIntegration.githubRepo,
+    dbRepoRecords
+  );
 
   const persistedContextDocs = {
     ...contextDocs,
     __integration: storedIntegration,
   };
-  const now = new Date().toISOString();
   const jiraConnected = Boolean(
     storedIntegration.jiraSiteUrl &&
       (storedIntegration.jiraEmail || process.env.JIRA_EMAIL) &&
@@ -1350,20 +1663,6 @@ export async function createProject(
   const ticketSystemState = ticketSystem === 'Jira' && jiraConnected ? 'Connected' : 'Not connected';
 
   if (!isDatabaseConfigured()) {
-    const repos: DbRepoRecord[] = repoFullName
-      ? [
-          {
-            id: `repo-${crypto.randomUUID().slice(0, 8)}`,
-            projectId: id,
-            name: repoFullName.split('/').pop() || repoFullName,
-            fullName: repoFullName,
-            defaultBranch: workingBranch,
-            protectedBranches: protectedList,
-            connectionState: sanitizedConfig.hasGithubToken ? 'Connected' : 'Authentication required',
-            lastSyncedAt: now,
-          },
-        ]
-      : [];
     const record: DbProjectRecord = {
       id,
       tenantId,
@@ -1373,7 +1672,7 @@ export async function createProject(
       techStack,
       ticketSystem,
       ticketSystemState,
-      repositories: repos,
+      repositories: dbRepoRecords,
       readiness,
       workflowSettings,
       integrationConfig: sanitizedConfig,
@@ -1384,6 +1683,11 @@ export async function createProject(
     const mem = getMemoryStore();
     mem.projects.unshift(record);
     mem.projectSecrets[id] = storedIntegration;
+    for (const nr of normalizedRepos) {
+      if (nr.encryptedToken) {
+        mem.repoSecrets[nr.id] = nr.encryptedToken;
+      }
+    }
     return record;
   }
 
@@ -1413,34 +1717,61 @@ export async function createProject(
     );
 
     const createdRepos: DbRepoRecord[] = [];
-    if (repoFullName) {
-      const repoId = `repo-${crypto.randomUUID().slice(0, 8)}`;
-      const shortName = repoFullName.split('/').pop() || repoFullName;
+    for (const nr of normalizedRepos) {
       const repoConnState =
-        sanitizedConfig.hasGithubToken || Boolean(process.env.GITHUB_TOKEN?.trim())
-          ? 'Connected'
-          : 'Authentication required';
-      await client.query(
-        `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, default_branch, protected_branches, connection_state, last_synced_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        nr.hasTokenOverride || hasProjectGitToken ? 'Connected' : 'Authentication required';
+      const repoRow = await client.query(
+        `INSERT INTO repositories (
+          id, tenant_id, project_id, name, full_name, role, label, git_provider, gitlab_base_url,
+          encrypted_token, routing_tags, tech_stack, test_command, description,
+          is_default, is_active, default_branch, protected_branches, connection_state, last_synced_at
+        )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NOW())
          ON CONFLICT (tenant_id, full_name) DO UPDATE
          SET project_id = EXCLUDED.project_id,
+             name = EXCLUDED.name,
+             role = EXCLUDED.role,
+             label = EXCLUDED.label,
+             git_provider = EXCLUDED.git_provider,
+             gitlab_base_url = EXCLUDED.gitlab_base_url,
+             encrypted_token = COALESCE(EXCLUDED.encrypted_token, repositories.encrypted_token),
+             routing_tags = EXCLUDED.routing_tags,
+             tech_stack = EXCLUDED.tech_stack,
+             test_command = EXCLUDED.test_command,
+             description = EXCLUDED.description,
+             is_default = EXCLUDED.is_default,
+             is_active = EXCLUDED.is_active,
              default_branch = EXCLUDED.default_branch,
              protected_branches = EXCLUDED.protected_branches,
              connection_state = EXCLUDED.connection_state,
-             last_synced_at = NOW()`,
-        [repoId, tenantId, id, shortName, repoFullName, workingBranch, protectedList, repoConnState]
+             last_synced_at = NOW()
+         RETURNING id, project_id, name, full_name, role, label, git_provider, gitlab_base_url,
+                   encrypted_token, routing_tags, tech_stack, test_command, description,
+                   is_default, is_active, default_branch, protected_branches,
+                   connection_state, last_synced_at, created_at`,
+        [
+          nr.id,
+          tenantId,
+          id,
+          nr.name,
+          nr.fullName,
+          nr.role,
+          nr.label,
+          nr.gitProvider,
+          nr.gitlabBaseUrl,
+          nr.encryptedToken ?? null,
+          nr.routingTags,
+          nr.techStack,
+          nr.testCommand,
+          nr.description,
+          nr.isDefault,
+          nr.isActive,
+          nr.workingBranch,
+          nr.protectedBranches,
+          repoConnState,
+        ]
       );
-      createdRepos.push({
-        id: repoId,
-        projectId: id,
-        name: shortName,
-        fullName: repoFullName,
-        defaultBranch: workingBranch,
-        protectedBranches: protectedList,
-        connectionState: repoConnState,
-        lastSyncedAt: now,
-      });
+      createdRepos.push(mapRepoRow(repoRow.rows[0]));
     }
 
     await client.query(
@@ -1448,7 +1779,7 @@ export async function createProject(
        VALUES ($1, 'Orchestrator', 'SUCCESS', $2)`,
       [
         tenantId,
-        `Project "${input.name.trim()}" (${key}) created (working branch: ${workingBranch}, protected master: ${protectedBranch}, encrypted vault active).`,
+        `Project "${input.name.trim()}" (${key}) created with ${createdRepos.length} repository(ies) (encrypted vault active).`,
       ]
     );
 
@@ -1751,24 +2082,38 @@ export async function updateProjectIntegration(
         : 'Not connected'
       : existing.ticketSystemState;
 
+  const isMultiRepo = existing.repositories.length > 1;
+  const hasProjectGitToken = Boolean(
+    sanitizedConfig.hasGithubToken ||
+      process.env.GITHUB_TOKEN?.trim() ||
+      process.env.GITLAB_TOKEN?.trim()
+  );
+
   if (!isDatabaseConfigured()) {
     const mem = getMemoryStore();
     mem.projectSecrets[projectId] = nextStored;
     existing.integrationConfig = sanitizedConfig;
     existing.ticketSystemState = nextTicketSystemState;
-    existing.repositories = existing.repositories.map((repo) => ({
-      ...repo,
-      name: nextStored.githubRepo
-        ? nextStored.githubRepo.split('/').pop() || nextStored.githubRepo
-        : repo.name,
-      fullName: nextStored.githubRepo || repo.fullName,
-      defaultBranch: workingBranch,
-      protectedBranches: protectedList,
-      connectionState:
-        sanitizedConfig.hasGithubToken || Boolean(process.env.GITHUB_TOKEN?.trim())
-          ? 'Connected'
-          : 'Authentication required',
-    }));
+    if (isMultiRepo) {
+      // Preserve individual repository names, roles, and per-repo branch policies on multi-repo projects!
+      existing.repositories = existing.repositories.map((repo) => ({
+        ...repo,
+        connectionState:
+          repo.hasTokenOverride || hasProjectGitToken ? 'Connected' : 'Authentication required',
+      }));
+    } else {
+      existing.repositories = existing.repositories.map((repo) => ({
+        ...repo,
+        name: nextStored.githubRepo
+          ? nextStored.githubRepo.split('/').pop() || nextStored.githubRepo
+          : repo.name,
+        fullName: nextStored.githubRepo || repo.fullName,
+        defaultBranch: workingBranch,
+        protectedBranches: protectedList,
+        connectionState:
+          repo.hasTokenOverride || hasProjectGitToken ? 'Connected' : 'Authentication required',
+      }));
+    }
     return existing;
   }
 
@@ -1788,24 +2133,42 @@ export async function updateProjectIntegration(
       [JSON.stringify(nextDocs), nextTicketSystemState, tenantId, projectId]
     );
 
-    const repoConnState =
-      sanitizedConfig.hasGithubToken || Boolean(process.env.GITHUB_TOKEN?.trim())
-        ? 'Connected'
-        : 'Authentication required';
+    const repoConnState = hasProjectGitToken ? 'Connected' : 'Authentication required';
 
-    if (nextStored.githubRepo) {
-      const shortName = nextStored.githubRepo.split('/').pop() || nextStored.githubRepo;
-      const repoId = `repo-${crypto.randomUUID().slice(0, 8)}`;
+    if (isMultiRepo) {
+      // Update connection_state only for repos without a per-repo token override; do NOT clobber per-repo branches/names
       await client.query(
-        `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, default_branch, protected_branches, connection_state, last_synced_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        `UPDATE repositories
+         SET connection_state = CASE WHEN encrypted_token IS NOT NULL THEN 'Connected' ELSE $1 END
+         WHERE tenant_id = $2 AND project_id = $3`,
+        [repoConnState, tenantId, projectId]
+      );
+    } else if (nextStored.githubRepo) {
+      const shortName = nextStored.githubRepo.split('/').pop() || nextStored.githubRepo;
+      const repoId = existing.repositories[0]?.id || `repo-${crypto.randomUUID().slice(0, 8)}`;
+      await client.query(
+        `INSERT INTO repositories (id, tenant_id, project_id, name, full_name, git_provider, gitlab_base_url, default_branch, protected_branches, connection_state, is_default, is_active, last_synced_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE, TRUE, NOW())
          ON CONFLICT (tenant_id, full_name) DO UPDATE
          SET project_id = EXCLUDED.project_id,
+             git_provider = EXCLUDED.git_provider,
+             gitlab_base_url = EXCLUDED.gitlab_base_url,
              default_branch = EXCLUDED.default_branch,
              protected_branches = EXCLUDED.protected_branches,
              connection_state = EXCLUDED.connection_state,
              last_synced_at = NOW()`,
-        [repoId, tenantId, projectId, shortName, nextStored.githubRepo, workingBranch, protectedList, repoConnState]
+        [
+          repoId,
+          tenantId,
+          projectId,
+          shortName,
+          nextStored.githubRepo,
+          nextStored.gitProvider || 'github',
+          nextStored.gitlabBaseUrl || '',
+          workingBranch,
+          protectedList,
+          repoConnState,
+        ]
       );
     } else {
       await client.query(
@@ -1828,6 +2191,613 @@ export async function updateProjectIntegration(
     const updatedList = await listProjects(tenantId);
     return updatedList.find((p) => p.id === projectId) ?? mapProjectRow(res.rows[0], existing.repositories);
   });
+}
+
+// =============================================================================
+// Multi-Repository Management CRUD & Per-Repo Secret Resolution
+// =============================================================================
+
+export async function addProjectRepository(
+  tenantId: string,
+  projectId: string,
+  input: RepositoryInput,
+  actor = 'Workspace Admin'
+): Promise<{ project: DbProjectRecord; repository: DbRepoRecord } | null> {
+  await ensureFlexibleBranchConstraints();
+  const existing = (await listProjects(tenantId)).find((p) => p.id === projectId);
+  if (!existing) return null;
+
+  const projectDefaults = {
+    gitProvider: existing.integrationConfig.gitProvider || 'github',
+    gitlabBaseUrl: existing.integrationConfig.gitlabBaseUrl || '',
+    workingBranch: existing.integrationConfig.workingBranch || 'develop',
+    protectedBranch: existing.integrationConfig.protectedBranch || 'master',
+    techStack: existing.techStack,
+  };
+
+  const nr = normalizeAndValidateRepositoryInput({
+    input,
+    projectDefaults,
+  });
+
+  const duplicate = existing.repositories.find(
+    (r) => normalizeRepoIdentifier(r.fullName) === normalizeRepoIdentifier(nr.fullName)
+  );
+  if (duplicate) {
+    throw new Error(
+      `Repository "${nr.fullName}" is already registered on project "${existing.projectKey}".`
+    );
+  }
+
+  const hasProjectGitToken = Boolean(
+    existing.integrationConfig.hasGithubToken ||
+      process.env.GITHUB_TOKEN?.trim() ||
+      process.env.GITLAB_TOKEN?.trim()
+  );
+  const connState =
+    nr.hasTokenOverride || hasProjectGitToken ? 'Connected' : 'Authentication required';
+  const isDefault = nr.isDefault || existing.repositories.length === 0;
+  const now = new Date().toISOString();
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    if (isDefault) {
+      for (const r of existing.repositories) r.isDefault = false;
+    }
+    const newRepo: DbRepoRecord = {
+      id: nr.id,
+      projectId,
+      name: nr.name,
+      fullName: nr.fullName,
+      role: nr.role,
+      label: nr.label,
+      gitProvider: nr.gitProvider,
+      gitlabBaseUrl: nr.gitlabBaseUrl,
+      hasTokenOverride: nr.hasTokenOverride,
+      tokenOverrideMask: nr.tokenOverrideMask,
+      routingTags: nr.routingTags,
+      techStack: nr.techStack,
+      testCommand: nr.testCommand,
+      description: nr.description,
+      isDefault,
+      isActive: nr.isActive,
+      defaultBranch: nr.workingBranch,
+      protectedBranches: nr.protectedBranches,
+      connectionState: connState,
+      lastSyncedAt: now,
+    };
+    existing.repositories.push(newRepo);
+    if (nr.encryptedToken) {
+      mem.repoSecrets[newRepo.id] = nr.encryptedToken;
+    }
+    if (!existing.integrationConfig.githubRepo || isDefault) {
+      existing.integrationConfig.githubRepo = newRepo.fullName;
+    }
+    mem.events.unshift({
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      ticketId: null,
+      ticketKey: existing.projectKey,
+      agentId: 'Orchestrator',
+      level: 'SUCCESS',
+      summary: `Added [${newRepo.role.toUpperCase()}] repository "${newRepo.fullName}" (branch: ${newRepo.defaultBranch}) to project ${existing.projectKey} by ${actor}.`,
+      technicalLog: null,
+      createdAt: now,
+    });
+    return { project: existing, repository: newRepo };
+  }
+
+  return withTransaction(async (client) => {
+    if (isDefault) {
+      await client.query(
+        `UPDATE repositories SET is_default = FALSE WHERE tenant_id = $1 AND project_id = $2`,
+        [tenantId, projectId]
+      );
+    }
+    const rowRes = await client.query(
+      `INSERT INTO repositories (
+        id, tenant_id, project_id, name, full_name, role, label, git_provider, gitlab_base_url,
+        encrypted_token, routing_tags, tech_stack, test_command, description,
+        is_default, is_active, default_branch, protected_branches, connection_state, last_synced_at
+      )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NOW())
+       RETURNING id, project_id, name, full_name, role, label, git_provider, gitlab_base_url,
+                 encrypted_token, routing_tags, tech_stack, test_command, description,
+                 is_default, is_active, default_branch, protected_branches,
+                 connection_state, last_synced_at, created_at`,
+      [
+        nr.id,
+        tenantId,
+        projectId,
+        nr.name,
+        nr.fullName,
+        nr.role,
+        nr.label,
+        nr.gitProvider,
+        nr.gitlabBaseUrl,
+        nr.encryptedToken ?? null,
+        nr.routingTags,
+        nr.techStack,
+        nr.testCommand,
+        nr.description,
+        isDefault,
+        nr.isActive,
+        nr.workingBranch,
+        nr.protectedBranches,
+        connState,
+      ]
+    );
+    const createdRepo = mapRepoRow(rowRes.rows[0]);
+    await client.query(
+      `INSERT INTO activity_events (tenant_id, ticket_key, agent_id, level, summary)
+       VALUES ($1, $2, 'Orchestrator', 'SUCCESS', $3)`,
+      [
+        tenantId,
+        existing.projectKey,
+        `Added [${createdRepo.role.toUpperCase()}] repository "${createdRepo.fullName}" (branch: ${createdRepo.defaultBranch}) to project ${existing.projectKey} by ${actor}.`,
+      ]
+    );
+    const updatedList = await listProjects(tenantId);
+    const updatedProject = updatedList.find((p) => p.id === projectId) ?? {
+      ...existing,
+      repositories: [...existing.repositories, createdRepo],
+    };
+    return { project: updatedProject, repository: createdRepo };
+  });
+}
+
+export async function updateProjectRepository(
+  tenantId: string,
+  projectId: string,
+  repoId: string,
+  updates: Partial<RepositoryInput>,
+  actor = 'Workspace Admin'
+): Promise<{ project: DbProjectRecord; repository: DbRepoRecord } | null> {
+  await ensureFlexibleBranchConstraints();
+  const existing = (await listProjects(tenantId)).find((p) => p.id === projectId);
+  if (!existing) return null;
+  const targetRepo = existing.repositories.find((r) => r.id === repoId);
+  if (!targetRepo) return null;
+
+  let existingEncryptedToken: string | undefined;
+  if (!isDatabaseConfigured()) {
+    existingEncryptedToken = getMemoryStore().repoSecrets[repoId];
+  } else {
+    const tokRes = await dbQuery(
+      `SELECT encrypted_token FROM repositories WHERE tenant_id = $1 AND project_id = $2 AND id = $3 LIMIT 1`,
+      [tenantId, projectId, repoId]
+    );
+    existingEncryptedToken =
+      typeof tokRes.rows[0]?.encrypted_token === 'string'
+        ? tokRes.rows[0].encrypted_token
+        : undefined;
+  }
+
+  const currentProtected = getRepoPrimaryProtectedBranch(
+    targetRepo,
+    existing.integrationConfig.protectedBranch || 'master'
+  );
+  const mergedInput: RepositoryInput = {
+    id: targetRepo.id,
+    fullName: updates.fullName ?? targetRepo.fullName,
+    name: updates.name ?? targetRepo.name,
+    role: updates.role ?? targetRepo.role,
+    label: updates.label ?? targetRepo.label,
+    gitProvider: updates.gitProvider ?? targetRepo.gitProvider,
+    gitlabBaseUrl: updates.gitlabBaseUrl ?? targetRepo.gitlabBaseUrl,
+    gitToken: updates.gitToken,
+    clearGitToken: updates.clearGitToken,
+    workingBranch: updates.workingBranch ?? targetRepo.defaultBranch,
+    protectedBranch: updates.protectedBranch ?? currentProtected,
+    routingTags: updates.routingTags ?? targetRepo.routingTags,
+    techStack: updates.techStack ?? targetRepo.techStack,
+    testCommand: updates.testCommand ?? targetRepo.testCommand,
+    description: updates.description ?? targetRepo.description,
+    isDefault: updates.isDefault ?? targetRepo.isDefault,
+    isActive: updates.isActive ?? targetRepo.isActive,
+  };
+
+  const nr = normalizeAndValidateRepositoryInput({
+    input: mergedInput,
+    projectDefaults: {
+      gitProvider: existing.integrationConfig.gitProvider || 'github',
+      gitlabBaseUrl: existing.integrationConfig.gitlabBaseUrl || '',
+      workingBranch: existing.integrationConfig.workingBranch || 'develop',
+      protectedBranch: existing.integrationConfig.protectedBranch || 'master',
+      techStack: existing.techStack,
+    },
+    existingEncryptedToken,
+  });
+
+  const duplicate = existing.repositories.find(
+    (r) =>
+      r.id !== repoId &&
+      normalizeRepoIdentifier(r.fullName) === normalizeRepoIdentifier(nr.fullName)
+  );
+  if (duplicate) {
+    throw new Error(
+      `Another repository "${nr.fullName}" already exists on project "${existing.projectKey}".`
+    );
+  }
+
+  const hasProjectGitToken = Boolean(
+    existing.integrationConfig.hasGithubToken ||
+      process.env.GITHUB_TOKEN?.trim() ||
+      process.env.GITLAB_TOKEN?.trim()
+  );
+  const connState =
+    nr.hasTokenOverride || hasProjectGitToken ? 'Connected' : 'Authentication required';
+  const now = new Date().toISOString();
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    if (nr.isDefault) {
+      for (const r of existing.repositories) r.isDefault = false;
+    }
+    const updatedRepo: DbRepoRecord = {
+      ...targetRepo,
+      name: nr.name,
+      fullName: nr.fullName,
+      role: nr.role,
+      label: nr.label,
+      gitProvider: nr.gitProvider,
+      gitlabBaseUrl: nr.gitlabBaseUrl,
+      hasTokenOverride: nr.hasTokenOverride,
+      tokenOverrideMask: nr.tokenOverrideMask,
+      routingTags: nr.routingTags,
+      techStack: nr.techStack,
+      testCommand: nr.testCommand,
+      description: nr.description,
+      isDefault: nr.isDefault,
+      isActive: nr.isActive,
+      defaultBranch: nr.workingBranch,
+      protectedBranches: nr.protectedBranches,
+      connectionState: connState,
+      lastSyncedAt: now,
+    };
+    existing.repositories = existing.repositories.map((r) => (r.id === repoId ? updatedRepo : r));
+    if (nr.encryptedToken) {
+      mem.repoSecrets[repoId] = nr.encryptedToken;
+    } else {
+      delete mem.repoSecrets[repoId];
+    }
+    mem.events.unshift({
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      ticketId: null,
+      ticketKey: existing.projectKey,
+      agentId: 'Orchestrator',
+      level: 'INFO',
+      summary: `Updated [${updatedRepo.role.toUpperCase()}] repository "${updatedRepo.fullName}" (branch: ${updatedRepo.defaultBranch}) by ${actor}.`,
+      technicalLog: null,
+      createdAt: now,
+    });
+    return { project: existing, repository: updatedRepo };
+  }
+
+  return withTransaction(async (client) => {
+    if (nr.isDefault) {
+      await client.query(
+        `UPDATE repositories SET is_default = FALSE WHERE tenant_id = $1 AND project_id = $2 AND id <> $3`,
+        [tenantId, projectId, repoId]
+      );
+    }
+    const rowRes = await client.query(
+      `UPDATE repositories
+       SET name = $1,
+           full_name = $2,
+           role = $3,
+           label = $4,
+           git_provider = $5,
+           gitlab_base_url = $6,
+           encrypted_token = $7,
+           routing_tags = $8,
+           tech_stack = $9,
+           test_command = $10,
+           description = $11,
+           is_default = $12,
+           is_active = $13,
+           default_branch = $14,
+           protected_branches = $15,
+           connection_state = $16,
+           last_synced_at = NOW()
+       WHERE tenant_id = $17 AND project_id = $18 AND id = $19
+       RETURNING id, project_id, name, full_name, role, label, git_provider, gitlab_base_url,
+                 encrypted_token, routing_tags, tech_stack, test_command, description,
+                 is_default, is_active, default_branch, protected_branches,
+                 connection_state, last_synced_at, created_at`,
+      [
+        nr.name,
+        nr.fullName,
+        nr.role,
+        nr.label,
+        nr.gitProvider,
+        nr.gitlabBaseUrl,
+        nr.encryptedToken ?? null,
+        nr.routingTags,
+        nr.techStack,
+        nr.testCommand,
+        nr.description,
+        nr.isDefault,
+        nr.isActive,
+        nr.workingBranch,
+        nr.protectedBranches,
+        connState,
+        tenantId,
+        projectId,
+        repoId,
+      ]
+    );
+    const updatedRepo = mapRepoRow(rowRes.rows[0]);
+    await client.query(
+      `INSERT INTO activity_events (tenant_id, ticket_key, agent_id, level, summary)
+       VALUES ($1, $2, 'Orchestrator', 'INFO', $3)`,
+      [
+        tenantId,
+        existing.projectKey,
+        `Updated [${updatedRepo.role.toUpperCase()}] repository "${updatedRepo.fullName}" (branch: ${updatedRepo.defaultBranch}) by ${actor}.`,
+      ]
+    );
+    const updatedList = await listProjects(tenantId);
+    const updatedProject = updatedList.find((p) => p.id === projectId) ?? existing;
+    return { project: updatedProject, repository: updatedRepo };
+  });
+}
+
+export async function deleteOrArchiveProjectRepository(
+  tenantId: string,
+  projectId: string,
+  repoId: string,
+  options: { archiveOnly?: boolean; actor?: string } = {}
+): Promise<
+  | { ok: true; action: 'deleted' | 'archived'; project: DbProjectRecord }
+  | { ok: false; code: string; message: string; status: number }
+> {
+  await ensureFlexibleBranchConstraints();
+  const existing = (await listProjects(tenantId)).find((p) => p.id === projectId);
+  if (!existing) {
+    return { ok: false, code: 'NOT_FOUND', message: `Project "${projectId}" not found.`, status: 404 };
+  }
+  const targetRepo = existing.repositories.find((r) => r.id === repoId);
+  if (!targetRepo) {
+    return { ok: false, code: 'NOT_FOUND', message: `Repository "${repoId}" not found.`, status: 404 };
+  }
+
+  const actor = options.actor || 'Workspace Admin';
+  const terminalStates = new Set<WorkflowState>(['MERGED_TO_DEVELOP', 'STOPPED', 'REJECTED', 'STALLED']);
+
+  // Check if active (non-terminal) tickets reference this repository
+  const tickets = await listTickets(tenantId, { limit: 200 });
+  const activeLinkedTickets = tickets.filter(
+    (t) =>
+      t.projectId === projectId &&
+      !terminalStates.has(t.state) &&
+      (t.repositoryId === repoId ||
+        normalizeRepoIdentifier(t.repositoryName) === normalizeRepoIdentifier(targetRepo.fullName))
+  );
+
+  if (!options.archiveOnly && activeLinkedTickets.length > 0) {
+    return {
+      ok: false,
+      code: 'REPO_HAS_ACTIVE_TICKETS',
+      message: `Cannot hard-delete repository "${targetRepo.fullName}" because ${activeLinkedTickets.length} active ticket(s) (${activeLinkedTickets
+        .slice(0, 3)
+        .map((t) => t.ticketKey)
+        .join(', ')}) are still running on it. Archive the repository instead or finish/stop active tickets first.`,
+      status: 409,
+    };
+  }
+
+  if (options.archiveOnly) {
+    const updated = await updateProjectRepository(
+      tenantId,
+      projectId,
+      repoId,
+      { isActive: false, isDefault: false },
+      actor
+    );
+    if (!updated) {
+      return { ok: false, code: 'NOT_FOUND', message: 'Repository not found.', status: 404 };
+    }
+    return { ok: true, action: 'archived', project: updated.project };
+  }
+
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    existing.repositories = existing.repositories.filter((r) => r.id !== repoId);
+    delete mem.repoSecrets[repoId];
+    if (existing.repositories.length > 0 && !existing.repositories.some((r) => r.isDefault)) {
+      const firstActive = getActiveRepositories(existing.repositories)[0] ?? existing.repositories[0];
+      if (firstActive) firstActive.isDefault = true;
+    }
+    mem.events.unshift({
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      ticketId: null,
+      ticketKey: existing.projectKey,
+      agentId: 'Orchestrator',
+      level: 'WARNING',
+      summary: `Removed repository "${targetRepo.fullName}" from project ${existing.projectKey} by ${actor}.`,
+      technicalLog: null,
+      createdAt: new Date().toISOString(),
+    });
+    return { ok: true, action: 'deleted', project: existing };
+  }
+
+  await withTransaction(async (client) => {
+    await client.query(
+      `DELETE FROM repositories WHERE tenant_id = $1 AND project_id = $2 AND id = $3`,
+      [tenantId, projectId, repoId]
+    );
+    await client.query(
+      `INSERT INTO activity_events (tenant_id, ticket_key, agent_id, level, summary)
+       VALUES ($1, $2, 'Orchestrator', 'WARNING', $3)`,
+      [
+        tenantId,
+        existing.projectKey,
+        `Removed repository "${targetRepo.fullName}" from project ${existing.projectKey} by ${actor}.`,
+      ]
+    );
+  });
+
+  const refreshed = (await listProjects(tenantId)).find((p) => p.id === projectId) ?? {
+    ...existing,
+    repositories: existing.repositories.filter((r) => r.id !== repoId),
+  };
+  return { ok: true, action: 'deleted', project: refreshed };
+}
+
+export async function getDecryptedRepoToken(
+  tenantId: string,
+  projectId: string,
+  repoId?: string | null
+): Promise<string> {
+  if (repoId) {
+    if (!isDatabaseConfigured()) {
+      const enc = getMemoryStore().repoSecrets[repoId];
+      const dec = decryptSecret(enc);
+      if (dec) return dec;
+    } else {
+      const res = await dbQuery(
+        `SELECT encrypted_token FROM repositories WHERE tenant_id = $1 AND project_id = $2 AND id = $3 LIMIT 1`,
+        [tenantId, projectId, repoId]
+      ).catch(() => ({ rows: [] as Record<string, unknown>[] }));
+      const raw = typeof res.rows[0]?.encrypted_token === 'string' ? res.rows[0].encrypted_token : undefined;
+      const dec = decryptSecret(raw);
+      if (dec) return dec;
+    }
+  }
+  const projectSecrets = await getProjectDecryptedSecrets(tenantId, projectId);
+  return projectSecrets?.githubToken || '';
+}
+
+const PRE_DEV_REPO_CHANGE_STATES = new Set<WorkflowState>([
+  'NEW',
+  'ANALYZING',
+  'NEEDS_INFO',
+  'SPEC_APPROVAL',
+  'READY_FOR_DEV',
+]);
+
+/**
+ * Assigns or changes a ticket's target repository ONLY before DEVELOPING starts.
+ * Once A2 has branched/committed code (DEVELOPING or later), repository_id is IMMUTABLE
+ * to guarantee zero cross-repo commits or PR SHA mismatches.
+ */
+export async function assignTicketRepository(
+  tenantId: string,
+  ticketIdOrKey: string,
+  repositoryId: string,
+  actor = 'Workspace Admin'
+): Promise<
+  | { ok: true; ticket: DbTicketRecord; repository: DbRepoRecord }
+  | { ok: false; code: string; message: string; status: number }
+> {
+  await ensureFlexibleBranchConstraints();
+  const detail = await getTicketDetail(tenantId, ticketIdOrKey);
+  if (!detail) {
+    return { ok: false, code: 'NOT_FOUND', message: `Ticket "${ticketIdOrKey}" not found.`, status: 404 };
+  }
+  const { ticket } = detail;
+  if (!PRE_DEV_REPO_CHANGE_STATES.has(ticket.state)) {
+    return {
+      ok: false,
+      code: 'REPO_LOCKED_AFTER_DEV',
+      message: `Cannot change repository for ${ticket.ticketKey} while in state "${ticket.state}". Repository is locked once development starts to prevent wrong-repo commits.`,
+      status: 409,
+    };
+  }
+
+  const project = (await listProjects(tenantId)).find((p) => p.id === ticket.projectId);
+  if (!project) {
+    return { ok: false, code: 'NOT_FOUND', message: 'Parent project not found.', status: 404 };
+  }
+  const repo = project.repositories.find((r) => r.id === repositoryId);
+  if (!repo) {
+    return {
+      ok: false,
+      code: 'INVALID_REPOSITORY',
+      message: `Repository "${repositoryId}" does not belong to project "${project.projectKey}".`,
+      status: 400,
+    };
+  }
+  if (repo.isActive === false) {
+    return {
+      ok: false,
+      code: 'REPOSITORY_ARCHIVED',
+      message: `Repository "${repo.fullName}" is archived and cannot receive new tasks.`,
+      status: 400,
+    };
+  }
+
+  const nextBranch = (repo.defaultBranch || 'develop').trim();
+  const primaryProtected = getRepoPrimaryProtectedBranch(
+    repo,
+    project.integrationConfig.protectedBranch || 'master'
+  );
+  const branchCheck = validateBranchTarget(nextBranch, {
+    allowedTargetBranch: nextBranch,
+    protectedBranch: primaryProtected,
+  });
+  if (!branchCheck.allowed) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN_TARGET_BRANCH',
+      message: branchCheck.reason || `Branch "${nextBranch}" is not allowed.`,
+      status: 403,
+    };
+  }
+
+  const now = new Date().toISOString();
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const target = mem.tickets.find((t) => t.id === ticket.id);
+    if (!target) {
+      return { ok: false, code: 'NOT_FOUND', message: 'Ticket not found.', status: 404 };
+    }
+    target.repositoryId = repo.id;
+    target.repositoryName = repo.fullName;
+    target.targetBranch = nextBranch;
+    target.updatedAt = now;
+    mem.events.unshift({
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId,
+      ticketId: ticket.id,
+      ticketKey: ticket.ticketKey,
+      agentId: 'Orchestrator',
+      level: 'SUCCESS',
+      summary: `Locked ${ticket.ticketKey} target repository to [${repo.role.toUpperCase()}] ${repo.fullName} (branch: ${nextBranch}) by ${actor}.`,
+      technicalLog: null,
+      createdAt: now,
+    });
+    return { ok: true, ticket: target, repository: repo };
+  }
+
+  const updated = await withTransaction(async (client) => {
+    const res = await client.query(
+      `UPDATE tickets
+       SET repository_id = $1,
+           repository_name = $2,
+           target_branch = $3,
+           updated_at = NOW()
+       WHERE tenant_id = $4 AND id = $5
+       RETURNING *`,
+      [repo.id, repo.fullName, nextBranch, tenantId, ticket.id]
+    );
+    await client.query(
+      `INSERT INTO activity_events (tenant_id, ticket_id, ticket_key, agent_id, level, summary)
+       VALUES ($1, $2, $3, 'Orchestrator', 'SUCCESS', $4)`,
+      [
+        tenantId,
+        ticket.id,
+        ticket.ticketKey,
+        `Locked ${ticket.ticketKey} target repository to [${repo.role.toUpperCase()}] ${repo.fullName} (branch: ${nextBranch}) by ${actor}.`,
+      ]
+    );
+    return mapTicketRow(res.rows[0]);
+  });
+
+  return { ok: true, ticket: updated, repository: repo };
 }
 
 export async function deleteProject(
@@ -2088,32 +3058,6 @@ export async function createTicket(
   const projects = await listProjects(tenantId);
   const matchedProject =
     (input.projectId ? projects.find((p) => p.id === input.projectId) : undefined) ?? projects[0];
-  const projectWorkingBranch =
-    matchedProject?.integrationConfig.workingBranch?.trim() ||
-    matchedProject?.repositories[0]?.defaultBranch?.trim() ||
-    'develop';
-  const projectProtectedBranch =
-    matchedProject?.integrationConfig.protectedBranch?.trim() || 'master';
-
-  const targetBranch = (input.targetBranch || projectWorkingBranch || 'develop').trim();
-  const branchCheck = validateBranchTarget(targetBranch, {
-    allowedTargetBranch: projectWorkingBranch,
-    protectedBranch: projectProtectedBranch,
-  });
-  if (!branchCheck.allowed) {
-    return {
-      ok: false,
-      code: 'FORBIDDEN_TARGET_BRANCH',
-      message:
-        branchCheck.reason ||
-        `Only "${projectWorkingBranch}" branch is permitted for autonomous tickets on this project.`,
-      status: 403,
-    };
-  }
-
-  const category: TicketCategory = input.category ?? 'Bug fix';
-  const outOfScope = OUT_OF_SCOPE_CATEGORIES.includes(category);
-  const id = `tkt-${crypto.randomUUID().slice(0, 8)}`;
   const projectId = input.projectId || matchedProject?.id;
   if (!projectId) {
     return {
@@ -2123,14 +3067,79 @@ export async function createTicket(
       status: 400,
     };
   }
+
+  // Resolve target repository safely (NEVER silently pick repositories[0] on multi-repo projects!)
+  const repoResolution = resolveTicketRepository(matchedProject, {
+    repositoryId: input.repositoryId,
+    repositoryName: input.repositoryName,
+  });
+
+  if (repoResolution.reason === 'AMBIGUOUS_MULTI_REPO' && !input.allowUnresolvedRepo) {
+    const candidateNames = repoResolution.candidates
+      .map((r) => `[${(r.role || 'repo').toUpperCase()}] ${r.fullName}`)
+      .join(', ');
+    return {
+      ok: false,
+      code: 'REPOSITORY_REQUIRED',
+      message: `Project "${matchedProject?.projectKey || projectId}" has multiple repositories (${candidateNames}). Select an explicit target repository before creating the ticket.`,
+      status: 400,
+    };
+  }
+
+  if (repoResolution.repo && repoResolution.repo.isActive === false) {
+    return {
+      ok: false,
+      code: 'REPOSITORY_ARCHIVED',
+      message: `Repository "${repoResolution.repo.fullName}" is archived and cannot receive new tickets.`,
+      status: 400,
+    };
+  }
+
+  const selectedRepo = repoResolution.repo;
+  const repoWorkingBranch =
+    selectedRepo?.defaultBranch?.trim() ||
+    matchedProject?.integrationConfig.workingBranch?.trim() ||
+    matchedProject?.repositories[0]?.defaultBranch?.trim() ||
+    'develop';
+  const repoProtectedBranch = selectedRepo
+    ? getRepoPrimaryProtectedBranch(
+        selectedRepo,
+        matchedProject?.integrationConfig.protectedBranch?.trim() || 'master'
+      )
+    : matchedProject?.integrationConfig.protectedBranch?.trim() || 'master';
+
+  const targetBranch = (input.targetBranch || repoWorkingBranch || 'develop').trim();
+  const branchCheck = validateBranchTarget(targetBranch, {
+    allowedTargetBranch: repoWorkingBranch,
+    protectedBranch: repoProtectedBranch,
+  });
+  if (!branchCheck.allowed) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN_TARGET_BRANCH',
+      message:
+        branchCheck.reason ||
+        `Only "${repoWorkingBranch}" branch is permitted for autonomous tickets on this repository.`,
+      status: 403,
+    };
+  }
+
+  const category: TicketCategory = input.category ?? 'Bug fix';
+  const outOfScope = OUT_OF_SCOPE_CATEGORIES.includes(category);
+  const id = `tkt-${crypto.randomUUID().slice(0, 8)}`;
   const keyPrefix = (matchedProject?.projectKey || 'TASK').toUpperCase().replace(/[^A-Z0-9]/g, '') || 'TASK';
   const ticketKey =
     input.ticketKey?.trim().toUpperCase() || `${keyPrefix}-${Math.floor(1100 + Math.random() * 8800)}`;
+
+  const resolvedRepoId = selectedRepo?.id ?? null;
   const resolvedRepoName =
-    input.repositoryName?.trim() ||
-    matchedProject?.integrationConfig.githubRepo?.trim() ||
-    matchedProject?.repositories[0]?.fullName?.trim() ||
-    '';
+    selectedRepo?.fullName ||
+    (repoResolution.isMultiRepo && input.allowUnresolvedRepo
+      ? ''
+      : input.repositoryName?.trim() ||
+        matchedProject?.integrationConfig.githubRepo?.trim() ||
+        matchedProject?.repositories[0]?.fullName?.trim() ||
+        '');
   const now = new Date().toISOString();
 
   if (!isDatabaseConfigured()) {
@@ -2139,6 +3148,7 @@ export async function createTicket(
       id,
       tenantId,
       projectId,
+      repositoryId: resolvedRepoId,
       repositoryName: resolvedRepoName,
       ticketKey,
       title: input.title.trim(),
@@ -2186,7 +3196,9 @@ export async function createTicket(
       level: outOfScope ? 'WARNING' : 'SUCCESS',
       summary: outOfScope
         ? `Ticket ${ticketKey} created and flagged out of autonomous scope (${category}).`
-        : `Ticket ${ticketKey} created targeting ${targetBranch} branch.`,
+        : resolvedRepoName
+        ? `Ticket ${ticketKey} created for ${resolvedRepoName} targeting ${targetBranch} branch.`
+        : `Ticket ${ticketKey} created (target repository pending human confirmation in NEEDS_INFO).`,
       technicalLog: null,
       createdAt: now,
     });
@@ -2196,19 +3208,20 @@ export async function createTicket(
   const created = await withTransaction(async (client) => {
     const res = await client.query(
       `INSERT INTO tickets (
-        id, tenant_id, project_id, repository_name, ticket_key, title, description,
+        id, tenant_id, project_id, repository_id, repository_name, ticket_key, title, description,
         category, priority, risk, reporter, assignee, ai_eligible, out_of_autonomous_scope,
         target_branch, state, expected_behaviour, raw_acceptance_criteria, relevant_modules
       ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7,
-        $8, $9, $10, $11, $12, $13, $14,
-        $15, 'NEW', $16, $17::jsonb, $18
+        $1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $10, $11, $12, $13, $14, $15,
+        $16, 'NEW', $17, $18::jsonb, $19
       )
       RETURNING *`,
       [
         id,
         tenantId,
         projectId,
+        resolvedRepoId,
         resolvedRepoName,
         ticketKey,
         input.title.trim(),
@@ -3013,6 +4026,7 @@ export async function recordAgentRun(
     maxTurns?: number;
     inputTokens: number;
     outputTokens: number;
+    cachedTokens?: number;
     estimatedCostUsd: number;
     inputSummary: string;
     outputSummary?: string | null;
@@ -3027,6 +4041,7 @@ export async function recordAgentRun(
   const startedAt = new Date(Date.now() - durationMs).toISOString();
   const logs = params.logs ?? [];
   const cost = Number(params.estimatedCostUsd.toFixed(4));
+  const cachedTokens = Math.max(0, Math.floor(params.cachedTokens ?? 0));
 
   if (!isDatabaseConfigured()) {
     const mem = getMemoryStore();
@@ -3043,6 +4058,7 @@ export async function recordAgentRun(
       maxTurns: params.maxTurns ?? 12,
       inputTokens: params.inputTokens,
       outputTokens: params.outputTokens,
+      cachedTokens,
       tokensUsed: params.inputTokens + params.outputTokens,
       estimatedCostUsd: cost,
       inputSummary: params.inputSummary,
@@ -3065,12 +4081,12 @@ export async function recordAgentRun(
     const res = await client.query(
       `INSERT INTO agent_runs (
         id, tenant_id, ticket_id, ticket_key, agent_id, stage, status, model,
-        turns_used, max_turns, input_tokens, output_tokens, estimated_cost_usd,
+        turns_used, max_turns, input_tokens, output_tokens, cached_tokens, estimated_cost_usd,
         input_summary, output_summary, error_message, logs, started_at, ended_at, duration_ms
       ) VALUES (
         $1, $2, $3, $4, $5, $6, $7, $8,
-        $9, $10, $11, $12, $13,
-        $14, $15, $16, $17::jsonb, $18::timestamptz, NOW(), $19
+        $9, $10, $11, $12, $13, $14,
+        $15, $16, $17, $18::jsonb, $19::timestamptz, NOW(), $20
       )
       RETURNING *`,
       [
@@ -3086,6 +4102,7 @@ export async function recordAgentRun(
         params.maxTurns ?? 12,
         params.inputTokens,
         params.outputTokens,
+        cachedTokens,
         cost,
         params.inputSummary,
         params.outputSummary ?? null,
@@ -3248,3 +4265,160 @@ export async function recordWebhookDeliveryDurable(params: {
     return { duplicate: false, persistedToDb: false };
   }
 }
+
+export async function getProjectTicketMetrics(
+  tenantId: string,
+  projectId: string
+): Promise<{
+  ticketsAnalyzed: number;
+  clarificationsTriggered: number;
+  clarityScores: number[];
+  firstPassMergedCount: number;
+  totalCompletedOrActiveAfterA1: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalEstimatedCostUsd: number;
+  earlyClarificationFlags: boolean[];
+  recentClarificationFlags: boolean[];
+}> {
+  if (!isDatabaseConfigured()) {
+    const mem = getMemoryStore();
+    const projectTickets = mem.tickets
+      .filter((t) => t.tenantId === tenantId && t.projectId === projectId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const ticketIds = new Set(projectTickets.map((t) => t.id));
+    const runs = mem.agentRuns.filter((r) => r.tenantId === tenantId && ticketIds.has(r.ticketId));
+    const specs = mem.contracts.filter(
+      (c) => ticketIds.has(c.ticketId) && c.contractKind === 'RequirementSpec'
+    );
+
+    const specsByTicket = new Map<string, Array<{ status?: string; clarity_score?: number }>>();
+    for (const s of specs) {
+      const list = specsByTicket.get(s.ticketId) || [];
+      list.push((s.payload || {}) as { status?: string; clarity_score?: number });
+      specsByTicket.set(s.ticketId, list);
+    }
+
+    const clarityScores: number[] = [];
+    const clarificationFlags: boolean[] = [];
+    let clarificationsTriggered = 0;
+    let firstPassMergedCount = 0;
+    let totalCompletedOrActiveAfterA1 = 0;
+
+    for (const t of projectTickets) {
+      const tSpecs = specsByTicket.get(t.id) || [];
+      if (tSpecs.length > 0) {
+        const latest = tSpecs[tSpecs.length - 1];
+        if (typeof latest.clarity_score === 'number') clarityScores.push(latest.clarity_score);
+        const neededInfo = tSpecs.some((sp) => sp.status === 'NEEDS_INFO') || t.state === 'NEEDS_INFO';
+        if (neededInfo) clarificationsTriggered += 1;
+        clarificationFlags.push(neededInfo);
+      }
+      if (!['NEW', 'ANALYZING', 'NEEDS_INFO'].includes(t.state)) {
+        totalCompletedOrActiveAfterA1 += 1;
+        if (t.state === 'MERGED_TO_DEVELOP' && t.loopCount === 0) {
+          firstPassMergedCount += 1;
+        }
+      }
+    }
+
+    const mid = Math.max(1, Math.floor(clarificationFlags.length / 2));
+    return {
+      ticketsAnalyzed: specsByTicket.size,
+      clarificationsTriggered,
+      clarityScores,
+      firstPassMergedCount,
+      totalCompletedOrActiveAfterA1,
+      totalInputTokens: runs.reduce((s, r) => s + r.inputTokens, 0),
+      totalCachedTokens: runs.reduce((s, r) => s + (r.cachedTokens ?? 0), 0),
+      totalEstimatedCostUsd: runs.reduce((s, r) => s + r.estimatedCostUsd, 0),
+      earlyClarificationFlags: clarificationFlags.slice(0, mid),
+      recentClarificationFlags: clarificationFlags.slice(mid),
+    };
+  }
+
+  const [ticketsRes, runsRes, specsRes] = await Promise.all([
+    dbQuery(
+      `SELECT id, state, loop_count, created_at
+       FROM tickets
+       WHERE tenant_id = $1 AND project_id = $2
+       ORDER BY created_at ASC`,
+      [tenantId, projectId]
+    ),
+    dbQuery(
+      `SELECT COALESCE(SUM(ar.input_tokens), 0) AS total_in,
+              COALESCE(SUM(ar.cached_tokens), 0) AS total_cached,
+              COALESCE(SUM(ar.estimated_cost_usd), 0) AS total_cost
+       FROM agent_runs ar
+       JOIN tickets t ON t.id = ar.ticket_id
+       WHERE ar.tenant_id = $1 AND t.project_id = $2`,
+      [tenantId, projectId]
+    ),
+    dbQuery(
+      `SELECT ac.ticket_id, ac.payload->>'status' AS spec_status,
+              (ac.payload->>'clarity_score')::numeric AS clarity_score,
+              ac.version
+       FROM agent_contracts ac
+       JOIN tickets t ON t.id = ac.ticket_id
+       WHERE ac.tenant_id = $1 AND t.project_id = $2 AND ac.contract_kind = 'RequirementSpec'
+       ORDER BY ac.version ASC`,
+      [tenantId, projectId]
+    ),
+  ]);
+
+  const specsByTicket = new Map<string, Array<{ status: string; clarity: number | null }>>();
+  for (const row of specsRes.rows) {
+    const tid = String(row.ticket_id);
+    const list = specsByTicket.get(tid) || [];
+    list.push({
+      status: String(row.spec_status || 'READY'),
+      clarity: row.clarity_score !== null && row.clarity_score !== undefined ? Number(row.clarity_score) : null,
+    });
+    specsByTicket.set(tid, list);
+  }
+
+  const clarityScores: number[] = [];
+  const clarificationFlags: boolean[] = [];
+  let clarificationsTriggered = 0;
+  let firstPassMergedCount = 0;
+  let totalCompletedOrActiveAfterA1 = 0;
+
+  for (const row of ticketsRes.rows) {
+    const tid = String(row.id);
+    const state = String(row.state);
+    const loopCount = Number(row.loop_count ?? 0);
+    const tSpecs = specsByTicket.get(tid) || [];
+    if (tSpecs.length > 0) {
+      const latest = tSpecs[tSpecs.length - 1];
+      if (latest.clarity !== null && Number.isFinite(latest.clarity)) {
+        clarityScores.push(latest.clarity);
+      }
+      const neededInfo = tSpecs.some((sp) => sp.status === 'NEEDS_INFO') || state === 'NEEDS_INFO';
+      if (neededInfo) clarificationsTriggered += 1;
+      clarificationFlags.push(neededInfo);
+    }
+    if (!['NEW', 'ANALYZING', 'NEEDS_INFO'].includes(state)) {
+      totalCompletedOrActiveAfterA1 += 1;
+      if (state === 'MERGED_TO_DEVELOP' && loopCount === 0) {
+        firstPassMergedCount += 1;
+      }
+    }
+  }
+
+  const runRow = runsRes.rows[0] as Record<string, unknown> | undefined;
+  const mid = Math.max(1, Math.floor(clarificationFlags.length / 2));
+
+  return {
+    ticketsAnalyzed: specsByTicket.size,
+    clarificationsTriggered,
+    clarityScores,
+    firstPassMergedCount,
+    totalCompletedOrActiveAfterA1,
+    totalInputTokens: Number(runRow?.total_in ?? 0),
+    totalCachedTokens: Number(runRow?.total_cached ?? 0),
+    totalEstimatedCostUsd: Number(runRow?.total_cost ?? 0),
+    earlyClarificationFlags: clarificationFlags.slice(0, mid),
+    recentClarificationFlags: clarificationFlags.slice(mid),
+  };
+}
+

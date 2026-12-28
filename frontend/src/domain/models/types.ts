@@ -115,10 +115,36 @@ export interface ProjectReadiness {
   agentPermissions: boolean;
 }
 
+export type RepositoryRole = 'web' | 'mobile' | 'backend' | 'shared' | 'infra' | 'other';
+
 export interface Repository {
   id: string;
   name: string;
   fullName: string;
+  /** Logical layer/role inside a multi-repo project (web, mobile, backend, shared, infra, other) */
+  role?: RepositoryRole;
+  /** Human-readable display label (e.g. "Customer Web App", "iOS & Android", "Core API") */
+  label?: string;
+  /** Per-repo Git host provider (inherits project default when omitted) */
+  gitProvider?: GitProviderChoice;
+  /** Per-repo GitLab base URL override for self-hosted/GitLab.com repos */
+  gitlabBaseUrl?: string;
+  /** Read-only indicator that a per-repo encrypted PAT override is stored */
+  hasTokenOverride?: boolean;
+  /** Read-only masked suffix for per-repo PAT override */
+  tokenOverrideMask?: string;
+  /** Jira components / labels / keywords used for deterministic ticket routing */
+  routingTags?: string[];
+  /** Repo-specific tech stack (e.g. ["Flutter", "Dart"] vs ["Node.js", "PostgreSQL"]) */
+  techStack?: string[];
+  /** Repo-specific test command (e.g. "npm test", "flutter test", "pytest") */
+  testCommand?: string;
+  /** Short repo scope description to help A1 verify ticket-to-repo alignment */
+  description?: string;
+  /** Marks primary/default repository (used for UI summaries; never overrides ambiguity gate) */
+  isDefault?: boolean;
+  /** Soft-archive flag; archived repos remain visible on historical tickets but cannot receive new tickets */
+  isActive?: boolean;
   defaultBranch: string;
   protectedBranches: string[];
   connectionState: IntegrationConnectionState;
@@ -128,6 +154,27 @@ export interface Repository {
     ticketKey: string;
     expiresAt: string;
   }>;
+}
+
+export interface RepositoryInput {
+  id?: string;
+  fullName: string;
+  name?: string;
+  role?: RepositoryRole;
+  label?: string;
+  gitProvider?: GitProviderChoice;
+  gitlabBaseUrl?: string;
+  /** Write-only optional per-repo PAT override (AES-256-GCM encrypted at rest) */
+  gitToken?: string;
+  clearGitToken?: boolean;
+  workingBranch?: string;
+  protectedBranch?: string;
+  routingTags?: string[];
+  techStack?: string[];
+  testCommand?: string;
+  description?: string;
+  isDefault?: boolean;
+  isActive?: boolean;
 }
 
 export type AiProviderChoice = 'gemini' | 'groq' | 'anthropic';

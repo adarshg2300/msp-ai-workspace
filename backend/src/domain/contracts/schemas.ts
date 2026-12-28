@@ -18,9 +18,20 @@ export const ClarificationQuestionSchema = z.object({
   number: z.number().int().positive(),
   question: z.string().min(1),
   category: z.enum(['goal', 'acceptance_criteria', 'scope', 'edge_cases', 'non_functional', 'test_approach']),
+  suggested_options: z.array(z.string()).optional(),
+  needs_reference: z.enum(['none', 'doc', 'pdf', 'url', 'schema']).optional(),
+  reason: z.string().optional(),
   answer: z.string().optional(),
   answeredAt: z.string().optional(),
   answeredBy: z.string().optional(),
+});
+
+export const ClarificationAttachmentSummarySchema = z.object({
+  name: z.string().min(1),
+  kind: z.enum(['pdf', 'doc', 'url']),
+  summary: z.string(),
+  url: z.string().optional(),
+  char_count: z.number().int().nonnegative().optional(),
 });
 
 export const RequirementSpecSchema = z.object({
@@ -28,6 +39,17 @@ export const RequirementSpecSchema = z.object({
   version: z.number().int().positive(),
   status: z.enum(['READY', 'NEEDS_INFO']),
   clarity_score: z.number().min(0).max(1),
+  confidence_breakdown: z
+    .object({
+      requirement: z.number().min(0).max(1),
+      backend_impact: z.number().min(0).max(1),
+      file_certainty: z.number().min(0).max(1),
+    })
+    .optional(),
+  ambiguities: z.array(z.string()).optional(),
+  change_scope: z.enum(['small_safe', 'backend_contract_change', 'high_risk']).optional(),
+  knowledge_cards_used: z.array(z.string()).optional(),
+  clarification_attachments: z.array(ClarificationAttachmentSummarySchema).optional(),
   risk: z.enum(['low', 'medium', 'high']),
   risk_reasons: z.array(z.string()).default([]),
   summary: z.string().min(1),

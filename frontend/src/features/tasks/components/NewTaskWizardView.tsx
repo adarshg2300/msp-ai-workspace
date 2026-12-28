@@ -56,12 +56,15 @@ export function NewTaskWizardView() {
       )
     ) ?? tenantProjects[0];
 
+  const defaultActiveRepos = (defaultProject?.repositories ?? []).filter((r) => r.isActive !== false);
+  const defaultSingleRepo = defaultActiveRepos.length === 1 ? defaultActiveRepos[0] : undefined;
+
   const [form, setForm] = useState<CreateTaskInput>({
     title: '',
     description: '',
     category: 'Bug fix',
     projectId: defaultProject?.id ?? '',
-    repositoryId: defaultProject?.repositories[0]?.id ?? '',
+    repositoryId: defaultSingleRepo?.id ?? '',
     priority: 'High',
     reporter: state.currentUserName,
     expectedBehaviour: '',
@@ -73,6 +76,7 @@ export function NewTaskWizardView() {
     aiEligible: true,
     riskReview: 'low',
     targetBranch:
+      defaultSingleRepo?.defaultBranch ||
       defaultProject?.integrationConfig?.workingBranch ||
       defaultProject?.repositories[0]?.defaultBranch ||
       'develop',
@@ -95,14 +99,17 @@ export function NewTaskWizardView() {
   useEffect(() => {
     if (tenantProjects.length > 0 && !tenantProjects.some((p) => p.id === form.projectId)) {
       const first = tenantProjects[0];
+      const active = (first.repositories ?? []).filter((r) => r.isActive !== false);
+      const onlyRepo = active.length === 1 ? active[0] : undefined;
       const working =
+        onlyRepo?.defaultBranch ||
         first.integrationConfig?.workingBranch ||
         first.repositories[0]?.defaultBranch ||
         'develop';
       setForm((prev) => ({
         ...prev,
         projectId: first.id,
-        repositoryId: first.repositories[0]?.id ?? '',
+        repositoryId: onlyRepo?.id ?? '',
         targetBranch: working,
       }));
     }
@@ -113,16 +120,32 @@ export function NewTaskWizardView() {
     [tenantProjects, form.projectId]
   );
 
+  const activeProjectRepos = useMemo(
+    () => (selectedProject?.repositories ?? []).filter((r) => r.isActive !== false),
+    [selectedProject]
+  );
+  const isMultiRepoProject = activeProjectRepos.length > 1;
+  const selectedRepo = useMemo(
+    () => selectedProject?.repositories.find((r) => r.id === form.repositoryId),
+    [selectedProject, form.repositoryId]
+  );
+
   const projectWorkingBranch =
+    selectedRepo?.defaultBranch?.trim() ||
     selectedProject?.integrationConfig?.workingBranch?.trim() ||
     selectedProject?.repositories[0]?.defaultBranch?.trim() ||
     'develop';
   const projectProtectedBranch =
-    selectedProject?.integrationConfig?.protectedBranch?.trim() || 'master';
+    selectedRepo?.protectedBranches?.find((b) => ['master', 'main'].includes(b.toLowerCase())) ||
+    selectedProject?.integrationConfig?.protectedBranch?.trim() ||
+    'master';
   const projectRepo =
-    selectedProject?.integrationConfig?.githubRepo ||
-    selectedProject?.repositories[0]?.fullName ||
-    '';
+    selectedRepo?.fullName ||
+    (!isMultiRepoProject
+      ? selectedProject?.integrationConfig?.githubRepo ||
+        selectedProject?.repositories[0]?.fullName ||
+        ''
+      : '');
 
   const validation = useMemo(
     () => validateCreateTaskInput(form, tenantProjects, tenantTickets),
@@ -131,15 +154,30 @@ export function NewTaskWizardView() {
 
   const handleProjectChange = (projectId: string) => {
     const proj = tenantProjects.find((p) => p.id === projectId);
+    const active = (proj?.repositories ?? []).filter((r) => r.isActive !== false);
+    const onlyRepo = active.length === 1 ? active[0] : undefined;
     const working =
+      onlyRepo?.defaultBranch ||
       proj?.integrationConfig?.workingBranch ||
       proj?.repositories[0]?.defaultBranch ||
       'develop';
     setForm((prev) => ({
       ...prev,
       projectId,
-      repositoryId: proj?.repositories[0]?.id ?? '',
+      repositoryId: onlyRepo?.id ?? '',
       targetBranch: working,
+    }));
+  };
+
+  const handleRepoSelect = (repoId: string) => {
+    const repoObj = selectedProject?.repositories.find((r) => r.id === repoId);
+    setForm((prev) => ({
+      ...prev,
+      repositoryId: repoId,
+      targetBranch:
+        repoObj?.defaultBranch?.trim() ||
+        selectedProject?.integrationConfig?.workingBranch?.trim() ||
+        'develop',
     }));
   };
 
@@ -175,10 +213,10 @@ export function NewTaskWizardView() {
             category: form.category,
             priority: form.priority,
             risk: form.riskReview,
+            repositoryId: repoObj?.id || form.repositoryId || undefined,
             repositoryName:
               repoObj?.fullName ||
-              selectedProject?.integrationConfig?.githubRepo ||
-              '',
+              (!isMultiRepoProject ? selectedProject?.integrationConfig?.githubRepo || '' : ''),
             targetBranch: form.targetBranch.trim() || projectWorkingBranch,
             expectedBehaviour: form.expectedBehaviour.trim(),
             rawAcceptanceCriteria: form.acceptanceCriteria.filter((c) => c.trim()),
@@ -339,11 +377,15 @@ export function NewTaskWizardView() {
                 </option>
               ))}
             </select>
-            {projectRepo && (
+            {projectRepo ? (
               <p className="mt-1 font-mono text-[10px] text-blue-700">
                 Repo: {projectRepo} · Target PR: {projectWorkingBranch}
               </p>
-            )}
+            ) : isMultiRepoProject ? (
+              <p className="mt-1 text-[10px] font-semibold text-amber-700">
+                Select target repository below ({activeProjectRepos.length} repos configured)
+              </p>
+            ) : null}
           </div>
 
           {/* Priority quick pills */}
@@ -371,6 +413,94 @@ export function NewTaskWizardView() {
             </div>
           </div>
         </div>
+
+        {/* Multi-Repository Explicit Target Selector (Prevents Wrong-Repo Changes) */}
+        {isMultiRepoProject && (
+          <div
+            data-testid="wizard-multi-repo-selector"
+            className={`rounded-xl border p-3.5 ${
+              submitAttempted && validation.errors.repositoryId
+                ? 'border-rose-300 bg-rose-50/60'
+                : 'border-blue-200/80 bg-blue-50/40'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-xs font-extrabold text-ink-900">
+                <GitBranch className="h-3.5 w-3.5 text-blue-600" />
+                Target Repository * (Multi-Repo Safety Lock)
+                <InfoTooltip
+                  title="Explicit Target Repository"
+                  description="This project has multiple repositories (e.g., Web, Mobile, Backend). Explicitly selecting the target repo locks A1–A5 to that repository and its working branch so wrong-repo commits can never occur."
+                />
+              </label>
+              <span className="font-mono text-[10px] font-semibold text-blue-800">
+                1 Ticket = 1 Repo = 1 PR
+              </span>
+            </div>
+
+            <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+              {activeProjectRepos.map((repo) => {
+                const isSelected = form.repositoryId === repo.id;
+                const roleLabel = (repo.role && repo.role !== 'other' ? repo.role : 'repo').toUpperCase();
+                return (
+                  <button
+                    key={repo.id}
+                    type="button"
+                    data-testid={`wizard-repo-option-${repo.id}`}
+                    onClick={() => handleRepoSelect(repo.id)}
+                    className={`flex flex-col rounded-lg border p-2.5 text-left transition ${
+                      isSelected
+                        ? 'border-blue-600 bg-white ring-2 ring-blue-500/20 shadow-sm'
+                        : 'border-slate-200 bg-white/80 hover:border-blue-300 hover:bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-extrabold uppercase ${
+                            repo.role === 'web'
+                              ? 'bg-sky-100 text-sky-800'
+                              : repo.role === 'mobile'
+                              ? 'bg-purple-100 text-purple-800'
+                              : repo.role === 'backend'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          {roleLabel}
+                        </span>
+                        <span className="truncate text-xs font-bold text-ink-900">
+                          {repo.label || repo.name}
+                        </span>
+                      </div>
+                      {isSelected && <CheckCircle2 className="h-4 w-4 shrink-0 text-blue-600" />}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[10px] text-blue-700">
+                      {repo.fullName}
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px] text-ink-500">
+                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono font-semibold text-emerald-800">
+                        PR → {repo.defaultBranch}
+                      </span>
+                      {(repo.techStack || []).slice(0, 3).map((t) => (
+                        <span key={t} className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-ink-600">
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {submitAttempted && validation.errors.repositoryId && (
+              <p className="mt-2 flex items-center gap-1 text-[11px] font-semibold text-rose-700">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                {validation.errors.repositoryId}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Row 2: Title */}
         <div>

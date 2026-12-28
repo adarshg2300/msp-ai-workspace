@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  ClarificationQuestion,
   ImplementationReport,
   MergeResult,
   RequirementSpec,
@@ -12,6 +13,27 @@ import {
   evaluatePromptInjectionGuard,
   validateBranchTarget,
 } from '@/domain/state-machine/workflowMachine';
+import {
+  extractClarificationAttachment,
+  extractReferenceLinkSummary,
+  type ExtractedAttachmentSummary,
+  type RawClarificationAttachment,
+} from '@/server/ai/documentExtractor';
+import {
+  distillKnowledgeFromClarification,
+  distillKnowledgeFromMergedTicket,
+  distillKnowledgeFromReviewReport,
+  distillKnowledgeFromTestReport,
+  getProjectRepoIndex,
+  listSiblingRepoBlueprints,
+  listTicketClarifications,
+  recordTicketClarification,
+  retrieveRelevantKnowledge,
+  saveOrDeltaUpdateRepoIndex,
+} from '@/server/ai/projectMemory';
+import {
+  formatTokenOptimizedRepoFilesForA1,
+} from '@/server/ai/repoIndexer';
 import {
   getActiveAiProvider,
   runCostOptimizedCompletion,
@@ -40,7 +62,9 @@ import {
   mergeGitlabMergeRequestToDevelop,
 } from '@/server/gitlab/gitlabExecutor';
 import {
+  assignTicketRepository,
   createApprovalRecord,
+  getDecryptedRepoToken,
   getProjectDecryptedSecrets,
   getTenantBudget,
   getTicketDetail,
@@ -60,6 +84,15 @@ import {
   loadRepoContextForTicket,
   validateImplementationArtifacts,
 } from '@/server/workflow/agentHelpers';
+import { postJiraNeedsInfoComment } from '@/server/jira/commentService';
+import {
+  buildMultiRepoClarificationQuestion,
+  detectRepoMismatchAndCrossRepoScope,
+  formatRepoChoiceLabel,
+  getRepoPrimaryProtectedBranch,
+  parseRepositorySelectionFromAnswer,
+  resolveTicketRepository,
+} from '@/server/workflow/repoRouter';
 
 function slugify(text: string): string {
   return text
@@ -187,6 +220,7 @@ async function runLiveAgent(params: {
   agentId: AgentId;
   risk: 'low' | 'medium' | 'high';
   systemPrompt: string;
+  staticContextPrefix?: string;
   userPrompt: string;
   maxOutputTokens?: number;
   jsonMode?: boolean;
@@ -200,6 +234,7 @@ async function runLiveAgent(params: {
   text: string;
   inputTokens: number;
   outputTokens: number;
+  cachedTokens: number;
   estimatedCostUsd: number;
   durationMs: number;
   finishReason?: string;
@@ -214,6 +249,7 @@ async function runLiveAgent(params: {
       agentId: params.agentId,
       risk: params.risk,
       systemPrompt: params.systemPrompt,
+      staticContextPrefix: params.staticContextPrefix,
       userPrompt: params.userPrompt,
       maxOutputTokens: params.maxOutputTokens ?? 1200,
       jsonMode: params.jsonMode,
@@ -224,6 +260,7 @@ async function runLiveAgent(params: {
     });
     return {
       ...res,
+      cachedTokens: res.cachedTokens ?? 0,
       durationMs: Math.max(1, Date.now() - start),
     };
   } catch (err) {
@@ -234,6 +271,7 @@ async function runLiveAgent(params: {
       text: '',
       inputTokens: 0,
       outputTokens: 0,
+      cachedTokens: 0,
       estimatedCostUsd: 0,
       durationMs: Math.max(1, Date.now() - start),
       error: redactSecretsInText(rawMsg, [
@@ -352,6 +390,11 @@ export async function executeProdTicketStep(params: {
   ticketIdOrKey: string;
   actor: string;
   clarificationAnswers?: Record<string, string>;
+  clarificationAttachments?: RawClarificationAttachment[];
+  clarificationLinks?: string[];
+  additionalNotes?: string;
+  saveAsProjectRule?: boolean;
+  selectedRepositoryId?: string;
   onProgress?: (phase: string) => void;
 }): Promise<StepExecutionResult> {
   const okJson = (data: Record<string, unknown>): StepExecutionResult => ({ ok: true, data });
@@ -366,7 +409,14 @@ export async function executeProdTicketStep(params: {
   const reportProgress = (phase: string): void => {
     params.onProgress?.(phase);
   };
-  const body = { clarificationAnswers: params.clarificationAnswers };
+  const body = {
+    clarificationAnswers: params.clarificationAnswers,
+    clarificationAttachments: params.clarificationAttachments,
+    clarificationLinks: params.clarificationLinks,
+    additionalNotes: params.additionalNotes,
+    saveAsProjectRule: params.saveAsProjectRule,
+    selectedRepositoryId: params.selectedRepositoryId,
+  };
 
   try {
     const initialDetail = await getTicketDetail(tenantId, ticketIdOrKey);
@@ -422,6 +472,13 @@ export async function executeProdTicketStep(params: {
     }
 
     const project = projects.find((p) => p.id === ticket.projectId) ?? projects[0];
+    const repoResolution = resolveTicketRepository(project, {
+      repositoryId: ticket.repositoryId,
+      repositoryName: ticket.repositoryName,
+    });
+    const resolvedRepo = repoResolution.repo;
+    const resolvedRepoId = resolvedRepo?.id ?? ticket.repositoryId ?? null;
+
     const projectSecrets = project
       ? await getProjectDecryptedSecrets(tenantId, project.id).catch(() => null)
       : null;
@@ -448,16 +505,25 @@ export async function executeProdTicketStep(params: {
             }))
         : [];
     const projectGitProvider: 'github' | 'gitlab' =
-      projectSecrets?.gitProvider ?? project?.integrationConfig?.gitProvider ?? 'github';
+      resolvedRepo?.gitProvider ??
+      projectSecrets?.gitProvider ??
+      project?.integrationConfig?.gitProvider ??
+      'github';
     const projectGitlabBaseUrl =
       (
-        projectSecrets?.gitlabBaseUrl ??
-        project?.integrationConfig?.gitlabBaseUrl ??
-        process.env.GITLAB_URL ??
+        resolvedRepo?.gitlabBaseUrl ||
+        projectSecrets?.gitlabBaseUrl ||
+        project?.integrationConfig?.gitlabBaseUrl ||
+        process.env.GITLAB_URL ||
         ''
       ).trim() || undefined;
     const isGitlabProject = projectGitProvider === 'gitlab';
+    const repoTokenOverride =
+      project && resolvedRepo?.hasTokenOverride
+        ? await getDecryptedRepoToken(tenantId, project.id, resolvedRepo.id).catch(() => '')
+        : '';
     const projectGithubToken = (
+      repoTokenOverride ||
       projectSecrets?.githubToken ||
       (isGitlabProject ? process.env.GITLAB_TOKEN : process.env.GITHUB_TOKEN) ||
       ''
@@ -475,10 +541,16 @@ export async function executeProdTicketStep(params: {
       ...(projectSecrets?.aiApiKeys?.map((k) => k.apiKey) ?? []),
     ].filter((s): s is string => Boolean(s && s.length >= 6));
     const projectWorkingBranch =
+      resolvedRepo?.defaultBranch?.trim() ||
       project?.integrationConfig?.workingBranch?.trim() ||
       project?.repositories[0]?.defaultBranch?.trim() ||
       'develop';
-    const protectedBranch = project?.integrationConfig?.protectedBranch?.trim() || 'master';
+    const protectedBranch = resolvedRepo
+      ? getRepoPrimaryProtectedBranch(
+          resolvedRepo,
+          project?.integrationConfig?.protectedBranch?.trim() || 'master'
+        )
+      : project?.integrationConfig?.protectedBranch?.trim() || 'master';
     const targetBranch = (ticket.targetBranch || projectWorkingBranch || 'develop').trim();
 
     const branchCheck = validateBranchTarget(targetBranch, {
@@ -501,14 +573,33 @@ export async function executeProdTicketStep(params: {
       );
     }
 
+    // Fail-closed execution guard: NEVER allow A2/CI/A3/A4/A5 to run on an unresolved multi-repo ticket!
+    if (
+      repoResolution.reason === 'AMBIGUOUS_MULTI_REPO' &&
+      !['NEW', 'ANALYZING', 'NEEDS_INFO', 'MERGED_TO_DEVELOP', 'STOPPED', 'REJECTED', 'STALLED'].includes(
+        ticket.state
+      )
+    ) {
+      return errorJson(
+        'AMBIGUOUS_MULTI_REPO',
+        `Ticket ${ticket.ticketKey} belongs to a multi-repository project but has no locked target repository. Assign a repository before advancing from ${ticket.state}.`,
+        409
+      );
+    }
+
     const repoName =
-      ticket.repositoryName ||
-      project?.integrationConfig?.githubRepo ||
-      project?.repositories[0]?.fullName ||
-      '';
+      resolvedRepo?.fullName ||
+      (repoResolution.isMultiRepo
+        ? ''
+        : ticket.repositoryName ||
+          project?.integrationConfig?.githubRepo ||
+          project?.repositories[0]?.fullName ||
+          '');
     const claudeContext = project?.contextDocs?.claudeMd || '';
     const businessRules = project?.contextDocs?.businessRules || '';
-    const testingGuide = project?.contextDocs?.testingGuide || '';
+    const testingGuide = resolvedRepo?.testCommand
+      ? `Run "${resolvedRepo.testCommand}" for ${resolvedRepo.fullName}. ${project?.contextDocs?.testingGuide || ''}`.trim()
+      : project?.contextDocs?.testingGuide || '';
     const nowIso = new Date().toISOString();
 
     // Terminal states
@@ -534,37 +625,144 @@ export async function executeProdTicketStep(params: {
       });
     }
 
-    // 2. NEEDS_INFO -> ANALYZING (when clarification answers submitted)
+    // 2. NEEDS_INFO -> ANALYZING (when clarification answers, PDF/docs, reference links, or target repo selection submitted)
     if (ticket.state === 'NEEDS_INFO') {
-      const answers = body.clarificationAnswers;
-      const nonEmpty = answers
-        ? Object.entries(answers).filter(([, v]) => typeof v === 'string' && v.trim().length > 0)
+      const answers = body.clarificationAnswers || {};
+      const nonEmpty = Object.entries(answers).filter(
+        ([, v]) => typeof v === 'string' && v.trim().length > 0
+      );
+      const rawAttachments = Array.isArray(body.clarificationAttachments)
+        ? body.clarificationAttachments
         : [];
-      if (nonEmpty.length === 0) {
+      const rawLinks = Array.isArray(body.clarificationLinks)
+        ? body.clarificationLinks.map((l) => String(l || '').trim()).filter(Boolean)
+        : [];
+      const additionalNotes = typeof body.additionalNotes === 'string' ? body.additionalNotes.trim() : '';
+      const explicitRepoSelectionId =
+        typeof body.selectedRepositoryId === 'string' ? body.selectedRepositoryId.trim() : '';
+
+      if (
+        nonEmpty.length === 0 &&
+        rawAttachments.length === 0 &&
+        rawLinks.length === 0 &&
+        !additionalNotes &&
+        !explicitRepoSelectionId
+      ) {
         return errorJson(
           'WAITING_FOR_HUMAN',
-          'Ticket is paused in NEEDS_INFO. Provide clarification answers to resume A1.',
+          'Ticket is paused in NEEDS_INFO. Provide clarification answers, target repository selection, reference doc/PDF, or link to resume A1.',
           409
         );
       }
+
+      // Resolve explicit repository confirmation if provided directly or answered via Q_TARGET_REPO
+      let confirmedRepoId = explicitRepoSelectionId;
+      if (!confirmedRepoId && project && repoResolution.isMultiRepo) {
+        const repoAnswerCandidate =
+          answers.Q_TARGET_REPO ||
+          Object.values(answers).find((v) => Boolean(parseRepositorySelectionFromAnswer(project, v))) ||
+          additionalNotes;
+        if (repoAnswerCandidate) {
+          const parsedRepo = parseRepositorySelectionFromAnswer(project, repoAnswerCandidate);
+          if (parsedRepo) confirmedRepoId = parsedRepo.id;
+        }
+      }
+
+      let assignedRepoSummary = '';
+      if (confirmedRepoId) {
+        const assignRes = await assignTicketRepository(tenantId, ticket.id, confirmedRepoId, actor);
+        if (!assignRes.ok) {
+          return errorJson(assignRes.code, assignRes.message, assignRes.status);
+        }
+        assignedRepoSummary = `Locked target repository to ${formatRepoChoiceLabel(assignRes.repository)}.`;
+      }
+
+      const queryHint = `${ticket.title}\n${ticket.description}\n${ticket.expectedBehaviour || ''}`;
+      const extractedAttachments: ExtractedAttachmentSummary[] = [];
+
+      for (const att of rawAttachments.slice(0, 5)) {
+        const parsedAtt = extractClarificationAttachment(att, queryHint, 1600);
+        if (parsedAtt) extractedAttachments.push(parsedAtt);
+      }
+      for (const link of rawLinks.slice(0, 5)) {
+        const parsedLink = await extractReferenceLinkSummary(link, queryHint, {
+          maxSnippetChars: 1200,
+        });
+        if (parsedLink) extractedAttachments.push(parsedLink);
+      }
+
+      const latestNeedsInfoSpec = [...contracts]
+        .reverse()
+        .find((c) => c.contractKind === 'RequirementSpec')?.payload as RequirementSpec | undefined;
+      const askedQuestions = latestNeedsInfoSpec?.open_questions || [];
+      const answerMap = Object.fromEntries(nonEmpty.map(([k, v]) => [k, v.trim()]));
+      if (confirmedRepoId && !answerMap.Q_TARGET_REPO) {
+        const picked = project?.repositories.find((r) => r.id === confirmedRepoId);
+        if (picked) {
+          answerMap.Q_TARGET_REPO = formatRepoChoiceLabel(picked);
+        }
+      }
+      const saveAsProjectRule = body.saveAsProjectRule !== false;
+
+      await recordTicketClarification({
+        tenantId,
+        ticketId: ticket.id,
+        projectId: ticket.projectId,
+        specVersion: latestNeedsInfoSpec?.version ?? 1,
+        questions: askedQuestions,
+        answers: answerMap,
+        attachments: extractedAttachments,
+        referenceLinks: rawLinks,
+        additionalNotes,
+        savedAsProjectRules: saveAsProjectRule,
+        answeredBy: actor,
+      });
+
+      const rulesLearned = await distillKnowledgeFromClarification({
+        tenantId,
+        projectId: ticket.projectId,
+        repositoryId: confirmedRepoId || resolvedRepoId,
+        ticketKey: ticket.ticketKey,
+        ticketTitle: ticket.title,
+        moduleHints: [
+          ...(ticket.relevantModules || []),
+          ...(latestNeedsInfoSpec?.affected?.map((a) => a.path) || []),
+        ],
+        questions: askedQuestions,
+        answers: answerMap,
+        attachments: extractedAttachments,
+        additionalNotes,
+        saveAsProjectRules: saveAsProjectRule,
+        actor,
+      }).catch(() => 0);
+
       await logActivityEvent(tenantId, {
         ticketId: ticket.id,
         ticketKey: ticket.ticketKey,
         agentId: 'Human',
         level: 'INFO',
-        summary: `${ticket.ticketKey}: Clarification answers submitted by ${actor} (${nonEmpty.length} response(s)).`,
-        technicalLog: JSON.stringify(Object.fromEntries(nonEmpty)),
+        summary: `${ticket.ticketKey}: Clarification submitted by ${actor}${assignedRepoSummary ? ` (${assignedRepoSummary})` : ''} (${nonEmpty.length} answer(s), ${extractedAttachments.length} ref/doc(s)${rulesLearned > 0 ? `, ${rulesLearned} project rule(s) learned` : ''}).`,
+        technicalLog: JSON.stringify({
+          selectedRepositoryId: confirmedRepoId || undefined,
+          answers: answerMap,
+          attachments: extractedAttachments.map((a) => ({ name: a.name, kind: a.kind, char_count: a.char_count })),
+          referenceLinks: rawLinks,
+          additionalNotes: additionalNotes || undefined,
+          rulesLearned,
+        }),
       });
       const tr = await transitionTicketState(tenantId, ticket.id, {
         toState: 'ANALYZING',
-        reason: `Clarification answers received from ${actor}; re-running A1.`,
+        reason: `Clarification received from ${actor}${assignedRepoSummary ? ` — ${assignedRepoSummary}` : ''}; resuming A1 with delta context.`,
         actor: actor,
         agentId: 'A1',
       });
       if (!tr.ok) return errorJson(tr.code, tr.message, tr.status);
       return okJson({
         ticket: tr.ticket,
-        message: `Clarification saved. ${ticket.ticketKey} resumed in ANALYZING.`,
+        rulesLearned,
+        attachmentsExtracted: extractedAttachments.length,
+        message: `Clarification saved${assignedRepoSummary ? ` (${assignedRepoSummary})` : ''}${rulesLearned > 0 ? ` (${rulesLearned} learned rule(s) added to project memory)` : ''}. ${ticket.ticketKey} resumed in ANALYZING.`,
       });
     }
 
@@ -586,7 +784,7 @@ export async function executeProdTicketStep(params: {
       );
     }
 
-    // 5. ANALYZING -> Run REAL A1 Requirement Analysis (Security guard + live AI + Spec contract)
+    // 5. ANALYZING -> Run REAL A1 Requirement Analysis (Security guard + Multi-Repo Guard + Project Memory + Cached Repo Blueprint + Doubt Gate)
     if (ticket.state === 'ANALYZING') {
       const guard = evaluatePromptInjectionGuard(`${ticket.title}\n${ticket.description}`);
       if (guard.detected) {
@@ -619,6 +817,211 @@ export async function executeProdTicketStep(params: {
         return okJson({ ticket: esc.ticket, message: reason });
       }
 
+      const priorSpecContracts = contracts
+        .filter((c) => c.contractKind === 'RequirementSpec')
+        .map((c) => c.payload as RequirementSpec);
+      const latestPriorSpec = priorSpecContracts[priorSpecContracts.length - 1];
+      const priorClarifications = await listTicketClarifications(tenantId, ticket.id).catch(() => []);
+      const humanAlreadyConfirmedRepo = priorClarifications.some(
+        (c) => Boolean(c.answers?.Q_TARGET_REPO)
+      );
+
+      // Multi-Repo Pre-Flight Guard 1: Fail-Closed when ticket has no locked repo on a multi-repo project
+      if (repoResolution.reason === 'AMBIGUOUS_MULTI_REPO') {
+        const repoQuestion = buildMultiRepoClarificationQuestion(
+          repoResolution.candidates,
+          'missing'
+        );
+        const specVersion = priorSpecContracts.length + 1;
+        const pausedSpec: RequirementSpec = {
+          ticket: ticket.ticketKey,
+          version: specVersion,
+          status: 'NEEDS_INFO',
+          clarity_score: 0.4,
+          confidence_breakdown: {
+            requirement: 0.7,
+            backend_impact: 0.3,
+            file_certainty: 0.1,
+          },
+          ambiguities: [
+            `Target repository is unresolved on multi-repo project "${project?.projectKey || ticket.projectId}" (${repoResolution.candidates
+              .map((r) => formatRepoChoiceLabel(r))
+              .join(', ')}).`,
+          ],
+          change_scope: 'small_safe',
+          risk: ticket.risk,
+          risk_reasons: [],
+          summary: `Paused before code scan: confirm which repository (${repoResolution.candidates
+            .map((r) => r.name)
+            .join(' / ')}) this ticket targets.`,
+          acceptance_criteria: (ticket.rawAcceptanceCriteria.length > 0
+            ? ticket.rawAcceptanceCriteria
+            : [`Modify the confirmed target repository for ${ticket.title}`]
+          ).map((ac, i) => ({
+            id: `AC-${i + 1}`,
+            given: 'The target repository is confirmed by a human',
+            when: `Ticket ${ticket.ticketKey} is executed`,
+            then: ac,
+          })),
+          affected: [],
+          business_rules_checked: [
+            'Multi-repo fail-closed guardrail enforced — no silent fallback to repositories[0]',
+          ],
+          implementation_outline: [
+            'Await explicit human repository selection in NEEDS_INFO before scanning or modifying files.',
+          ],
+          test_plan: ['Will be generated after target repository is locked.'],
+          out_of_scope: ['Editing any repository before target repo confirmation'],
+          open_questions: [repoQuestion],
+          generated_at: nowIso,
+        };
+        await storeValidatedContract(tenantId, ticket.id, {
+          agentId: 'A1',
+          contractKind: 'RequirementSpec',
+          payload: pausedSpec,
+        });
+        await recordAgentRun(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A1',
+          stage: 'ANALYZING',
+          status: 'Completed',
+          model: 'deterministic:multi-repo-guard',
+          turnsUsed: 1,
+          maxTurns: 40,
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          estimatedCostUsd: 0,
+          inputSummary: `Multi-repo ambiguity check for ${ticket.ticketKey}`,
+          outputSummary: `Paused in NEEDS_INFO: select target repository from ${repoResolution.candidates.length} candidates.`,
+          logs: [`Multi-repo fail-closed gate triggered (${repoResolution.candidates.map((r) => r.fullName).join(', ')}).`],
+        });
+        const tr = await transitionTicketState(tenantId, ticket.id, {
+          toState: 'NEEDS_INFO',
+          reason: `Multi-repo safety guard: target repository is unresolved across ${repoResolution.candidates.length} repositories. Awaiting human repo selection.`,
+          actor: 'Agent A1',
+          agentId: 'A1',
+        });
+        if (!tr.ok) return errorJson(tr.code, tr.message, tr.status);
+        const jiraComment = await postJiraNeedsInfoComment({
+          tenantId,
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          project,
+          specVersion,
+          headline: 'Target Repository Confirmation Required (NEEDS_INFO)',
+          summary: pausedSpec.summary,
+          clarityScore: pausedSpec.clarity_score,
+          ambiguities: pausedSpec.ambiguities,
+          questions: pausedSpec.open_questions,
+        }).catch(() => ({ ok: false, posted: false, commentUrl: undefined, reason: 'Jira comment skipped' }));
+        return okJson({
+          ticket: tr.ticket,
+          spec: pausedSpec,
+          jiraCommentPosted: jiraComment.posted,
+          jiraCommentUrl: jiraComment.commentUrl ?? null,
+          message: `${ticket.ticketKey} paused in NEEDS_INFO — please select which repository (${repoResolution.candidates
+            .map((r) => r.name)
+            .join(', ')}) to modify.${jiraComment.posted ? ' Auto-commented on Jira.' : ''}`,
+        });
+      }
+
+      // Multi-Repo Pre-Flight Guard 2: Detect strong Repo Mismatch & Cross-Repo Scope
+      const repoSanity = detectRepoMismatchAndCrossRepoScope(project, resolvedRepo, ticket);
+      if (repoSanity.mismatch && !humanAlreadyConfirmedRepo && repoSanity.suggestedRepo) {
+        const repoQuestion = buildMultiRepoClarificationQuestion(
+          repoResolution.candidates,
+          'mismatch',
+          repoSanity.mismatchReason || undefined
+        );
+        const specVersion = priorSpecContracts.length + 1;
+        const mismatchSpec: RequirementSpec = {
+          ticket: ticket.ticketKey,
+          version: specVersion,
+          status: 'NEEDS_INFO',
+          clarity_score: 0.45,
+          confidence_breakdown: {
+            requirement: 0.75,
+            backend_impact: 0.4,
+            file_certainty: 0.2,
+          },
+          ambiguities: [repoSanity.mismatchReason || 'Potential wrong repository selected for this ticket.'],
+          change_scope: 'small_safe',
+          risk: ticket.risk,
+          risk_reasons: [],
+          summary: `Repository mismatch guard paused ${ticket.ticketKey}: assigned to ${resolvedRepo?.fullName}, but signals strongly point to ${repoSanity.suggestedRepo.fullName}.`,
+          acceptance_criteria: (ticket.rawAcceptanceCriteria.length > 0
+            ? ticket.rawAcceptanceCriteria
+            : [`Confirm target repository for ${ticket.title}`]
+          ).map((ac, i) => ({
+            id: `AC-${i + 1}`,
+            given: 'The correct target repository is confirmed',
+            when: `Ticket ${ticket.ticketKey} is executed`,
+            then: ac,
+          })),
+          affected: [],
+          business_rules_checked: [
+            `Multi-repo mismatch guard blocked accidental edits on "${resolvedRepo?.fullName}"`,
+          ],
+          implementation_outline: [
+            `Confirm whether to switch target repo to "${repoSanity.suggestedRepo.fullName}" or explicitly keep "${resolvedRepo?.fullName}".`,
+          ],
+          test_plan: ['Will run target repo test suite after repository confirmation.'],
+          out_of_scope: ['Editing files in an unconfirmed repository'],
+          open_questions: [repoQuestion],
+          generated_at: nowIso,
+        };
+        await storeValidatedContract(tenantId, ticket.id, {
+          agentId: 'A1',
+          contractKind: 'RequirementSpec',
+          payload: mismatchSpec,
+        });
+        await recordAgentRun(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A1',
+          stage: 'ANALYZING',
+          status: 'Completed',
+          model: 'deterministic:multi-repo-guard',
+          turnsUsed: 1,
+          maxTurns: 40,
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          estimatedCostUsd: 0,
+          inputSummary: `Repo mismatch check for ${ticket.ticketKey} (${resolvedRepo?.fullName})`,
+          outputSummary: repoSanity.mismatchReason || 'Paused for repository confirmation.',
+          logs: [repoSanity.mismatchReason || 'Mismatch detected.'],
+        });
+        const tr = await transitionTicketState(tenantId, ticket.id, {
+          toState: 'NEEDS_INFO',
+          reason: repoSanity.mismatchReason || 'Repository mismatch detected; awaiting human confirmation.',
+          actor: 'Agent A1',
+          agentId: 'A1',
+        });
+        if (!tr.ok) return errorJson(tr.code, tr.message, tr.status);
+        const jiraComment = await postJiraNeedsInfoComment({
+          tenantId,
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          project,
+          specVersion,
+          headline: 'Repository Mismatch Warning — Confirmation Required (NEEDS_INFO)',
+          summary: mismatchSpec.summary,
+          clarityScore: mismatchSpec.clarity_score,
+          ambiguities: mismatchSpec.ambiguities,
+          questions: mismatchSpec.open_questions,
+        }).catch(() => ({ ok: false, posted: false, commentUrl: undefined, reason: 'Jira comment skipped' }));
+        return okJson({
+          ticket: tr.ticket,
+          spec: mismatchSpec,
+          jiraCommentPosted: jiraComment.posted,
+          jiraCommentUrl: jiraComment.commentUrl ?? null,
+          message: `${ticket.ticketKey} paused in NEEDS_INFO — ${repoSanity.mismatchReason}${jiraComment.posted ? ' Auto-commented on Jira.' : ''}`,
+        });
+      }
+
       const githubTokenConfiguredForA1 = Boolean(projectGithubToken && repoName.includes('/'));
       const a1SearchHint = [
         ticket.title,
@@ -629,6 +1032,36 @@ export async function executeProdTicketStep(params: {
         .filter(Boolean)
         .join('\n');
 
+      // Load incremental project memory (Layer A cached blueprint + Layer B repo-scoped cards + sibling read-only blueprints)
+      const [existingRepoIndex, memoryRetrieval, siblingBlueprints] = await Promise.all([
+        getProjectRepoIndex(tenantId, ticket.projectId, repoName).catch(() => null),
+        retrieveRelevantKnowledge({
+          tenantId,
+          projectId: ticket.projectId,
+          repositoryId: resolvedRepoId,
+          queryText: a1SearchHint,
+          moduleHints: ticket.relevantModules || [],
+          limit: 6,
+        }).catch(() => ({ cards: [], promptBlock: '' })),
+        repoResolution.isMultiRepo
+          ? listSiblingRepoBlueprints(tenantId, ticket.projectId, repoName).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+      const siblingContextBlock =
+        siblingBlueprints.length > 0
+          ? [
+              'SIBLING REPOSITORIES IN THIS PROJECT (READ-ONLY REFERENCE CONTEXT ONLY — NEVER OUTPUT FILE PATHS FROM THESE REPOS):',
+              ...siblingBlueprints.slice(0, 3).map(
+                (sb) =>
+                  `- ${sb.repositoryName}${sb.frameworkSummary ? ` (${sb.frameworkSummary})` : ''}:\n  ${sb.architectureBlueprint.slice(0, 450)}`
+              ),
+            ].join('\n')
+          : '';
+      const isDeltaClarificationRerun =
+        priorClarifications.length > 0 && Boolean(latestPriorSpec);
+
+      // On delta clarification re-runs, prioritize already-identified affected paths and load fewer files to save tokens
       const a1Context = await loadRepoContextForTicket({
         repoName,
         candidateRefs: [targetBranch, protectedBranch, 'main', 'master'],
@@ -636,27 +1069,92 @@ export async function executeProdTicketStep(params: {
         gitProvider: projectGitProvider,
         gitlabBaseUrl: projectGitlabBaseUrl,
         searchHintText: a1SearchHint,
-        maxFiles: 9,
-        maxTotalChars: 34_000,
+        priorityPaths: isDeltaClarificationRerun
+          ? latestPriorSpec?.affected?.map((a) => a.path) || []
+          : [],
+        maxFiles: isDeltaClarificationRerun ? 4 : 9,
+        maxTotalChars: isDeltaClarificationRerun ? 16_000 : 34_000,
         perFileCharsCap: 4500,
-        maxTreeEntries: 200,
+        maxTreeEntries: isDeltaClarificationRerun ? 80 : 200,
         onProgress: reportProgress,
       });
 
       const a1RepoFiles = a1Context.repoFiles;
       const compactRepoTree = a1Context.compactTree;
       const keywordMatchedCandidates = a1Context.matchedPaths;
-      const a1FileContextBlock = formatRepoFilesForPrompt(a1Context.fetchedFiles, 4500, 2500);
+      const tokenOptimizedFiles = formatTokenOptimizedRepoFilesForA1(a1Context.fetchedFiles, {
+        fullFileCount: isDeltaClarificationRerun ? 2 : 3,
+        primaryCharLimit: 4500,
+        skeletonCharLimit: 1100,
+      });
+      const a1FileContextBlock = tokenOptimizedFiles.formatted;
+
+      // Update SHA-cached Repo Blueprint deterministically (0 LLM tokens!)
+      const repoIndexUpdate =
+        a1RepoFiles.length > 0 || a1Context.fetchedFiles.length > 0
+          ? await saveOrDeltaUpdateRepoIndex({
+              tenantId,
+              projectId: ticket.projectId,
+              repositoryName: repoName || project?.name || 'workspace',
+              branch: a1Context.resolvedRef || targetBranch,
+              headSha: ticket.headSha || null,
+              repoFiles: a1RepoFiles,
+              fetchedFiles: a1Context.fetchedFiles,
+              tokensSavedThisRun: tokenOptimizedFiles.estimatedTokensSaved,
+            }).catch(() => null)
+          : null;
+
+      const effectiveBlueprint =
+        repoIndexUpdate?.snapshot.architectureBlueprint ||
+        existingRepoIndex?.architectureBlueprint ||
+        '';
+
+      // Build human clarification context block (answers + extracted PDF/doc/URL snippets)
+      const allClarificationAttachments: ExtractedAttachmentSummary[] = priorClarifications.flatMap(
+        (c) => c.attachments || []
+      );
+      const clarificationContextLines: string[] = [];
+      for (const clr of priorClarifications) {
+        const qaLines = Object.entries(clr.answers || {}).map(([qid, ans]) => {
+          const matchedQ = (clr.questions || []).find((q) => q.id === qid);
+          return `- Q (${qid}${matchedQ ? `: ${matchedQ.question}` : ''}): ${ans}`;
+        });
+        if (qaLines.length > 0) {
+          clarificationContextLines.push(`Human Clarification Answers (by ${clr.answeredBy}):\n${qaLines.join('\n')}`);
+        }
+        if (clr.additionalNotes) {
+          clarificationContextLines.push(`Human Additional Notes: ${clr.additionalNotes}`);
+        }
+        for (const att of clr.attachments || []) {
+          clarificationContextLines.push(
+            `Reference ${att.kind.toUpperCase()} (${att.name}):\n${att.summary}`
+          );
+        }
+      }
+
+      // Split stable cacheable prefix vs dynamic ticket prompt to maximize prompt cache hits
+      const a1StaticContextPrefix = [
+        resolvedRepo
+          ? `TARGET REPOSITORY (STRICT WRITE SCOPE): [${(resolvedRepo.role || 'repo').toUpperCase()}] ${resolvedRepo.fullName}${resolvedRepo.label ? ` — ${resolvedRepo.label}` : ''}${resolvedRepo.techStack?.length ? ` | Stack: ${resolvedRepo.techStack.join(', ')}` : ''} | Working branch: ${targetBranch}`
+          : '',
+        claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
+        businessRules ? `Business Rules:\n${businessRules}` : '',
+        effectiveBlueprint ? `CACHED REPOSITORY ARCHITECTURE BLUEPRINT:\n${effectiveBlueprint}` : '',
+        siblingContextBlock,
+        memoryRetrieval.promptBlock || '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
       const a1SystemPrompt = [
         'You are Agent A1 (Requirement Analysis Agent) in an autonomous software delivery pipeline.',
-        'Inspect the Repository Files list AND the actual file contents below carefully before designing the specification.',
-        'Identify the EXACT framework, routing convention (e.g. Next.js App Router src/app/.../page.tsx vs Pages Router vs React Router vs backend API), data models, and styling pattern from package.json and existing files.',
+        'Inspect the Repository Blueprint, Learned Project Memory, Repository Files list, and actual file contents/skeletons carefully before designing the specification.',
+        'Identify the EXACT framework, routing convention (e.g. Next.js App Router src/app/.../page.tsx vs Pages Router vs React Router vs backend API), backend routes/controllers/DB schema, and styling pattern.',
         `Target working branch is "${targetBranch}" ONLY (protected master branch "${protectedBranch}" is strictly forbidden).`,
-        'Respond strictly with a valid JSON object containing keys: summary (string), clarity_score (0..1 number), risk ("low"|"medium"|"high"), acceptance_criteria (array of {id,given,when,then}), affected_paths (array of {path,action,module,reason} where action is "modify" or "create"), implementation_outline (array of specific steps naming exact files/components/types), test_plan (array of strings), out_of_scope (array of strings).',
+        'CRITICAL ANTI-HALLUCINATION & DOUBT RULE: NEVER guess when requirements, backend API/DB contracts, edge cases, or target files are ambiguous or missing critical business details. If unsure (clarity_score < 0.80) or if a reference doc/PDF/link/API schema is needed to avoid making a wrong change, set "needs_clarification": true, "status": "NEEDS_INFO", list concrete "ambiguities", and ask up to 4 concise "open_questions" (each with id, number, question, category, suggested_options, needs_reference: "none"|"doc"|"pdf"|"url"|"schema", reason).',
+        'For small backend/UI changes where everything is clear from the ticket + blueprint + memory, prefer minimal, surgical, low-blast-radius edits ("change_scope": "small_safe") and set "status": "READY".',
+        'Respond strictly with a valid JSON object containing keys: status ("READY"|"NEEDS_INFO"), needs_clarification (boolean), summary (string), clarity_score (0..1 number), confidence_breakdown ({requirement, backend_impact, file_certainty} each 0..1), ambiguities (array of strings), change_scope ("small_safe"|"backend_contract_change"|"high_risk"), risk ("low"|"medium"|"high"), acceptance_criteria (array of {id,given,when,then}), affected_paths (array of {path,action,module,reason} where action is "modify" or "create"), implementation_outline (array of specific steps naming exact files/components/types), test_plan (array of strings), out_of_scope (array of strings), open_questions (array of {id,number,question,category,suggested_options,needs_reference,reason}).',
         'CRITICAL: Every "modify" path in affected_paths MUST exist verbatim in Repository Files. Every "create" path MUST follow the repository actual folder structure and file extensions.',
-        claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
-        businessRules ? `Business Rules:\n${businessRules}` : '',
       ]
         .filter(Boolean)
         .join('\n\n');
@@ -669,6 +1167,15 @@ export async function executeProdTicketStep(params: {
         `Expected Behaviour:\n${ticket.expectedBehaviour || 'Not specified'}`,
         `Raw Acceptance Criteria: ${JSON.stringify(ticket.rawAcceptanceCriteria)}`,
         `Modules Hint: ${JSON.stringify(ticket.relevantModules)}`,
+        isDeltaClarificationRerun && latestPriorSpec
+          ? `DELTA RE-RUN MODE (Previous Draft Spec v${latestPriorSpec.version} paused for clarification):
+Previous Summary: ${latestPriorSpec.summary}
+Previous Affected Paths: ${latestPriorSpec.affected.map((a) => a.path).join(', ') || 'none'}
+Incorporate the human clarification answers and reference docs below to finalize an accurate READY specification (only ask again if a critical contradiction remains).`
+          : '',
+        clarificationContextLines.length > 0
+          ? `HUMAN CLARIFICATIONS & REFERENCE DOCUMENTS:\n${clarificationContextLines.join('\n\n')}`
+          : '',
         keywordMatchedCandidates.length > 0
           ? `Top Candidate Repo Files (auto-matched from QA keywords):\n${keywordMatchedCandidates.map((p) => `- ${p}`).join('\n')}`
           : '',
@@ -676,16 +1183,18 @@ export async function executeProdTicketStep(params: {
           ? `Repository Files (${repoName}@${a1Context.resolvedRef}, showing ${compactRepoTree.length}/${a1RepoFiles.length}):\n${compactRepoTree.join('\n')}`
           : `Repository: ${repoName || project?.name || 'workspace'} (${a1Context.treeError || 'file tree unavailable — infer clean standard paths'}).`,
         a1Context.fetchedFiles.length > 0
-          ? `Inspected Repository File Contents:\n${a1FileContextBlock}`
+          ? `Inspected Repository File Contents (${tokenOptimizedFiles.skeletonCount} compressed to skeletons to save tokens):\n${a1FileContextBlock}`
           : '',
       ]
         .filter(Boolean)
         .join('\n\n');
 
       reportProgress(
-        a1Context.fetchedFiles.length > 0
-          ? `Agent A1 analyzing ${a1Context.fetchedFiles.length} repo files with AI...`
-          : 'Agent A1 analyzing requirements with AI...'
+        isDeltaClarificationRerun
+          ? `Agent A1 finalizing spec with human clarifications (${memoryRetrieval.cards.length} memory cards)...`
+          : a1Context.fetchedFiles.length > 0
+          ? `Agent A1 analyzing ${a1Context.fetchedFiles.length} repo files (${memoryRetrieval.cards.length} memory cards)...`
+          : 'Agent A1 analyzing requirements with project memory...'
       );
       let aiRes = await runLiveAgent({
         agentId: 'A1',
@@ -694,14 +1203,16 @@ export async function executeProdTicketStep(params: {
         modelOverride: projectAiModel,
         apiKeyOverride: projectAiApiKey,
         fallbackCandidates: projectAiFallbackCandidates,
-        maxOutputTokens: 4096,
+        maxOutputTokens: isDeltaClarificationRerun ? 2800 : 4096,
         jsonMode: true,
         systemPrompt: a1SystemPrompt,
+        staticContextPrefix: a1StaticContextPrefix || undefined,
         userPrompt: a1UserPrompt,
       });
 
       let totalA1In = aiRes.inputTokens;
       let totalA1Out = aiRes.outputTokens;
+      let totalA1Cached = aiRes.cachedTokens;
       let totalA1Cost = aiRes.estimatedCostUsd;
       let totalA1Ms = aiRes.durationMs;
       let a1Turns = 1;
@@ -712,20 +1223,26 @@ export async function executeProdTicketStep(params: {
 
       if (aiRes.provider !== 'none' && !aiRes.error && !extractRes.ok) {
         a1Turns += 1;
+        // Token-saving compact JSON repair retry (avoid re-sending 30K raw files when repairing syntax)
+        const compactRepairPrompt = aiRes.text
+          ? `Your previous response for ticket ${ticket.ticketKey} ("${ticket.title}") was invalid JSON (${extractRes.reason}).\nRepair and return ONLY a single valid JSON object matching the RequirementSpec schema with no markdown prose.\n\nBroken output snippet:\n${aiRes.text.slice(0, 3500)}`
+          : `${a1UserPrompt}\n\nRETRY NOTICE: Your previous response was empty. Output ONLY a single compact, valid JSON object.`;
         const retryRes = await runLiveAgent({
           agentId: 'A1',
           risk: ticket.risk,
           providerOverride: projectAiProvider,
           modelOverride: projectAiModel,
           apiKeyOverride: projectAiApiKey,
-        fallbackCandidates: projectAiFallbackCandidates,
-          maxOutputTokens: 4096,
+          fallbackCandidates: projectAiFallbackCandidates,
+          maxOutputTokens: 3200,
           jsonMode: true,
           systemPrompt: a1SystemPrompt,
-          userPrompt: `${a1UserPrompt}\n\nRETRY NOTICE: Your previous response was not valid JSON (${extractRes.reason}). Output ONLY a single compact, valid JSON object with no markdown commentary.`,
+          staticContextPrefix: a1StaticContextPrefix || undefined,
+          userPrompt: compactRepairPrompt,
         });
         totalA1In += retryRes.inputTokens;
         totalA1Out += retryRes.outputTokens;
+        totalA1Cached += retryRes.cachedTokens;
         totalA1Cost += retryRes.estimatedCostUsd;
         totalA1Ms += retryRes.durationMs;
         aiRes = retryRes;
@@ -755,6 +1272,7 @@ export async function executeProdTicketStep(params: {
           maxTurns: 40,
           inputTokens: totalA1In,
           outputTokens: totalA1Out,
+          cachedTokens: totalA1Cached,
           estimatedCostUsd: Number(totalA1Cost.toFixed(4)),
           inputSummary: `${ticket.ticketKey} (${ticket.title})`,
           outputSummary: `A1 failed due to AI provider error: ${failureDetail.slice(0, 180)}`,
@@ -763,7 +1281,7 @@ export async function executeProdTicketStep(params: {
             `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA1Cost.toFixed(4)}`,
             `Repo Tree Scanned: ${a1RepoFiles.length} total / ${compactRepoTree.length} sent to A1 (ref: ${a1Context.resolvedRef || targetBranch})`,
             `Failure Detail: ${failureDetail}`,
-            `Tokens: ${totalA1In} in / ${totalA1Out} out · Duration: ${totalA1Ms}ms`,
+            `Tokens: ${totalA1In} in (${totalA1Cached} cached) / ${totalA1Out} out · Duration: ${totalA1Ms}ms`,
           ],
           durationMs: totalA1Ms,
         });
@@ -840,7 +1358,6 @@ export async function executeProdTicketStep(params: {
               }))
               .filter((a) => {
                 if (!a.path || !isSafeRepoPath(a.path)) return false;
-                // If repo tree was scanned and A1 marked a nonexistent path as "modify", filter it out unless it was explicitly "create"
                 if (existingRepoSet.size > 0 && a.action === 'modify' && !existingRepoSet.has(a.path)) {
                   return false;
                 }
@@ -878,11 +1395,137 @@ export async function executeProdTicketStep(params: {
           ? Number(parsed.clarity_score.toFixed(2))
           : 0.9;
 
+      const rawBreakdown =
+        parsed?.confidence_breakdown && typeof parsed.confidence_breakdown === 'object'
+          ? (parsed.confidence_breakdown as Record<string, unknown>)
+          : null;
+      const clamp01 = (v: unknown, fallback: number): number =>
+        typeof v === 'number' && Number.isFinite(v)
+          ? Number(Math.min(1, Math.max(0, v)).toFixed(2))
+          : fallback;
+      const confidenceBreakdown = {
+        requirement: clamp01(rawBreakdown?.requirement, clarityScore),
+        backend_impact: clamp01(rawBreakdown?.backend_impact, clarityScore),
+        file_certainty: clamp01(
+          rawBreakdown?.file_certainty,
+          parsedAffected.length > 0 ? Math.max(clarityScore, 0.85) : clarityScore
+        ),
+      };
+
+      const ambiguities = Array.isArray(parsed?.ambiguities)
+        ? parsed.ambiguities.map((a) => String(a || '').trim()).filter(Boolean).slice(0, 6)
+        : [];
+
+      const rawChangeScope = String(parsed?.change_scope || '').trim();
+      const changeScope: 'small_safe' | 'backend_contract_change' | 'high_risk' =
+        rawChangeScope === 'small_safe' ||
+        rawChangeScope === 'backend_contract_change' ||
+        rawChangeScope === 'high_risk'
+          ? rawChangeScope
+          : ticket.risk === 'high'
+          ? 'high_risk'
+          : rawAffected.length <= 3
+          ? 'small_safe'
+          : 'backend_contract_change';
+
+      const validQuestionCategories = new Set([
+        'goal',
+        'acceptance_criteria',
+        'scope',
+        'edge_cases',
+        'non_functional',
+        'test_approach',
+      ]);
+      const validRefKinds = new Set(['none', 'doc', 'pdf', 'url', 'schema']);
+
+      const parsedOpenQuestions: ClarificationQuestion[] = Array.isArray(parsed?.open_questions)
+        ? (parsed.open_questions as Array<Record<string, unknown>>)
+            .slice(0, 4)
+            .map((q, idx) => {
+              const cat = String(q.category || 'scope').trim().toLowerCase();
+              const refKind = String(q.needs_reference || 'none').trim().toLowerCase();
+              const opts = Array.isArray(q.suggested_options)
+                ? q.suggested_options.map((o) => String(o || '').trim()).filter(Boolean).slice(0, 4)
+                : undefined;
+              return {
+                id: String(q.id || `Q${idx + 1}`).trim(),
+                number: typeof q.number === 'number' && q.number > 0 ? Math.floor(q.number) : idx + 1,
+                question: String(q.question || '').trim(),
+                category: (validQuestionCategories.has(cat) ? cat : 'scope') as ClarificationQuestion['category'],
+                ...(opts && opts.length > 0 ? { suggested_options: opts } : {}),
+                needs_reference: (validRefKinds.has(refKind) ? refKind : 'none') as ClarificationQuestion['needs_reference'],
+                ...(typeof q.reason === 'string' && q.reason.trim() ? { reason: q.reason.trim() } : {}),
+              };
+            })
+            .filter((q) => q.question.length >= 6)
+        : [];
+
+      // Deterministic Doubt Gate (Phase 1): pause in NEEDS_INFO whenever A1 signals ambiguity or low confidence
+      const explicitNeedsClarification =
+        parsed?.needs_clarification === true ||
+        String(parsed?.status || '').toUpperCase() === 'NEEDS_INFO';
+      const lowClarity =
+        clarityScore < 0.78 ||
+        confidenceBreakdown.requirement < 0.72 ||
+        confidenceBreakdown.backend_impact < 0.7;
+      const shouldAskHuman =
+        aiActiveA1 &&
+        priorClarifications.length < 2 &&
+        (explicitNeedsClarification || parsedOpenQuestions.length > 0 || lowClarity);
+
+      let finalOpenQuestions: ClarificationQuestion[] = shouldAskHuman ? parsedOpenQuestions : [];
+      if (shouldAskHuman && finalOpenQuestions.length === 0) {
+        finalOpenQuestions = [
+          {
+            id: 'Q1',
+            number: 1,
+            question:
+              ambiguities[0] ||
+              `Please clarify the exact expected behavior / API contract for "${ticket.title}" so A1 avoids making a wrong change.`,
+            category: 'acceptance_criteria',
+            needs_reference: 'doc',
+            reason: `Clarity score (${clarityScore}) is below safe autonomous threshold (0.78).`,
+          },
+        ];
+      }
+
+      const finalAmbiguities =
+        repoSanity.crossRepoWarning && repoSanity.splitSuggestion
+          ? Array.from(new Set([...ambiguities, repoSanity.splitSuggestion]))
+          : ambiguities;
+      const baseOutOfScope =
+        Array.isArray(parsed?.out_of_scope) && parsed.out_of_scope.length > 0
+          ? parsed.out_of_scope.map(String)
+          : [`Direct merges to ${protectedBranch}/master/main branch`];
+      const finalOutOfScope =
+        repoSanity.crossRepoWarning && repoSanity.splitSuggestion
+          ? Array.from(
+              new Set([
+                ...baseOutOfScope,
+                `Changes in sibling repositories (${repoSanity.involvedRepos
+                  .filter((r) => r.id !== resolvedRepo?.id)
+                  .map((r) => r.fullName)
+                  .join(', ')}) — create linked repo-scoped tickets instead`,
+              ])
+            )
+          : baseOutOfScope;
+
       const specPayload: RequirementSpec = {
         ticket: ticket.ticketKey,
         version: specVersion,
-        status: 'READY',
+        status: shouldAskHuman ? 'NEEDS_INFO' : 'READY',
         clarity_score: clarityScore,
+        confidence_breakdown: confidenceBreakdown,
+        ambiguities: finalAmbiguities,
+        change_scope: changeScope,
+        knowledge_cards_used: memoryRetrieval.cards.map((c) => `${c.title} (${c.cardType})`),
+        clarification_attachments: allClarificationAttachments.map((a) => ({
+          name: a.name,
+          kind: a.kind,
+          summary: a.summary.slice(0, 400),
+          ...(a.url ? { url: a.url } : {}),
+          char_count: a.char_count,
+        })),
         risk: ticket.risk,
         risk_reasons:
           ticket.risk === 'high'
@@ -893,9 +1536,11 @@ export async function executeProdTicketStep(params: {
           (aiRes.text && !aiRes.error ? aiRes.text.slice(0, 600) : `${ticket.title}: ${ticket.description}`),
         acceptance_criteria: rawAcs,
         affected: rawAffected,
-        business_rules_checked: businessRules
-          ? [businessRules.slice(0, 200)]
-          : [`${targetBranch}-only target branch verified (${protectedBranch} protected)`],
+        business_rules_checked: [
+          ...(businessRules ? [businessRules.slice(0, 200)] : [`${targetBranch}-only target branch verified (${protectedBranch} protected)`]),
+          ...(resolvedRepo ? [`Target repo locked: [${(resolvedRepo.role || 'repo').toUpperCase()}] ${resolvedRepo.fullName}`] : []),
+          ...memoryRetrieval.cards.slice(0, 3).map((c) => `Memory [${c.cardType}]: ${c.title}`),
+        ],
         implementation_outline:
           Array.isArray(parsed?.implementation_outline) && parsed.implementation_outline.length > 0
             ? parsed.implementation_outline.map(String)
@@ -904,11 +1549,8 @@ export async function executeProdTicketStep(params: {
           Array.isArray(parsed?.test_plan) && parsed.test_plan.length > 0
             ? parsed.test_plan.map(String)
             : [testingGuide || 'Execute automated typecheck and unit/integration test suite.'],
-        out_of_scope:
-          Array.isArray(parsed?.out_of_scope) && parsed.out_of_scope.length > 0
-            ? parsed.out_of_scope.map(String)
-            : [`Direct merges to ${protectedBranch}/master/main branch`],
-        open_questions: [],
+        out_of_scope: finalOutOfScope,
+        open_questions: finalOpenQuestions,
         generated_at: nowIso,
       };
 
@@ -924,19 +1566,25 @@ export async function executeProdTicketStep(params: {
         maxTurns: 40,
         inputTokens: totalA1In,
         outputTokens: totalA1Out,
+        cachedTokens: totalA1Cached,
         estimatedCostUsd: Number(totalA1Cost.toFixed(4)),
         inputSummary: `${ticket.ticketKey} (${ticket.title})`,
         outputSummary: safeA1Error
           ? `AI provider fallback: ${safeA1Error.slice(0, 180)}`
-          : `RequirementSpec v${specVersion} generated (${rawAffected.length} target file(s), clarity ${clarityScore}) via ${aiRes.provider}:${aiRes.model}`,
+          : shouldAskHuman
+          ? `RequirementSpec v${specVersion} paused for human clarification (${finalOpenQuestions.length} question(s), clarity ${clarityScore})`
+          : `RequirementSpec v${specVersion} generated (${rawAffected.length} target file(s), clarity ${clarityScore}, ${memoryRetrieval.cards.length} memory card(s)) via ${aiRes.provider}:${aiRes.model}`,
         errorMessage: safeA1Error,
         logs: [
           `Provider: ${aiRes.provider} (${aiRes.model}) · Est Cost: $${totalA1Cost.toFixed(4)}`,
+          `Project Memory: ${memoryRetrieval.cards.length} learned card(s) injected · Repo Index: ${repoIndexUpdate ? (repoIndexUpdate.cacheHit ? 'SHA cache hit' : `${repoIndexUpdate.deltaFilesUpdated} file(s) indexed`) : 'unavailable'}`,
+          `Token Savings: ${tokenOptimizedFiles.skeletonCount} file(s) skeletonized (~${tokenOptimizedFiles.estimatedTokensSaved} tokens saved)${isDeltaClarificationRerun ? ' · Delta Clarification Re-run' : ''}`,
           `Repo Tree Scanned: ${a1RepoFiles.length} total / ${compactRepoTree.length} sent to A1 (ref: ${a1Context.resolvedRef || targetBranch})`,
           `Inspected Files (${a1Context.fetchedFiles.length}): ${a1Context.fetchedFiles.map((f) => f.path).join(', ') || 'none'}`,
           ...(a1Context.treeError ? [`Repo Tree Note: ${redactSecretsInText(a1Context.treeError, knownSecrets)}`] : []),
           `Discovered Target Paths: ${rawAffected.map((a) => a.path).join(', ')}`,
-          `Tokens: ${totalA1In} in / ${totalA1Out} out · Duration: ${totalA1Ms}ms`,
+          `Clarity: ${clarityScore} (req=${confidenceBreakdown.requirement}, backend=${confidenceBreakdown.backend_impact}, files=${confidenceBreakdown.file_certainty}) · Scope: ${changeScope}`,
+          `Tokens: ${totalA1In} in (${totalA1Cached} cached) / ${totalA1Out} out · Duration: ${totalA1Ms}ms`,
           ...(safeA1Error ? [`Warning: ${safeA1Error}`] : ['Validated RequirementSpec JSONB stored in PostgreSQL']),
         ],
         durationMs: totalA1Ms,
@@ -947,6 +1595,43 @@ export async function executeProdTicketStep(params: {
         contractKind: 'RequirementSpec',
         payload: specPayload,
       });
+
+      if (shouldAskHuman) {
+        await logActivityEvent(tenantId, {
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          agentId: 'A1',
+          level: 'WARNING',
+          summary: `${ticket.ticketKey}: A1 paused in NEEDS_INFO (clarity ${clarityScore}) with ${finalOpenQuestions.length} clarification question(s) to prevent wrong changes.`,
+        });
+        const tr = await transitionTicketState(tenantId, ticket.id, {
+          toState: 'NEEDS_INFO',
+          reason: `A1 detected ambiguity (clarity ${clarityScore}) and requested human clarification (${finalOpenQuestions.length} question(s)).`,
+          actor: 'A1',
+          agentId: 'A1',
+        });
+        if (!tr.ok) return errorJson(tr.code, tr.message, tr.status);
+        const jiraComment = await postJiraNeedsInfoComment({
+          tenantId,
+          ticketId: ticket.id,
+          ticketKey: ticket.ticketKey,
+          project,
+          specVersion,
+          headline: 'Clarification Needed Before AI Writes Code (NEEDS_INFO)',
+          summary: specPayload.summary,
+          clarityScore,
+          ambiguities: finalAmbiguities,
+          questions: finalOpenQuestions,
+        }).catch(() => ({ ok: false, posted: false, commentUrl: undefined, reason: 'Jira comment skipped' }));
+        return okJson({
+          ticket: tr.ticket,
+          agentRun: run,
+          spec: specPayload,
+          jiraCommentPosted: jiraComment.posted,
+          jiraCommentUrl: jiraComment.commentUrl ?? null,
+          message: `A1 paused ${ticket.ticketKey} in NEEDS_INFO to clarify ${finalOpenQuestions.length} doubt(s) before coding.${jiraComment.posted ? ' Auto-commented on Jira.' : ''}`,
+        });
+      }
 
       if (ticket.risk === 'high') {
         await createApprovalRecord(tenantId, {
@@ -1098,6 +1783,45 @@ export async function executeProdTicketStep(params: {
         );
       }
 
+      const [a2Memory, a2SiblingBlueprints] = await Promise.all([
+        retrieveRelevantKnowledge({
+          tenantId,
+          projectId: ticket.projectId,
+          repositoryId: resolvedRepoId,
+          queryText: `${ticket.title}\n${ticket.description}\n${latestSpec?.summary || ''}`,
+          moduleHints: [
+            ...(ticket.relevantModules || []),
+            ...(latestSpec?.affected?.map((a) => a.path) || []),
+          ],
+          limit: 6,
+        }).catch(() => ({ cards: [], promptBlock: '' })),
+        repoResolution.isMultiRepo
+          ? listSiblingRepoBlueprints(tenantId, ticket.projectId, repoName).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+      const a2SiblingBlock =
+        a2SiblingBlueprints.length > 0
+          ? [
+              'SIBLING REPOSITORIES (READ-ONLY API/CONTRACT CONTEXT — NEVER EDIT FILES OUTSIDE TARGET REPO):',
+              ...a2SiblingBlueprints.slice(0, 2).map(
+                (sb) => `- ${sb.repositoryName}: ${sb.architectureBlueprint.slice(0, 380)}`
+              ),
+            ].join('\n')
+          : '';
+
+      const a2StaticContextPrefix = [
+        resolvedRepo
+          ? `TARGET REPOSITORY (STRICT WRITE SCOPE): [${(resolvedRepo.role || 'repo').toUpperCase()}] ${resolvedRepo.fullName}${resolvedRepo.techStack?.length ? ` | Stack: ${resolvedRepo.techStack.join(', ')}` : ''} | Target branch: ${targetBranch}`
+          : '',
+        claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
+        businessRules ? `Business Rules:\n${businessRules}` : '',
+        a2SiblingBlock,
+        a2Memory.promptBlock || '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
       const a2SystemPrompt = [
         `You are Agent A2 (Senior Development Agent). Target branch is "${targetBranch}" ONLY (never "${protectedBranch}"/master/main).`,
         'Return strictly a single valid JSON object with keys:',
@@ -1109,8 +1833,6 @@ export async function executeProdTicketStep(params: {
         '- Never use placeholder comments like "// ... existing code" or truncated snippets inside "content".',
         '- For brand-new files ("action": "create"): provide the complete, production-ready file text in "content", matching the repo framework, TypeScript types, Next.js config (e.g., generateStaticParams for dynamic routes when output="export"), and existing CSS/theme classes.',
         '- If you need to read another existing file from Repository File Tree Reference before editing, add its exact path to "requested_files".',
-        claudeContext ? `Project CLAUDE.md:\n${claudeContext}` : '',
-        businessRules ? `Business Rules:\n${businessRules}` : '',
       ]
         .filter(Boolean)
         .join('\n\n');
@@ -1175,10 +1897,11 @@ export async function executeProdTicketStep(params: {
           providerOverride: projectAiProvider,
           modelOverride: projectAiModel,
           apiKeyOverride: projectAiApiKey,
-        fallbackCandidates: projectAiFallbackCandidates,
+          fallbackCandidates: projectAiFallbackCandidates,
           maxOutputTokens: 24_576,
           jsonMode: true,
           systemPrompt: a2SystemPrompt,
+          staticContextPrefix: a2StaticContextPrefix || undefined,
           userPrompt: buildA2UserPrompt(retryFeedback || undefined),
         });
         lastAiRes = aiRes;
@@ -2113,6 +2836,16 @@ export async function executeProdTicketStep(params: {
         headSha,
       });
 
+      if (verdict === 'FAIL') {
+        await distillKnowledgeFromTestReport({
+          tenantId,
+          projectId: ticket.projectId,
+          repositoryId: resolvedRepoId,
+          ticketKey: ticket.ticketKey,
+          report: testPayload,
+        }).catch(() => 0);
+      }
+
       const nextState = verdict === 'FAIL' ? 'TESTS_FAILED' : 'IN_REVIEW';
       const tr = await transitionTicketState(tenantId, ticket.id, {
         toState: nextState,
@@ -2410,6 +3143,14 @@ export async function executeProdTicketStep(params: {
       });
 
       if (verdict === 'REQUEST_CHANGES') {
+        await distillKnowledgeFromReviewReport({
+          tenantId,
+          projectId: ticket.projectId,
+          repositoryId: resolvedRepoId,
+          ticketKey: ticket.ticketKey,
+          report: reviewPayload,
+        }).catch(() => 0);
+
         const tr = await transitionTicketState(tenantId, ticket.id, {
           toState: 'CHANGES_REQUESTED',
           reason: `A4 ReviewReport #${iteration} requested changes on ${headSha}.`,
@@ -2641,6 +3382,24 @@ export async function executeProdTicketStep(params: {
         agentId: null,
       });
       if (!merged.ok) return errorJson(merged.code, merged.message, merged.status);
+
+      const latestSpecForMemory = [...contracts]
+        .reverse()
+        .find((c) => c.contractKind === 'RequirementSpec')?.payload as RequirementSpec | undefined;
+      const latestImplForMemory = [...contracts]
+        .reverse()
+        .find((c) => c.contractKind === 'ImplementationReport')?.payload as ImplementationReport | undefined;
+
+      await distillKnowledgeFromMergedTicket({
+        tenantId,
+        projectId: ticket.projectId,
+        repositoryId: resolvedRepoId,
+        ticketKey: ticket.ticketKey,
+        ticketTitle: ticket.title,
+        ticketCategory: ticket.category,
+        spec: latestSpecForMemory,
+        impl: latestImplForMemory,
+      }).catch(() => 0);
 
       await createApprovalRecord(tenantId, {
         ticketId: ticket.id,

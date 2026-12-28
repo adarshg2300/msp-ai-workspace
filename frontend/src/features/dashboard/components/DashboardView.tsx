@@ -24,6 +24,7 @@ import { formatCurrency, formatTimeShort } from '@/lib/utils/format';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
 import { BranchPolicySelector } from '@/components/shared/BranchPolicySelector';
 import { AppinventivLogo } from '@/components/shared/AppinventivBrand';
+import { AgentMemoryPanel } from '@/components/shared/AgentMemoryPanel';
 import { DashboardWorkbench } from './DashboardWorkbench';
 
 export function DashboardView() {
@@ -458,6 +459,9 @@ export function DashboardView() {
           </Link>
         </div>
       </section>
+
+      {/* Phase 4: A1 Incremental Memory, Learned Rules & Token Efficiency Telemetry */}
+      <AgentMemoryPanel />
     </div>
   );
 }
