@@ -5,6 +5,11 @@ export BACKEND_PORT="${BACKEND_PORT:-4000}"
 export PORT="${PORT:-3000}"
 export HOSTNAME="0.0.0.0"
 
+if [ -n "${DATABASE_URL:-}" ] && [ -f /app/backend/scripts/migrate.mjs ]; then
+  echo "[msp-container] Applying pending PostgreSQL migrations..."
+  node /app/backend/scripts/migrate.mjs || echo "[msp-container] Migration script warning (non-fatal; runtime schema safeguard active)"
+fi
+
 echo "[msp-container] Starting standalone backend on :${BACKEND_PORT}..."
 node /app/backend/dist/server.cjs &
 BACKEND_PID=$!

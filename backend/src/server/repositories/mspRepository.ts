@@ -1099,36 +1099,150 @@ const DEFAULT_WORKFLOW_SETTINGS: DbProjectRecord['workflowSettings'] = {
 };
 
 let branchConstraintsUpgraded = false;
+let schemaUpgradeInFlight: Promise<void> | null = null;
 
 async function ensureFlexibleBranchConstraints(): Promise<void> {
   if (branchConstraintsUpgraded || !isDatabaseConfigured()) return;
-  branchConstraintsUpgraded = true;
-  try {
-    await dbQuery(`
-      ALTER TABLE repositories DROP CONSTRAINT IF EXISTS repositories_default_branch_check;
-      ALTER TABLE repositories ADD CONSTRAINT repositories_default_branch_check
-        CHECK (length(trim(default_branch)) > 0 AND lower(trim(default_branch)) NOT IN ('master', 'main'));
-      ALTER TABLE tickets DROP CONSTRAINT IF EXISTS tickets_target_branch_check;
-      ALTER TABLE tickets ADD CONSTRAINT tickets_target_branch_check
-        CHECK (length(trim(target_branch)) > 0 AND lower(trim(target_branch)) NOT IN ('master', 'main'));
-      ALTER TABLE repositories
-        ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'other',
-        ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT '',
-        ADD COLUMN IF NOT EXISTS git_provider TEXT NOT NULL DEFAULT 'github',
-        ADD COLUMN IF NOT EXISTS gitlab_base_url TEXT NOT NULL DEFAULT '',
-        ADD COLUMN IF NOT EXISTS encrypted_token TEXT,
-        ADD COLUMN IF NOT EXISTS routing_tags TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
-        ADD COLUMN IF NOT EXISTS tech_stack TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
-        ADD COLUMN IF NOT EXISTS test_command TEXT NOT NULL DEFAULT '',
-        ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '',
-        ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE,
-        ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
-      ALTER TABLE project_knowledge_cards
-        ADD COLUMN IF NOT EXISTS repository_id TEXT REFERENCES repositories(id) ON DELETE SET NULL;
-    `);
-  } catch {
-    // Non-fatal if DB user lacks DDL privileges or constraints already updated
+  if (schemaUpgradeInFlight) {
+    await schemaUpgradeInFlight;
+    return;
   }
+
+  schemaUpgradeInFlight = (async () => {
+    // 1. Flexible branch check constraints (Migration 002)
+    try {
+      await dbQuery(`
+        ALTER TABLE repositories DROP CONSTRAINT IF EXISTS repositories_default_branch_check;
+        ALTER TABLE repositories ADD CONSTRAINT repositories_default_branch_check
+          CHECK (length(trim(default_branch)) > 0 AND lower(trim(default_branch)) NOT IN ('master', 'main'));
+      `);
+    } catch {
+      // Non-fatal if already updated or lacking DDL privileges
+    }
+
+    try {
+      await dbQuery(`
+        ALTER TABLE tickets DROP CONSTRAINT IF EXISTS tickets_target_branch_check;
+        ALTER TABLE tickets ADD CONSTRAINT tickets_target_branch_check
+          CHECK (length(trim(target_branch)) > 0 AND lower(trim(target_branch)) NOT IN ('master', 'main'));
+      `);
+    } catch {
+      // Non-fatal
+    }
+
+    // 2. Multi-repository columns on repositories table (Migration 004) — MUST run independently
+    let reposUpgraded = false;
+    try {
+      await dbQuery(`
+        ALTER TABLE repositories
+          ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'other',
+          ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS git_provider TEXT NOT NULL DEFAULT 'github',
+          ADD COLUMN IF NOT EXISTS gitlab_base_url TEXT NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS encrypted_token TEXT,
+          ADD COLUMN IF NOT EXISTS routing_tags TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+          ADD COLUMN IF NOT EXISTS tech_stack TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+          ADD COLUMN IF NOT EXISTS test_command TEXT NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE,
+          ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+      `);
+      reposUpgraded = true;
+    } catch (err) {
+      console.warn(
+        '[msp-schema] Failed to upgrade repositories table:',
+        err instanceof Error ? err.message : err
+      );
+    }
+
+    // 3. Agent Memory & Clarifications tables (Migration 003) + repo-scoped knowledge cards (Migration 004)
+    try {
+      await dbQuery(`
+        CREATE TABLE IF NOT EXISTS project_repo_indexes (
+          id                     TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          tenant_id              TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          project_id             TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          repository_name        TEXT NOT NULL,
+          branch                 TEXT NOT NULL DEFAULT 'develop',
+          last_indexed_sha       TEXT NOT NULL DEFAULT '',
+          framework_summary      TEXT NOT NULL DEFAULT '',
+          architecture_blueprint TEXT NOT NULL DEFAULT '',
+          file_summaries         JSONB NOT NULL DEFAULT '{}'::jsonb,
+          total_files            INTEGER NOT NULL DEFAULT 0 CHECK (total_files >= 0),
+          indexed_files          INTEGER NOT NULL DEFAULT 0 CHECK (indexed_files >= 0),
+          delta_updates_count    INTEGER NOT NULL DEFAULT 0 CHECK (delta_updates_count >= 0),
+          tokens_saved_estimate  INTEGER NOT NULL DEFAULT 0 CHECK (tokens_saved_estimate >= 0),
+          created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (tenant_id, project_id, repository_name)
+        );
+      `);
+      await dbQuery(`
+        CREATE TABLE IF NOT EXISTS project_knowledge_cards (
+          id                 TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          tenant_id          TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          project_id         TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          repository_id      TEXT REFERENCES repositories(id) ON DELETE SET NULL,
+          card_type          TEXT NOT NULL CHECK (card_type IN (
+            'human_rule', 'bug_pattern', 'review_lesson', 'test_lesson',
+            'architecture_fact', 'doc_reference', 'anti_pattern'
+          )),
+          module_tag         TEXT NOT NULL DEFAULT 'general',
+          topic_key          TEXT NOT NULL DEFAULT 'general',
+          title              TEXT NOT NULL,
+          content            TEXT NOT NULL,
+          related_files      TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+          source_ticket_key  TEXT,
+          source_type        TEXT NOT NULL DEFAULT 'manual' CHECK (source_type IN (
+            'human_clarification', 'a1_spec', 'a3_test', 'a4_review',
+            'a5_merge', 'approval_rejection', 'uploaded_doc', 'manual'
+          )),
+          content_hash       TEXT NOT NULL,
+          confidence         NUMERIC(4, 3) NOT NULL DEFAULT 0.800 CHECK (confidence >= 0 AND confidence <= 1),
+          hit_count          INTEGER NOT NULL DEFAULT 1 CHECK (hit_count >= 1),
+          status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'archived')),
+          superseded_by      TEXT,
+          created_by         TEXT NOT NULL DEFAULT 'system',
+          created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await dbQuery(`
+        ALTER TABLE project_knowledge_cards
+          ADD COLUMN IF NOT EXISTS repository_id TEXT REFERENCES repositories(id) ON DELETE SET NULL;
+      `);
+      await dbQuery(`
+        CREATE TABLE IF NOT EXISTS ticket_clarifications (
+          id                     TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          tenant_id              TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+          ticket_id              TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+          project_id             TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          spec_version           INTEGER NOT NULL DEFAULT 1 CHECK (spec_version >= 1),
+          questions              JSONB NOT NULL DEFAULT '[]'::jsonb,
+          answers                JSONB NOT NULL DEFAULT '{}'::jsonb,
+          attachments            JSONB NOT NULL DEFAULT '[]'::jsonb,
+          reference_links        TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+          additional_notes       TEXT NOT NULL DEFAULT '',
+          saved_as_project_rules BOOLEAN NOT NULL DEFAULT FALSE,
+          answered_by            TEXT NOT NULL DEFAULT 'Human',
+          created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+    } catch (err) {
+      console.warn(
+        '[msp-schema] Memory tables upgrade warning:',
+        err instanceof Error ? err.message : err
+      );
+    }
+
+    if (reposUpgraded) {
+      branchConstraintsUpgraded = true;
+    }
+  })().finally(() => {
+    schemaUpgradeInFlight = null;
+  });
+
+  await schemaUpgradeInFlight;
 }
 
 const VALID_REPO_ROLES: RepositoryRole[] = ['web', 'mobile', 'backend', 'shared', 'infra', 'other'];
