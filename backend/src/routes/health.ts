@@ -2,14 +2,18 @@ import { getActiveAiProvider } from '@/server/ai/provider';
 import { checkDatabaseHealth } from '@/server/db/pool';
 import { okJson } from '@/server/http/response';
 import { getJiraAutoSyncStatus } from '@/server/jira/syncService';
+import { getBuildInfo } from '@/server/runtime/buildInfo';
 
 export async function GET(): Promise<Response> {
   const database = await checkDatabaseHealth();
+  const build = getBuildInfo();
 
   return okJson({
     service: 'msp-ai-workspace-backend',
     status: database.mode === 'postgresql' && !database.connected ? 'degraded' : 'healthy',
-    renderCommit: process.env.RENDER_GIT_COMMIT || null,
+    version: build.version,
+    renderCommit: build.commit,
+    build,
     database,
     aiProvider: getActiveAiProvider(),
     jiraAutoSync: getJiraAutoSyncStatus(),

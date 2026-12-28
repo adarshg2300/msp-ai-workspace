@@ -131,6 +131,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const appVersion = prodLive.build?.version || process.env.NEXT_PUBLIC_APP_VERSION || '2.1.0';
+  const buildShortCommit = prodLive.build?.shortCommit || null;
+  const buildCommit = prodLive.build?.commit || null;
+  const buildBranch = prodLive.build?.branch || null;
+  const buildStartedAt = prodLive.build?.startedAt || null;
+  const buildTitle = [
+    `MSP AI Workspace v${appVersion}`,
+    buildCommit ? `Commit: ${buildCommit}` : 'Commit: local',
+    buildBranch ? `Branch: ${buildBranch}` : null,
+    buildStartedAt ? `Deployed: ${new Date(buildStartedAt).toLocaleString()}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-neutral-900">
       {/* Appinventiv Signature Top Accent Strip */}
@@ -193,6 +207,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <span
+              data-testid="app-version-badge"
+              title={buildTitle}
+              className="inline-flex items-center gap-1 rounded-full border border-neutral-200/90 bg-white/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-neutral-700 shadow-sm"
+            >
+              <span>v{appVersion}</span>
+              {buildShortCommit ? (
+                <>
+                  <span className="text-neutral-300">·</span>
+                  <span className="text-[#0077DB]">#{buildShortCommit}</span>
+                </>
+              ) : null}
+            </span>
             <button
               type="button"
               onClick={() => setHowItWorksOpen(true)}
@@ -235,10 +262,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             className="group flex flex-col items-start justify-center gap-1 border-b border-neutral-100 px-5 py-4 transition hover:bg-[#F7FBFF]"
           >
             <AppinventivLogo variant="dark" height={26} />
-            <div className="mt-1 flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#0092FF]" />
-              <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-neutral-500 group-hover:text-[#0077DB]">
-                MSP AI WORKSPACE
+            <div className="mt-1 flex w-full items-center justify-between gap-1.5">
+              <span className="flex items-center gap-1.5">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#0092FF]" />
+                <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-neutral-500 group-hover:text-[#0077DB]">
+                  MSP AI WORKSPACE
+                </span>
+              </span>
+              <span
+                title={buildTitle}
+                className="rounded border border-neutral-200 bg-neutral-50 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-neutral-600"
+              >
+                v{appVersion}
               </span>
             </div>
           </Link>
@@ -335,7 +370,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <div className="flex flex-col">
                   <AppinventivLogo variant="dark" height={22} />
                   <span className="mt-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-neutral-500">
-                    MSP Workspace
+                    MSP Workspace · v{appVersion}
+                    {buildShortCommit ? ` · #${buildShortCommit}` : ''}
                   </span>
                 </div>
                 <button
@@ -503,7 +539,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </main>
 
           {/* Global Appinventiv Enterprise Footer */}
-          <AppinventivFooter />
+          <AppinventivFooter
+            version={appVersion}
+            shortCommit={buildShortCommit}
+            commit={buildCommit}
+            branch={buildBranch}
+            startedAt={buildStartedAt}
+          />
         </div>
       </div>
 

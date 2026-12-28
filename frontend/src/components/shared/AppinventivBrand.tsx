@@ -120,18 +120,53 @@ export function AppinventivIcon({
   );
 }
 
-export function AppinventivFooter() {
+export function AppinventivFooter({
+  version,
+  shortCommit,
+  commit,
+  branch,
+  startedAt,
+}: {
+  version?: string;
+  shortCommit?: string | null;
+  commit?: string | null;
+  branch?: string | null;
+  startedAt?: string | null;
+} = {}) {
+  const displayVersion = version || process.env.NEXT_PUBLIC_APP_VERSION || '2.1.0';
+  const versionTitle = [
+    `MSP AI Workspace v${displayVersion}`,
+    commit ? `Commit: ${commit}` : null,
+    branch ? `Branch: ${branch}` : null,
+    startedAt ? `Deployed: ${new Date(startedAt).toLocaleString()}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   return (
     <footer
       data-testid="appinventiv-footer"
       className="mt-10 border-t border-neutral-200/80 bg-white px-4 py-4 sm:px-6 lg:px-8"
     >
       <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-3 md:flex-row md:items-center">
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <AppinventivLogo variant="dark" height={18} />
           <span className="h-3.5 w-px bg-neutral-200" />
           <span className="text-[11px] font-medium text-neutral-500">
             MSP Workspace
+          </span>
+          <span
+            data-testid="footer-app-version"
+            title={versionTitle}
+            className="inline-flex items-center gap-1 rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-neutral-600"
+          >
+            <span>v{displayVersion}</span>
+            {shortCommit ? (
+              <>
+                <span className="text-neutral-300">·</span>
+                <span className="text-[#0077DB]">#{shortCommit}</span>
+              </>
+            ) : null}
           </span>
         </div>
 

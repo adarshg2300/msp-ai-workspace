@@ -51,8 +51,17 @@ import {
 import { isTerminalAutoRunStatus } from '@/lib/utils/taskExecutionPopup';
 import { createInitialSeedState } from '@/services/storage/seed';
 
+const DEFAULT_APP_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || '2.1.0';
+
 const DEFAULT_PROD_LIVE: ProdLiveSnapshot = {
   loaded: false,
+  build: {
+    version: DEFAULT_APP_VERSION,
+    commit: null,
+    shortCommit: null,
+    branch: null,
+    startedAt: null,
+  },
   database: { mode: 'checking', connected: false, latencyMs: null },
   ai: {
     provider: 'none',
@@ -478,12 +487,31 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       const live = json.data.liveIntegrations;
       const db = json.data.database;
       const sec = json.data.security;
+      const build = json.data.build;
       const dbConnected = Boolean(db?.connected);
       const liveBudget = json.data.budget ?? null;
       const jiraConnected = Boolean(live?.jiraConnected);
 
       setProdLive({
         loaded: true,
+        build: {
+          version:
+            typeof build?.version === 'string' && build.version.trim()
+              ? build.version.trim()
+              : DEFAULT_APP_VERSION,
+          commit: typeof build?.commit === 'string' && build.commit.trim() ? build.commit.trim() : null,
+          shortCommit:
+            typeof build?.shortCommit === 'string' && build.shortCommit.trim()
+              ? build.shortCommit.trim()
+              : typeof build?.commit === 'string' && build.commit.trim()
+              ? build.commit.trim().slice(0, 7)
+              : null,
+          branch: typeof build?.branch === 'string' && build.branch.trim() ? build.branch.trim() : null,
+          startedAt:
+            typeof build?.startedAt === 'string' && build.startedAt.trim()
+              ? build.startedAt.trim()
+              : null,
+        },
         database: {
           mode: String(db?.mode ?? 'memory-fallback'),
           connected: dbConnected,

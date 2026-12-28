@@ -17,6 +17,7 @@ import {
   type DbContractRecord,
   type DbTransitionRecord,
 } from '@/server/repositories/mspRepository';
+import { getBuildInfo } from '@/server/runtime/buildInfo';
 import { getVaultSecurityStatus } from '@/server/security/secretVault';
 import { getAutoRunSnapshots } from '@/server/workflow/autoRunner';
 
@@ -155,6 +156,7 @@ export async function GET(request: Request) {
     }
 
     return okJson({
+      build: getBuildInfo(),
       database,
       security,
       liveIntegrations: {

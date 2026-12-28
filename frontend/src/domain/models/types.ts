@@ -512,6 +512,13 @@ export interface ProdConnectionConfig {
 
 export interface ProdLiveSnapshot {
   loaded: boolean;
+  build?: {
+    version: string;
+    commit: string | null;
+    shortCommit: string | null;
+    branch: string | null;
+    startedAt: string | null;
+  };
   database: {
     mode: string;
     connected: boolean;
