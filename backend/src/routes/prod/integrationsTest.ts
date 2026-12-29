@@ -2,10 +2,19 @@ import { assertAuthorized } from '@/domain/permissions/rbac';
 import { verifyAiCredentials, type AiProviderKind } from '@/server/ai/provider';
 import { checkRateLimit, requireApiAuthOrSameOrigin } from '@/server/auth/apiAuth';
 import { verifyGithubCredentials } from '@/server/github/gitExecutor';
-import { verifyGitlabCredentials } from '@/server/gitlab/gitlabExecutor';
+import {
+  isLikelyGitlabToken,
+  isLikelyGitlabUrl,
+  normalizeGitlabRepoSlug,
+  verifyGitlabCredentials,
+} from '@/server/gitlab/gitlabExecutor';
 import { errorJson, okJson } from '@/server/http/response';
 import { verifyJiraCredentials } from '@/server/jira/syncService';
-import { getProjectDecryptedSecrets } from '@/server/repositories/mspRepository';
+import {
+  getDecryptedRepoToken,
+  getProjectDecryptedSecrets,
+  listProjects,
+} from '@/server/repositories/mspRepository';
 import { isMaskedSecretPlaceholder, redactSecretsInText } from '@/server/security/secretVault';
 
 export const dynamic = 'force-dynamic';
@@ -13,10 +22,12 @@ export const dynamic = 'force-dynamic';
 interface IntegrationTestBody {
   kind?: 'github' | 'gitlab' | 'jira' | 'ai';
   projectId?: string;
+  repoId?: string;
   gitProvider?: 'github' | 'gitlab';
   gitlabBaseUrl?: string;
   githubRepo?: string;
   githubToken?: string;
+  clearGithubToken?: boolean;
   jiraSiteUrl?: string;
   jiraEmail?: string;
   jiraApiToken?: string;
@@ -72,12 +83,52 @@ export async function POST(request: Request): Promise<Response> {
     );
   }
 
-  const projectSecrets = body.projectId?.trim()
-    ? await getProjectDecryptedSecrets(auth.ctx.tenantId, body.projectId.trim()).catch(() => null)
+  const projectId = body.projectId?.trim() || '';
+  const projectSecrets = projectId
+    ? await getProjectDecryptedSecrets(auth.ctx.tenantId, projectId).catch(() => null)
     : null;
 
+  let matchedRepo: {
+    id: string;
+    fullName: string;
+    gitProvider?: 'github' | 'gitlab';
+    gitlabBaseUrl?: string;
+    hasTokenOverride?: boolean;
+  } | null = null;
+  let repoTokenOverride = '';
+
+  if (projectId && (kind === 'github' || kind === 'gitlab')) {
+    const projects = await listProjects(auth.ctx.tenantId).catch(() => []);
+    const project = projects.find(
+      (p) => p.id === projectId || p.projectKey.toLowerCase() === projectId.toLowerCase()
+    );
+    if (project && project.repositories.length > 0) {
+      if (body.repoId?.trim()) {
+        matchedRepo = project.repositories.find((r) => r.id === body.repoId!.trim()) || null;
+      }
+      if (!matchedRepo && body.githubRepo?.trim()) {
+        const raw = body.githubRepo.trim().toLowerCase();
+        const normGl = normalizeGitlabRepoSlug(body.githubRepo).repoPath.toLowerCase();
+        matchedRepo =
+          project.repositories.find((r) => {
+            const fn = r.fullName.trim().toLowerCase();
+            return fn === raw || (normGl && fn === normGl);
+          }) || null;
+      }
+      if (matchedRepo?.hasTokenOverride) {
+        repoTokenOverride = await getDecryptedRepoToken(
+          auth.ctx.tenantId,
+          project.id,
+          matchedRepo.id
+        ).catch(() => '');
+      }
+    }
+  }
+
+  const explicitGitToken = cleanSecretInput(body.githubToken);
   const extraSecrets = [
-    cleanSecretInput(body.githubToken),
+    explicitGitToken,
+    repoTokenOverride,
     cleanSecretInput(body.jiraApiToken),
     cleanSecretInput(body.aiApiKey),
     projectSecrets?.githubToken,
@@ -87,25 +138,37 @@ export async function POST(request: Request): Promise<Response> {
   ];
 
   try {
+    const candidateRepo = (
+      body.githubRepo ||
+      matchedRepo?.fullName ||
+      projectSecrets?.githubRepo ||
+      ''
+    ).trim();
     const resolvedGitProvider =
-      kind === 'gitlab'
+      kind === 'gitlab' ||
+      body.gitProvider === 'gitlab' ||
+      isLikelyGitlabUrl(candidateRepo) ||
+      isLikelyGitlabToken(explicitGitToken) ||
+      matchedRepo?.gitProvider === 'gitlab' ||
+      (!body.gitProvider && projectSecrets?.gitProvider === 'gitlab')
         ? 'gitlab'
-        : body.gitProvider || projectSecrets?.gitProvider || 'github';
+        : 'github';
 
     if (kind === 'gitlab' || (kind === 'github' && resolvedGitProvider === 'gitlab')) {
       const repoFullName = (
-        body.githubRepo ||
-        projectSecrets?.githubRepo ||
+        candidateRepo ||
         process.env.GITLAB_PROJECT ||
         ''
       ).trim();
       const token =
-        cleanSecretInput(body.githubToken) ||
-        projectSecrets?.githubToken ||
+        explicitGitToken ||
+        repoTokenOverride ||
+        (!body.clearGithubToken ? projectSecrets?.githubToken : undefined) ||
         (process.env.GITLAB_TOKEN || '').trim() ||
         undefined;
       const baseUrl = (
         body.gitlabBaseUrl ||
+        matchedRepo?.gitlabBaseUrl ||
         projectSecrets?.gitlabBaseUrl ||
         process.env.GITLAB_URL ||
         ''
@@ -124,10 +187,11 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     if (kind === 'github') {
-      const repoFullName = (body.githubRepo || projectSecrets?.githubRepo || '').trim();
+      const repoFullName = candidateRepo;
       const token =
-        cleanSecretInput(body.githubToken) ||
-        projectSecrets?.githubToken ||
+        explicitGitToken ||
+        repoTokenOverride ||
+        (!body.clearGithubToken ? projectSecrets?.githubToken : undefined) ||
         (process.env.GITHUB_TOKEN || '').trim() ||
         undefined;
       const defaultOwner = repoFullName.includes('/')

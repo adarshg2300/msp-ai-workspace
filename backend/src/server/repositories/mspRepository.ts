@@ -29,6 +29,7 @@ import {
   isLikelyGitlabUrl,
   normalizeGitlabBaseUrl,
   normalizeGitlabRepoSlug,
+  resolveGitlabBaseUrl,
 } from '@/server/gitlab/gitlabExecutor';
 import {
   decryptSecret,
@@ -850,9 +851,9 @@ function buildStoredIntegration(params: {
   let githubRepo = rawGithubRepo;
   let gitlabBaseUrl = (incoming.gitlabBaseUrl ?? existing?.gitlabBaseUrl ?? '').trim();
   if (gitProvider === 'gitlab') {
-    const parsedGl = normalizeGitlabRepoSlug(rawGithubRepo);
+    const parsedGl = normalizeGitlabRepoSlug(rawGithubRepo, '', gitlabBaseUrl);
     githubRepo = parsedGl.repoPath || rawGithubRepo;
-    gitlabBaseUrl = normalizeGitlabBaseUrl(gitlabBaseUrl || parsedGl.detectedBaseUrl);
+    gitlabBaseUrl = resolveGitlabBaseUrl(gitlabBaseUrl, parsedGl.detectedBaseUrl);
     if (gitlabBaseUrl) {
       const glUrlCheck = validateExternalHttpsUrl(gitlabBaseUrl);
       if (!glUrlCheck.ok) {
@@ -1315,9 +1316,10 @@ function normalizeAndValidateRepositoryInput(params: {
   let fullName = rawFull;
   let gitlabBaseUrl = '';
   if (gitProvider === 'gitlab') {
-    const parsed = normalizeGitlabRepoSlug(rawFull);
+    const explicitBase = (input.gitlabBaseUrl || projectDefaults.gitlabBaseUrl || '').trim();
+    const parsed = normalizeGitlabRepoSlug(rawFull, '', explicitBase);
     fullName = parsed.repoPath || rawFull;
-    const rawBase = (input.gitlabBaseUrl || parsed.detectedBaseUrl || projectDefaults.gitlabBaseUrl || '').trim();
+    const rawBase = resolveGitlabBaseUrl(explicitBase, parsed.detectedBaseUrl);
     if (rawBase) {
       const check = validateExternalHttpsUrl(rawBase);
       if (!check.ok) {
@@ -1327,7 +1329,7 @@ function normalizeAndValidateRepositoryInput(params: {
     } else {
       gitlabBaseUrl = 'https://gitlab.com';
     }
-    if (!fullName || !fullName.includes('/')) {
+    if (!fullName || (!fullName.includes('/') && !/^\d+$/.test(fullName))) {
       throw new Error(`Invalid GitLab repository path "${rawFull}". Expected group/project.`);
     }
   } else {

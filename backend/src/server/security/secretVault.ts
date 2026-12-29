@@ -293,6 +293,7 @@ export function redactSecretsInText(
   out = out
     .replace(/\b(github_pat_[A-Za-z0-9_]{10,})\b/g, '[REDACTED_GITHUB_PAT]')
     .replace(/\b(gh[pousr]_[A-Za-z0-9_]{10,})\b/g, '[REDACTED_GITHUB_TOKEN]')
+    .replace(/\b(glpat-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED_GITLAB_TOKEN]')
     .replace(/\b(AIza[A-Za-z0-9_-]{16,})\b/g, '[REDACTED_GEMINI_KEY]')
     .replace(/\b(gsk_[A-Za-z0-9_]{12,})\b/g, '[REDACTED_GROQ_KEY]')
     .replace(/\b(sk-ant-[A-Za-z0-9_-]{12,})\b/g, '[REDACTED_ANTHROPIC_KEY]')

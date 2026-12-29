@@ -30,7 +30,11 @@ import {
 import type { IntegrationConnectionState, Project, RepositoryInput } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
-import { normalizeGithubRepoSlug } from '@/lib/utils/github';
+import {
+  detectGitlabUrlInfo,
+  normalizeGithubRepoSlug,
+  resolveFrontendGitlabBaseUrl,
+} from '@/lib/utils/github';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
 import { BranchPolicySelector } from '@/components/shared/BranchPolicySelector';
 import {
@@ -183,14 +187,15 @@ export function ProjectsView() {
     const seenSlugs = new Set<string>();
     for (let i = 0; i < filledDrafts.length; i += 1) {
       const draft = filledDrafts[i];
+      const urlInfo = detectGitlabUrlInfo(draft.fullName);
       const isGitlab =
         draft.gitProvider === 'gitlab' ||
         newCreds.gitProvider === 'gitlab' ||
-        /gitlab/i.test(draft.fullName);
+        urlInfo.isGitlab;
       const slug = isGitlab
         ? draft.fullName.trim()
         : normalizeGithubRepoSlug(draft.fullName, defaultOwner);
-      if (!slug || !slug.includes('/')) {
+      if (!slug || (!slug.includes('/') && !(isGitlab && /^\d+$/.test(slug)))) {
         setFormError(
           `Repository #${i + 1} ("${draft.fullName}") must be in owner/repo format (or paste a full repository URL).`
         );
@@ -223,7 +228,10 @@ export function ProjectsView() {
         label: draft.label.trim(),
         gitProvider: isGitlab ? 'gitlab' : 'github',
         gitlabBaseUrl: isGitlab
-          ? draft.gitlabBaseUrl.trim() || newCreds.gitlabBaseUrl?.trim() || 'https://gitlab.com'
+          ? resolveFrontendGitlabBaseUrl(
+              draft.gitlabBaseUrl.trim() || newCreds.gitlabBaseUrl?.trim(),
+              draft.fullName
+            )
           : '',
         workingBranch: work,
         protectedBranch: prot,
@@ -293,7 +301,10 @@ export function ProjectsView() {
         : 'github';
     const resolvedGitlabBaseUrl =
       resolvedGitProvider === 'gitlab'
-        ? newCreds.gitlabBaseUrl?.trim() || primaryRepo.gitlabBaseUrl || 'https://gitlab.com'
+        ? resolveFrontendGitlabBaseUrl(
+            primaryRepo.gitlabBaseUrl || newCreds.gitlabBaseUrl?.trim(),
+            fullRepoName
+          )
         : '';
     const integrationConfig = {
       gitProvider: resolvedGitProvider as 'github' | 'gitlab',
@@ -532,11 +543,17 @@ export function ProjectsView() {
     setEditCredsSaving(true);
     try {
       const aiPayload = buildAiPayloadFromDraft(editCredsDraft, isProd);
+      const editUrlInfo = detectGitlabUrlInfo(editCredsDraft.githubRepo);
+      const effectiveProvider =
+        editCredsDraft.gitProvider === 'gitlab' || editUrlInfo.isGitlab ? 'gitlab' : 'github';
       const payload = {
-        gitProvider: editCredsDraft.gitProvider || 'github',
+        gitProvider: effectiveProvider,
         gitlabBaseUrl:
-          editCredsDraft.gitProvider === 'gitlab'
-            ? editCredsDraft.gitlabBaseUrl?.trim() || 'https://gitlab.com'
+          effectiveProvider === 'gitlab'
+            ? resolveFrontendGitlabBaseUrl(
+                editCredsDraft.gitlabBaseUrl,
+                editCredsDraft.githubRepo
+              )
             : '',
         githubRepo: editCredsDraft.githubRepo?.trim() || '',
         jiraSiteUrl: editCredsDraft.jiraSiteUrl?.trim() || '',
@@ -1588,7 +1605,24 @@ export function ProjectsView() {
 
               <MultiRepoSetupBuilder
                 repos={newRepos}
-                onChange={setNewRepos}
+                onChange={(nextRepos) => {
+                  setNewRepos(nextRepos);
+                  const first = nextRepos[0];
+                  if (first) {
+                    const info = detectGitlabUrlInfo(first.fullName);
+                    if (info.isGitlab || first.gitProvider === 'gitlab') {
+                      const nextBase = resolveFrontendGitlabBaseUrl(
+                        first.gitlabBaseUrl || newCreds.gitlabBaseUrl,
+                        first.fullName
+                      );
+                      setNewCreds((prev) => ({
+                        ...prev,
+                        gitProvider: 'gitlab',
+                        gitlabBaseUrl: nextBase,
+                      }));
+                    }
+                  }
+                }}
                 defaultOwner={defaultOwner}
                 projectGitToken={newCreds.githubToken}
                 projectGitProvider={newCreds.gitProvider || 'github'}

@@ -94,3 +94,86 @@ export function normalizeGithubRepoSlug(input: string, defaultOwner = ''): strin
 
   return `${owner}/${repo}`;
 }
+
+/**
+ * Detects whether a repository string looks like a GitLab URL (HTTPS, SSH, or schemeless)
+ * and extracts its host base URL (e.g. `https://gitlab.company.com`) so self-hosted
+ * GitLab instances are never accidentally overridden by `https://gitlab.com`.
+ */
+export function detectGitlabUrlInfo(input?: string): {
+  isGitlab: boolean;
+  detectedBaseUrl?: string;
+} {
+  const trimmed = (input || '').trim();
+  if (!trimmed) return { isGitlab: false };
+
+  // 1. HTTPS / HTTP URL
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const hostLower = u.host.toLowerCase();
+      const isGithub = hostLower === 'github.com' || hostLower.endsWith('.github.com');
+      const isGitlab =
+        hostLower.includes('gitlab') ||
+        trimmed.includes('/-/') ||
+        (!isGithub && /git/i.test(hostLower) && !hostLower.includes('bitbucket'));
+      return {
+        isGitlab,
+        detectedBaseUrl: `${u.protocol}//${u.host}`,
+      };
+    } catch {
+      return { isGitlab: /gitlab/i.test(trimmed) };
+    }
+  }
+
+  // 2. SSH URL: git@gitlab.company.com:group/repo.git
+  const sshMatch = trimmed.match(/^(?:ssh:\/\/)?git@([^:/\s]+)(?::\d+)?[:/]/i);
+  if (sshMatch) {
+    const host = sshMatch[1];
+    const hostLower = host.toLowerCase();
+    const isGithub = hostLower === 'github.com' || hostLower.endsWith('.github.com');
+    const isGitlab =
+      hostLower.includes('gitlab') ||
+      (!isGithub && /git/i.test(hostLower) && !hostLower.includes('bitbucket'));
+    return { isGitlab, detectedBaseUrl: `https://${host}` };
+  }
+
+  // 3. Schemeless GitLab URL: gitlab.com/group/repo or gitlab.company.com/group/repo
+  const schemelessMatch = trimmed.match(/^([A-Za-z0-9.-]*gitlab[A-Za-z0-9.-]*)\/(.+)$/i);
+  if (schemelessMatch) {
+    return { isGitlab: true, detectedBaseUrl: `https://${schemelessMatch[1]}` };
+  }
+
+  return {
+    isGitlab: /gitlab/i.test(trimmed) || trimmed.includes('/-/'),
+  };
+}
+
+/**
+ * Resolves the effective GitLab Instance URL on the frontend without clobbering
+ * a self-hosted host embedded in the repo URL with the default `https://gitlab.com`.
+ */
+export function resolveFrontendGitlabBaseUrl(
+  explicitBaseUrl?: string,
+  repoInput?: string
+): string {
+  const explicit = (explicitBaseUrl || '').trim().replace(/\/+$/, '');
+  const { detectedBaseUrl } = detectGitlabUrlInfo(repoInput);
+  if (detectedBaseUrl) {
+    const cleanDetected = detectedBaseUrl.replace(/\/+$/, '');
+    if (!explicit || explicit.toLowerCase() === 'https://gitlab.com') {
+      return cleanDetected;
+    }
+    try {
+      const expHost = new URL(explicit).host.toLowerCase();
+      const detHost = new URL(cleanDetected).host.toLowerCase();
+      if (expHost === detHost) {
+        return explicit;
+      }
+      return cleanDetected;
+    } catch {
+      return cleanDetected;
+    }
+  }
+  return explicit || 'https://gitlab.com';
+}

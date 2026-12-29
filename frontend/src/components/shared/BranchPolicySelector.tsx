@@ -13,7 +13,11 @@ import {
 import type { Project } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { cn } from '@/lib/utils/format';
-import { normalizeGithubRepoSlug } from '@/lib/utils/github';
+import {
+  detectGitlabUrlInfo,
+  normalizeGithubRepoSlug,
+  resolveFrontendGitlabBaseUrl,
+} from '@/lib/utils/github';
 
 interface RepoBranchOption {
   name: string;
@@ -38,19 +42,35 @@ export function BranchPolicySelector({
 }) {
   const { state, updateProjectBranches } = useWorkspace();
   const defaultOwner = state.prodConfig.githubOrg || '';
+  const primaryRepo =
+    project.repositories.find((r) => r.isDefault && r.isActive !== false) ||
+    project.repositories.find((r) => r.isActive !== false) ||
+    project.repositories[0];
 
   const currentWorking =
     project.integrationConfig?.workingBranch?.trim() ||
-    project.repositories[0]?.defaultBranch?.trim() ||
+    primaryRepo?.defaultBranch?.trim() ||
     'develop';
   const currentProtected =
     project.integrationConfig?.protectedBranch?.trim() || 'master';
-  const gitProvider = project.integrationConfig?.gitProvider || 'github';
-  const gitlabBaseUrl = project.integrationConfig?.gitlabBaseUrl?.trim() || '';
   const rawRepoName =
     project.integrationConfig?.githubRepo?.trim() ||
-    project.repositories[0]?.fullName?.trim() ||
+    primaryRepo?.fullName?.trim() ||
     '';
+  const repoUrlInfo = detectGitlabUrlInfo(rawRepoName);
+  const gitProvider =
+    project.integrationConfig?.gitProvider === 'gitlab' ||
+    primaryRepo?.gitProvider === 'gitlab' ||
+    repoUrlInfo.isGitlab
+      ? 'gitlab'
+      : 'github';
+  const gitlabBaseUrl =
+    gitProvider === 'gitlab'
+      ? resolveFrontendGitlabBaseUrl(
+          project.integrationConfig?.gitlabBaseUrl || primaryRepo?.gitlabBaseUrl,
+          rawRepoName
+        )
+      : '';
   const repoFullName =
     gitProvider === 'gitlab'
       ? rawRepoName
@@ -58,7 +78,8 @@ export function BranchPolicySelector({
 
   const [branches, setBranches] = useState<RepoBranchOption[]>(FALLBACK_BRANCHES);
   const [branchSource, setBranchSource] = useState<'github' | 'fallback'>('fallback');
-  const [branchNotice, setBranchNotice] = useState<string | null>(null);
+  const [branchNotice, setBranchNotice] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
+  const [branchSearch, setBranchSearch] = useState('');
   const [loadingBranches, setLoadingBranches] = useState(false);
   const [protectedBranch, setProtectedBranch] = useState(currentProtected);
   const [workingBranch, setWorkingBranch] = useState(currentWorking);
@@ -73,45 +94,71 @@ export function BranchPolicySelector({
     setWorkingBranch(currentWorking);
     setCustomWorking('');
     setCustomProtected('');
+    setBranchSearch('');
     setFeedback(null);
   }, [project.id, currentProtected, currentWorking]);
 
-  const fetchRepoBranches = useCallback(async () => {
+  const fetchRepoBranches = useCallback(async (searchOverride?: string) => {
     if (!repoFullName) return;
     setLoadingBranches(true);
     setBranchNotice(null);
     try {
       const qs = new URLSearchParams({ repo: repoFullName });
       if (project.id) qs.set('projectId', project.id);
+      if (primaryRepo?.id) qs.set('repoId', primaryRepo.id);
       if (gitProvider === 'gitlab') {
         qs.set('gitProvider', 'gitlab');
         if (gitlabBaseUrl) qs.set('gitlabBaseUrl', gitlabBaseUrl);
       }
+      const query = (searchOverride ?? '').trim();
+      if (query) qs.set('search', query);
+
       const res = await fetch(`/api/prod/github/branches?${qs.toString()}`, {
         cache: 'no-store',
       });
-      if (!res.ok) return;
-      const json = await res.json();
-      if (json?.ok && Array.isArray(json.data?.branches) && json.data.branches.length > 0) {
-        setBranches(json.data.branches as RepoBranchOption[]);
-        const live = json.data.source === 'github' || json.data.source === 'gitlab-live';
-        setBranchSource(live ? 'github' : 'fallback');
-        if (live) {
-          setBranchNotice(
-            json.data.warning
-              ? `Loaded ${json.data.branches.length} live branch(es) from ${json.data.repo || repoFullName} — ${json.data.warning}`
-              : `Loaded ${json.data.branches.length} live branch(es) from ${json.data.repo || repoFullName}.`
-          );
-        } else if (json.data.error) {
-          setBranchNotice(`Using default branch presets (${json.data.error}).`);
-        }
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        setBranchSource('fallback');
+        setBranchNotice({
+          tone: 'error',
+          text:
+            json?.error?.message ||
+            `Failed to fetch ${gitProvider === 'gitlab' ? 'GitLab' : 'GitHub'} branches (HTTP ${res.status}).`,
+        });
+        return;
       }
-    } catch {
-      // keep fallback list cleanly
+
+      const list = Array.isArray(json.data?.branches)
+        ? (json.data.branches as RepoBranchOption[])
+        : [];
+      const live = json.data?.source === 'github' || json.data?.source === 'gitlab-live';
+      if (list.length > 0) {
+        setBranches(list);
+      }
+      setBranchSource(live ? 'github' : 'fallback');
+      if (live) {
+        setBranchNotice({
+          tone: json.data?.warning ? 'warn' : 'ok',
+          text: json.data?.warning
+            ? `Loaded ${list.length} live branch(es) from ${json.data.repo || repoFullName} — ${json.data.warning}`
+            : `Loaded ${list.length} live branch(es) from ${json.data.repo || repoFullName}.`,
+        });
+      } else if (json.data?.error) {
+        setBranchNotice({
+          tone: 'error',
+          text: `Could not load live ${gitProvider === 'gitlab' ? 'GitLab' : 'GitHub'} branches: ${json.data.error}`,
+        });
+      }
+    } catch (err) {
+      setBranchSource('fallback');
+      setBranchNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Network error loading repository branches.',
+      });
     } finally {
       setLoadingBranches(false);
     }
-  }, [repoFullName, project.id, gitProvider, gitlabBaseUrl]);
+  }, [repoFullName, project.id, primaryRepo?.id, gitProvider, gitlabBaseUrl]);
 
   useEffect(() => {
     if (expanded && repoFullName) {
@@ -125,8 +172,16 @@ export function BranchPolicySelector({
     if (currentWorking) names.add(currentWorking);
     if (protectedBranch && protectedBranch !== '__custom__') names.add(protectedBranch);
     if (workingBranch && workingBranch !== '__custom__') names.add(workingBranch);
-    return Array.from(names);
-  }, [branches, currentProtected, currentWorking, protectedBranch, workingBranch]);
+    const list = Array.from(names);
+    const q = branchSearch.trim().toLowerCase();
+    if (!q) return list;
+    const filtered = list.filter((n) => n.toLowerCase().includes(q));
+    // Keep currently selected options present so <select> stays valid
+    const keep = new Set(filtered);
+    if (protectedBranch && protectedBranch !== '__custom__') keep.add(protectedBranch);
+    if (workingBranch && workingBranch !== '__custom__') keep.add(workingBranch);
+    return Array.from(keep);
+  }, [branches, currentProtected, currentWorking, protectedBranch, workingBranch, branchSearch]);
 
   const resolvedProtected =
     protectedBranch === '__custom__' ? customProtected.trim() : protectedBranch.trim();
@@ -198,7 +253,7 @@ export function BranchPolicySelector({
               ai/&lt;KEY&gt;-&lt;slug&gt;
             </code>
             <ArrowRight className="h-3 w-3" />
-            <span>PR (Title + Desc)</span>
+            <span>{gitProvider === 'gitlab' ? 'MR' : 'PR'} (Title + Desc)</span>
             <ArrowRight className="h-3 w-3" />
             <code className="rounded bg-emerald-50 px-1.5 py-0.5 font-bold text-emerald-700">
               {currentWorking}
@@ -225,31 +280,50 @@ export function BranchPolicySelector({
         <div className="border-t border-neutral-100 bg-neutral-50/70 p-4 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
             <p className="text-[11px] text-neutral-600">
-              Choose which branch is your <strong>Protected Master</strong> (never auto-merged) and which branch is your <strong>Working Target Branch</strong> (AI creates a NEW <code className="font-mono">ai/*</code> branch off it and opens PRs into it with full title &amp; description).
+              Choose which branch is your <strong>Protected Master</strong> (never auto-merged) and which branch is your <strong>Working Target Branch</strong> (AI creates a NEW <code className="font-mono">ai/*</code> branch off it and opens {gitProvider === 'gitlab' ? 'MRs' : 'PRs'} into it with full title &amp; description).
             </p>
-            <button
-              type="button"
-              disabled={loadingBranches || !repoFullName}
-              onClick={() => void fetchRepoBranches()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-neutral-800 hover:bg-neutral-100 disabled:opacity-50"
-            >
-              <RefreshCw className={cn('h-3 w-3', loadingBranches && 'animate-spin')} />
-              {loadingBranches
-                ? 'Loading...'
-                : branchSource === 'github'
-                ? 'Refresh GitHub Branches'
-                : 'Load GitHub Branches'}
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                type="text"
+                value={branchSearch}
+                onChange={(e) => setBranchSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && gitProvider === 'gitlab') {
+                    e.preventDefault();
+                    void fetchRepoBranches(branchSearch);
+                  }
+                }}
+                placeholder="Search branch..."
+                className="w-36 rounded-lg border border-neutral-300 bg-white px-2 py-1 text-[11px] font-mono text-neutral-800"
+              />
+              <button
+                type="button"
+                disabled={loadingBranches || !repoFullName}
+                onClick={() => void fetchRepoBranches(gitProvider === 'gitlab' ? branchSearch : undefined)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-neutral-800 hover:bg-neutral-100 disabled:opacity-50"
+              >
+                <RefreshCw className={cn('h-3 w-3', loadingBranches && 'animate-spin')} />
+                {loadingBranches
+                  ? 'Loading...'
+                  : branchSource === 'github'
+                  ? `Refresh ${gitProvider === 'gitlab' ? 'GitLab' : 'GitHub'} Branches`
+                  : `Load ${gitProvider === 'gitlab' ? 'GitLab' : 'GitHub'} Branches`}
+              </button>
+            </div>
           </div>
 
           {branchNotice && (
             <p
               className={cn(
                 'mb-3 text-[11px] font-medium',
-                branchSource === 'github' ? 'text-emerald-700' : 'text-amber-700'
+                branchNotice.tone === 'ok'
+                  ? 'text-emerald-700'
+                  : branchNotice.tone === 'error'
+                  ? 'text-rose-700'
+                  : 'text-amber-700'
               )}
             >
-              {branchNotice}
+              {branchNotice.text}
             </p>
           )}
 

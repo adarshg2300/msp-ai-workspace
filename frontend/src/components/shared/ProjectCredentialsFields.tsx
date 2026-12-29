@@ -33,6 +33,10 @@ import {
   generateClientRandomSecret,
   type ClientSecretKind,
 } from '@/lib/utils/secrets';
+import {
+  detectGitlabUrlInfo,
+  resolveFrontendGitlabBaseUrl,
+} from '@/lib/utils/github';
 
 export interface ProjectAiKeyDraft {
   id: string;
@@ -402,13 +406,20 @@ export function ProjectCredentialsFields({
     commitAiKeys(nextList);
   };
 
+  const repoUrlInfo = detectGitlabUrlInfo(draft.githubRepo ?? savedConfig?.githubRepo);
+  const tokenLooksGitlab = Boolean(
+    draft.githubToken?.trim().replace(/^Bearer\s+/i, '').startsWith('glpat-')
+  );
   const gitProvider: GitProviderChoice =
-    draft.gitProvider ?? savedConfig?.gitProvider ?? 'github';
+    draft.gitProvider ??
+    (repoUrlInfo.isGitlab || tokenLooksGitlab ? 'gitlab' : undefined) ??
+    savedConfig?.gitProvider ??
+    'github';
   const isGitlab = gitProvider === 'gitlab';
   const gitlabBaseUrl =
     draft.gitlabBaseUrl !== undefined
       ? draft.gitlabBaseUrl
-      : savedConfig?.gitlabBaseUrl || 'https://gitlab.com';
+      : savedConfig?.gitlabBaseUrl || repoUrlInfo.detectedBaseUrl || 'https://gitlab.com';
 
   const runLiveTest = async (
     kind: 'github' | 'jira' | 'ai',
@@ -427,15 +438,20 @@ export function ProjectCredentialsFields({
     }
     setTestingKind(resultKey);
     try {
+      const targetRepo = draft.githubRepo ?? savedConfig?.githubRepo;
+      const effectiveGitlabUrl = isGitlab
+        ? resolveFrontendGitlabBaseUrl(gitlabBaseUrl, targetRepo)
+        : undefined;
       const payload =
         kind === 'github'
           ? {
               kind: isGitlab ? 'gitlab' : 'github',
               projectId,
               gitProvider,
-              gitlabBaseUrl: isGitlab ? gitlabBaseUrl.trim() || 'https://gitlab.com' : undefined,
-              githubRepo: draft.githubRepo ?? savedConfig?.githubRepo,
+              gitlabBaseUrl: effectiveGitlabUrl,
+              githubRepo: targetRepo,
               githubToken: draft.githubToken?.trim() || undefined,
+              ...(draft.clearGithubToken ? { clearGithubToken: true } : {}),
             }
           : kind === 'jira'
           ? {
@@ -540,7 +556,10 @@ export function ProjectCredentialsFields({
                 onClick={() =>
                   onChange({
                     gitProvider: 'gitlab',
-                    gitlabBaseUrl: gitlabBaseUrl || 'https://gitlab.com',
+                    gitlabBaseUrl: resolveFrontendGitlabBaseUrl(
+                      gitlabBaseUrl,
+                      draft.githubRepo ?? savedConfig?.githubRepo
+                    ),
                   })
                 }
                 className={`rounded px-2 py-0.5 transition ${
@@ -610,10 +629,13 @@ export function ProjectCredentialsFields({
               value={draft.githubRepo ?? ''}
               onChange={(e) => {
                 const val = e.target.value;
-                const looksGitlab = /gitlab/i.test(val);
+                const info = detectGitlabUrlInfo(val);
                 onChange({
                   githubRepo: val,
-                  ...(looksGitlab && !isGitlab ? { gitProvider: 'gitlab' } : {}),
+                  ...(info.isGitlab ? { gitProvider: 'gitlab' as const } : {}),
+                  ...(info.isGitlab && info.detectedBaseUrl
+                    ? { gitlabBaseUrl: resolveFrontendGitlabBaseUrl(gitlabBaseUrl, val) }
+                    : {}),
                 });
               }}
               placeholder={isGitlab ? 'group/project or https://gitlab.com/group/project' : 'owner/repo-name'}
@@ -666,11 +688,19 @@ export function ProjectCredentialsFields({
               value={draft.githubToken ?? ''}
               onChange={(e) => {
                 const val = e.target.value;
-                const looksGitlabToken = val.trim().startsWith('glpat-');
+                const looksGitlabToken = val.trim().replace(/^Bearer\s+/i, '').startsWith('glpat-');
                 onChange({
                   githubToken: val,
                   clearGithubToken: false,
-                  ...(looksGitlabToken && !isGitlab ? { gitProvider: 'gitlab' } : {}),
+                  ...(looksGitlabToken && !isGitlab
+                    ? {
+                        gitProvider: 'gitlab' as const,
+                        gitlabBaseUrl: resolveFrontendGitlabBaseUrl(
+                          gitlabBaseUrl,
+                          draft.githubRepo ?? savedConfig?.githubRepo
+                        ),
+                      }
+                    : {}),
                 });
               }}
               placeholder={

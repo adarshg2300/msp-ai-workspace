@@ -10,6 +10,8 @@ import {
   verifyGitlabCredentials,
 } from '@/server/gitlab/gitlabExecutor';
 import { POST as postGitlabWebhook } from '@/routes/webhooks/gitlab';
+import { POST as postIntegrationsTest } from '@/routes/prod/integrationsTest';
+import { POST as postGithubBranches } from '@/routes/prod/githubBranches';
 import { resetMemoryStoreForTest } from '@/server/repositories/mspRepository';
 
 function mockJsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -287,5 +289,247 @@ describe('GitLab Integration — Executor & Webhook Suite', () => {
     expect(blockedRes.status).toBe(403);
     const blockedJson = await blockedRes.json();
     expect(blockedJson.error.code).toBe('FORBIDDEN_TARGET_BRANCH');
+  });
+});
+
+// Additional regression tests for GitLab branch fetching & token verification
+describe('GitLab Integration — Branch Fetch & Token Verification Regressions', () => {
+  beforeEach(() => {
+    resetMemoryStoreForTest();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('parses schemeless URLs, subpath hosts, numeric IDs, and subpath-named repos cleanly', () => {
+    expect(normalizeGitlabRepoSlug('gitlab.com/acme/payments-api')).toEqual({
+      repoPath: 'acme/payments-api',
+      detectedBaseUrl: 'https://gitlab.com',
+    });
+
+    expect(normalizeGitlabRepoSlug('gitlab.company.com/team/sub/service.git')).toEqual({
+      repoPath: 'team/sub/service',
+      detectedBaseUrl: 'https://gitlab.company.com',
+    });
+
+    expect(
+      normalizeGitlabRepoSlug(
+        'https://git.company.com/gitlab/team/app/-/branches',
+        '',
+        'https://git.company.com/gitlab'
+      )
+    ).toEqual({
+      repoPath: 'team/app',
+      detectedBaseUrl: 'https://git.company.com/gitlab',
+    });
+
+    expect(normalizeGitlabRepoSlug('12345678')).toEqual({
+      repoPath: '12345678',
+    });
+
+    expect(normalizeGitlabRepoSlug('https://gitlab.com/my-org/pipelines')).toEqual({
+      repoPath: 'my-org/pipelines',
+      detectedBaseUrl: 'https://gitlab.com',
+    });
+  });
+
+  it('prefers self-hosted host embedded in repo URL over default https://gitlab.com during verify and branch fetch', async () => {
+    const calledUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const s = String(url);
+        calledUrls.push(s);
+        if (s === 'https://gitlab.company.com/api/v4/user') {
+          return mockJsonResponse({ username: 'selfhosted-bot' });
+        }
+        if (s === 'https://gitlab.company.com/api/v4/projects/team%2Fmobile-app') {
+          return mockJsonResponse({
+            id: 77,
+            path_with_namespace: 'team/mobile-app',
+            default_branch: 'main',
+            permissions: { project_access: { access_level: 40 } },
+          });
+        }
+        if (s.startsWith('https://gitlab.company.com/api/v4/projects/team%2Fmobile-app/repository/branches')) {
+          return mockJsonResponse([
+            { name: 'main', protected: true, commit: { id: '1111aaaa' } },
+            { name: 'develop', protected: false, commit: { id: '2222bbbb' } },
+          ]);
+        }
+        return mockJsonResponse({ message: 'Wrong host' }, 404);
+      })
+    );
+
+    const verifyRes = await verifyGitlabCredentials({
+      gitlabToken: 'glpat-selfhosted-secret',
+      repoFullName: 'https://gitlab.company.com/team/mobile-app',
+      baseUrl: 'https://gitlab.com',
+    });
+    expect(verifyRes.ok).toBe(true);
+    expect(verifyRes.login).toBe('selfhosted-bot');
+    expect(verifyRes.repo).toBe('team/mobile-app');
+
+    const branchRes = await listGitlabRepoBranches(
+      'https://gitlab.company.com/team/mobile-app',
+      'glpat-selfhosted-secret',
+      'https://gitlab.com'
+    );
+    expect(branchRes.ok).toBe(true);
+    expect(branchRes.source).toBe('gitlab-live');
+    expect(branchRes.branches.map((b) => b.name)).toEqual(['main', 'develop']);
+    expect(calledUrls.every((u) => u.startsWith('https://gitlab.company.com/'))).toBe(true);
+  });
+
+  it('falls back to Authorization: Bearer for OAuth2 tokens and supports Project Access Tokens when /user returns 403', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const s = String(url);
+        const headers = (init?.headers || {}) as Record<string, string>;
+        if (headers['PRIVATE-TOKEN'] === 'oauth-token-123') {
+          return mockJsonResponse({ message: '401 Unauthorized' }, 401);
+        }
+        if (headers.Authorization === 'Bearer oauth-token-123') {
+          if (s.endsWith('/api/v4/user')) {
+            return mockJsonResponse({ message: '403 Forbidden - insufficient_scope' }, 403);
+          }
+          if (s.endsWith('/api/v4/personal_access_tokens/self')) {
+            return mockJsonResponse({
+              name: 'project-deploy-token',
+              active: true,
+              revoked: false,
+              scopes: ['api', 'write_repository'],
+            });
+          }
+          if (s.includes('/api/v4/projects/team%2Fapi')) {
+            return mockJsonResponse({
+              id: 99,
+              path_with_namespace: 'team/api',
+              default_branch: 'main',
+            });
+          }
+        }
+        return mockJsonResponse({ message: 'Unauthorized' }, 401);
+      })
+    );
+
+    const res = await verifyGitlabCredentials({
+      gitlabToken: 'Bearer oauth-token-123',
+      repoFullName: 'team/api',
+      baseUrl: 'https://gitlab.com',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.login).toBe('project-deploy-token');
+    expect(res.repo).toBe('team/api');
+  });
+
+  it('falls back to numeric project ID search when %2F-encoded project path returns 404 behind proxies', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const s = String(url);
+        if (s.includes('/api/v4/projects/group%2Fsub%2Fweb')) {
+          return mockJsonResponse({ message: '404 Project Not Found' }, 404);
+        }
+        if (s.includes('/api/v4/projects?search=web')) {
+          return mockJsonResponse([
+            { id: 4251, path_with_namespace: 'group/sub/web', default_branch: 'main' },
+          ]);
+        }
+        if (s.includes('/api/v4/projects/4251/repository/branches')) {
+          return mockJsonResponse([
+            { name: 'main', protected: true, commit: { id: 'abc123' } },
+            { name: 'staging', protected: false, commit: { id: 'def456' } },
+          ]);
+        }
+        return mockJsonResponse({ message: 'Not found' }, 404);
+      })
+    );
+
+    const res = await listGitlabRepoBranches(
+      'group/sub/web',
+      'glpat-proxy-token',
+      'https://gitlab.company.com',
+      { search: 'stag' }
+    );
+    expect(res.ok).toBe(true);
+    expect(res.source).toBe('gitlab-live');
+    expect(res.branches.map((b) => b.name)).toEqual(['main', 'staging']);
+  });
+
+  it('handles HTML SSO redirects cleanly and auto-detects GitLab in /api/prod/integrations/test and /api/prod/github/branches', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const s = String(url);
+        if (s.startsWith('https://sso-gitlab.example.com/')) {
+          return new Response('<!DOCTYPE html><html><body>Sign in</body></html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html' },
+          });
+        }
+        if (s === 'https://gitlab.com/api/v4/user') {
+          return mockJsonResponse({ username: 'auto-gl-user' });
+        }
+        if (s === 'https://gitlab.com/api/v4/projects/mygroup%2Fmyrepo') {
+          return mockJsonResponse({
+            id: 101,
+            path_with_namespace: 'mygroup/myrepo',
+            default_branch: 'main',
+          });
+        }
+        if (s.startsWith('https://gitlab.com/api/v4/projects/mygroup%2Fmyrepo/repository/branches')) {
+          return mockJsonResponse([{ name: 'develop', protected: false, commit: { id: '9999' } }]);
+        }
+        return mockJsonResponse({ message: 'Not found' }, 404);
+      })
+    );
+
+    const htmlRes = await verifyGitlabCredentials({
+      gitlabToken: 'glpat-html-test',
+      repoFullName: 'https://sso-gitlab.example.com/team/repo',
+    });
+    expect(htmlRes.ok).toBe(false);
+    expect(htmlRes.message).toMatch(/HTML/i);
+
+    // Even if frontend sends kind='github' without gitProvider, glpat- token routes to GitLab cleanly
+    const testReq = new Request('http://127.0.0.1:4000/api/prod/integrations/test', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({
+        kind: 'github',
+        githubRepo: 'mygroup/myrepo',
+        githubToken: 'glpat-auto-detected-12345',
+      }),
+    });
+    const testResp = await postIntegrationsTest(testReq);
+    const testJson = await testResp.json();
+    expect(testResp.status).toBe(200);
+    expect(testJson.data.kind).toBe('gitlab');
+    expect(testJson.data.ok).toBe(true);
+    expect(testJson.data.login).toBe('auto-gl-user');
+
+    const branchReq = new Request('http://127.0.0.1:4000/api/prod/github/branches', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({
+        repo: 'mygroup/myrepo',
+        githubToken: 'glpat-auto-detected-12345',
+      }),
+    });
+    const branchResp = await postGithubBranches(branchReq);
+    const branchJson = await branchResp.json();
+    expect(branchResp.status).toBe(200);
+    expect(branchJson.data.source).toBe('gitlab-live');
+    expect(branchJson.data.branches[0].name).toBe('develop');
   });
 });

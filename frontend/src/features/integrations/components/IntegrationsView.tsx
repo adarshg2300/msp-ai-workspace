@@ -31,6 +31,10 @@ import {
 import type { IntegrationConnectionState, ProjectIntegrationConfig } from '@/domain/models/types';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { formatDateTime } from '@/lib/utils/format';
+import {
+  detectGitlabUrlInfo,
+  resolveFrontendGitlabBaseUrl,
+} from '@/lib/utils/github';
 import { generateClientRandomSecret, type ClientSecretKind } from '@/lib/utils/secrets';
 import { WebhookSimulator } from '@/components/integrations/WebhookSimulator';
 import { InfoTooltip } from '@/components/shared/InfoTooltip';
@@ -260,9 +264,15 @@ export function IntegrationsView() {
     setEditError(null);
     try {
       const aiPayload = buildAiPayloadFromDraft(editForm, true);
+      const editUrlInfo = detectGitlabUrlInfo(editForm.githubRepo);
+      const effectiveProvider =
+        editForm.gitProvider === 'gitlab' || editUrlInfo.isGitlab ? 'gitlab' : 'github';
       const payload: Partial<ProjectIntegrationConfig> = {
-        gitProvider: editForm.gitProvider || 'github',
-        gitlabBaseUrl: editForm.gitProvider === 'gitlab' ? editForm.gitlabBaseUrl?.trim() || 'https://gitlab.com' : '',
+        gitProvider: effectiveProvider,
+        gitlabBaseUrl:
+          effectiveProvider === 'gitlab'
+            ? resolveFrontendGitlabBaseUrl(editForm.gitlabBaseUrl, editForm.githubRepo)
+            : '',
         githubRepo: editForm.githubRepo?.trim() || '',
         jiraSiteUrl: editForm.jiraSiteUrl?.trim() || '',
         jiraProjectKey: editForm.jiraProjectKey?.trim() || '',
