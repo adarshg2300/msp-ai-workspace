@@ -6,7 +6,7 @@ export interface AppBuildInfo {
   startedAt: string;
 }
 
-const APP_VERSION = (process.env.APP_VERSION || '2.1.0').trim();
+const APP_VERSION = (process.env.APP_VERSION || '2.1.1').trim();
 const SERVER_STARTED_AT = new Date().toISOString();
 
 export function getBuildInfo(): AppBuildInfo {

@@ -1,6 +1,6 @@
 {
   "name": "msp-backend",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "description": "MSP AI WORKSPACE — Standalone Backend API & Multi-Agent Orchestrator Server",
   "scripts": {

@@ -131,7 +131,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const appVersion = prodLive.build?.version || process.env.NEXT_PUBLIC_APP_VERSION || '2.1.0';
+  const appVersion = prodLive.build?.version || process.env.NEXT_PUBLIC_APP_VERSION || '2.1.1';
   const buildShortCommit = prodLive.build?.shortCommit || null;
   const buildCommit = prodLive.build?.commit || null;
   const buildBranch = prodLive.build?.branch || null;

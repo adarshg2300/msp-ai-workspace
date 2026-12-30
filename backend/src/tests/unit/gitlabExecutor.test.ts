@@ -532,4 +532,142 @@ describe('GitLab Integration — Branch Fetch & Token Verification Regressions',
     expect(branchJson.data.source).toBe('gitlab-live');
     expect(branchJson.data.branches[0].name).toBe('develop');
   });
+
+  it('auto-resolves subgroup or display-name mismatch via group projects lookup (include_subgroups=true)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const s = String(url);
+        if (s.includes('/api/v4/projects/msp-automation%2Fweb')) {
+          return mockJsonResponse({ message: '404 Project Not Found' }, 404);
+        }
+        if (s.includes('/api/v4/groups/msp-automation/projects?include_subgroups=true')) {
+          return mockJsonResponse([
+            {
+              id: 201,
+              name: 'Mobility',
+              path: 'mobility',
+              path_with_namespace: 'msp-automation/mobility',
+              default_branch: 'main',
+            },
+            {
+              id: 202,
+              name: 'WEB',
+              path: 'web-portal',
+              path_with_namespace: 'msp-automation/web-portal',
+              default_branch: 'main',
+            },
+          ]);
+        }
+        if (s.includes('/api/v4/projects/202/repository/branches')) {
+          return mockJsonResponse([
+            { name: 'main', protected: true, commit: { id: 'aaa111' } },
+            { name: 'develop', protected: false, commit: { id: 'bbb222' } },
+            { name: 'staging', protected: false, commit: { id: 'ccc333' } },
+          ]);
+        }
+        return mockJsonResponse({ message: '404 Project Not Found' }, 404);
+      })
+    );
+
+    const res = await listGitlabRepoBranches(
+      'msp-automation/web',
+      'glpat-group-token-12345',
+      'https://gitlab.com'
+    );
+    expect(res.ok).toBe(true);
+    expect(res.source).toBe('gitlab-live');
+    expect(res.repo).toBe('msp-automation/web-portal');
+    expect(res.branches.map((b) => b.name)).toEqual(['main', 'develop', 'staging']);
+    expect(res.warning).toMatch(/msp-automation\/web-portal/);
+  });
+
+  it('returns suggestedRepos when path is wrong and detects single-project Project Access Token on 404', async () => {
+    // Case 1: Multiple projects in group -> returns clickable suggestedRepos
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const s = String(url);
+        if (s.includes('/api/v4/groups/msp-automation/projects?include_subgroups=true')) {
+          return mockJsonResponse([
+            { id: 1, name: 'Mobility', path: 'mobility', path_with_namespace: 'msp-automation/mobility' },
+            { id: 2, name: 'Web Frontend', path: 'msp-web-app', path_with_namespace: 'msp-automation/msp-web-app' },
+          ]);
+        }
+        if (s.includes('/api/v4/projects?membership=true')) {
+          return mockJsonResponse([
+            { id: 1, name: 'Mobility', path: 'mobility', path_with_namespace: 'msp-automation/mobility' },
+            { id: 2, name: 'Web Frontend', path: 'msp-web-app', path_with_namespace: 'msp-automation/msp-web-app' },
+          ]);
+        }
+        return mockJsonResponse({ message: '404 Project Not Found' }, 404);
+      })
+    );
+
+    const wrongSlugRes = await listGitlabRepoBranches(
+      'msp-automation/web',
+      'glpat-group-token-12345',
+      'https://gitlab.com'
+    );
+    expect(wrongSlugRes.ok).toBe(false);
+    expect(wrongSlugRes.suggestedRepos).toEqual([
+      'msp-automation/mobility',
+      'msp-automation/msp-web-app',
+    ]);
+    expect(wrongSlugRes.error).toContain('msp-automation/msp-web-app');
+
+    // Case 2: Token only has access to 1 repo (Project Access Token for mobility)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const s = String(url);
+        if (s.includes('/api/v4/projects?membership=true&per_page=25')) {
+          return mockJsonResponse([
+            { id: 1, name: 'Mobility', path: 'mobility', path_with_namespace: 'msp-automation/mobility' },
+          ]);
+        }
+        return mockJsonResponse({ message: '404 Project Not Found' }, 404);
+      })
+    );
+
+    const singleTokenRes = await listGitlabRepoBranches(
+      'msp-automation/web',
+      'glpat-mobility-only-token',
+      'https://gitlab.com'
+    );
+    expect(singleTokenRes.ok).toBe(false);
+    expect(singleTokenRes.singleRepoTokenHint).toMatch(/msp-automation\/mobility/);
+    expect(singleTokenRes.error).toMatch(/single-project|Group Access Token|per-repo token/i);
+  });
+
+  it('handles freshly created empty GitLab repos gracefully without returning 404 Project Not Found', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL) => {
+        const s = String(url);
+        if (s === 'https://gitlab.com/api/v4/projects/msp-automation%2Fweb') {
+          return mockJsonResponse({
+            id: 555,
+            path_with_namespace: 'msp-automation/web',
+            default_branch: 'main',
+            empty_repo: true,
+          });
+        }
+        if (s.includes('/repository/branches')) {
+          return mockJsonResponse({ message: '404 Not Found' }, 404);
+        }
+        return mockJsonResponse({ message: 'Not found' }, 404);
+      })
+    );
+
+    const res = await listGitlabRepoBranches(
+      'msp-automation/web',
+      'glpat-valid-token',
+      'https://gitlab.com'
+    );
+    expect(res.ok).toBe(true);
+    expect(res.source).toBe('gitlab-live');
+    expect(res.branches).toEqual([{ name: 'main', protected: true }]);
+    expect(res.warning).toMatch(/no commits yet/i);
+  });
 });

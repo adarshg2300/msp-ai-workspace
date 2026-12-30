@@ -448,31 +448,93 @@ function encodeProjectId(repoPath: string): string {
 
 interface GitlabProjectRecord {
   id?: number;
+  name?: string;
+  name_with_namespace?: string;
   path?: string;
   path_with_namespace?: string;
   default_branch?: string;
+  empty_repo?: boolean;
+  repository_access_level?: string;
   permissions?: {
     project_access?: { access_level?: number } | null;
     group_access?: { access_level?: number } | null;
   };
 }
 
+function normalizeDisplayPath(input?: string): string {
+  return (input || '')
+    .replace(/\s*\/\s*/g, '/')
+    .trim()
+    .toLowerCase();
+}
+
+function findMatchingGitlabProject(
+  candidates: GitlabProjectRecord[],
+  repoPath: string
+): { project: GitlabProjectRecord; resolvedFromAlias: boolean } | null {
+  const targetLower = repoPath.toLowerCase();
+  const exact = candidates.find(
+    (p) => p.id && (p.path_with_namespace || '').toLowerCase() === targetLower
+  );
+  if (exact) return { project: exact, resolvedFromAlias: false };
+
+  const segments = repoPath.split('/').filter(Boolean);
+  if (segments.length < 2) return null;
+  const namespaceLower = segments.slice(0, -1).join('/').toLowerCase();
+  const slugLower = segments[segments.length - 1].toLowerCase();
+
+  const inNamespace = candidates.filter((p) => {
+    const full = (p.path_with_namespace || '').toLowerCase();
+    return Boolean(p.id) && full.startsWith(`${namespaceLower}/`);
+  });
+
+  // 1. Unique subgroup match inside the same namespace (e.g. msp-automation/frontend/web for msp-automation/web)
+  const subgroupMatches = inNamespace.filter(
+    (p) => (p.path || '').trim().toLowerCase() === slugLower
+  );
+  if (subgroupMatches.length === 1) {
+    return { project: subgroupMatches[0], resolvedFromAlias: true };
+  }
+
+  // 2. Unique display-name match inside the same namespace (e.g. Display Name "WEB" with URL slug msp-automation/msp-web)
+  const displayNameMatches = inNamespace.filter(
+    (p) => (p.name || '').trim().toLowerCase() === slugLower
+  );
+  if (displayNameMatches.length === 1) {
+    return { project: displayNameMatches[0], resolvedFromAlias: true };
+  }
+
+  // 3. Unique name_with_namespace match (ignoring spaces around `/`)
+  const fullDisplayMatches = candidates.filter(
+    (p) => Boolean(p.id) && normalizeDisplayPath(p.name_with_namespace) === targetLower
+  );
+  if (fullDisplayMatches.length === 1) {
+    return { project: fullDisplayMatches[0], resolvedFromAlias: true };
+  }
+
+  return null;
+}
+
 /**
- * Resolves a GitLab project by encoded path (`group%2Fproject`), and if a reverse proxy
- * or case mismatch causes HTTP 404 on `%2F`, falls back to searching `/api/v4/projects?search=...`
- * and returning its numeric project ID so subsequent branch/file API calls work reliably.
+ * Resolves a GitLab project by encoded path (`group%2Fproject`), and if a reverse proxy,
+ * subgroup, display-name mismatch, or casing difference causes HTTP 404 on `%2F`, falls back
+ * to group project listing (`include_subgroups=true`) and membership-scoped search to resolve
+ * its numeric project ID or return actionable accessible-project suggestions.
  */
 async function resolveGitlabProject(params: {
   baseUrl: string;
   repoPath: string;
   token: string;
   authMode?: GitlabAuthMode;
+  skipDirect?: boolean;
+  directError?: { status: number; message: string; isHtml?: boolean };
 }): Promise<
   | {
       ok: true;
       project: GitlabProjectRecord;
       projectIdForApi: string;
       authMode: GitlabAuthMode;
+      resolvedFromAlias?: boolean;
     }
   | {
       ok: false;
@@ -480,66 +542,170 @@ async function resolveGitlabProject(params: {
       message: string;
       isHtml?: boolean;
       authMode: GitlabAuthMode;
+      suggestedRepos?: string[];
+      singleRepoTokenHint?: string;
     }
 > {
   const { baseUrl, repoPath, token } = params;
   const directEncoded = encodeProjectId(repoPath);
-  const direct = await fetchGitlabAuthed(
-    `${baseUrl}/api/v4/projects/${directEncoded}`,
-    token,
-    {},
-    params.authMode ?? (token ? 'private-token' : 'none')
-  );
+  let activeAuthMode: GitlabAuthMode = params.authMode ?? (token ? 'private-token' : 'none');
+  let directStatus = params.directError?.status ?? 404;
+  let directErrMsg = params.directError?.message ?? '404 Project Not Found';
+  let directIsHtml = params.directError?.isHtml ?? false;
 
-  if (direct.res.ok) {
-    const parsed = await safeParseGitlabJson<GitlabProjectRecord>(direct.res);
-    if (!parsed.ok) {
+  if (!params.skipDirect) {
+    const direct = await fetchGitlabAuthed(
+      `${baseUrl}/api/v4/projects/${directEncoded}`,
+      token,
+      {},
+      activeAuthMode
+    );
+    activeAuthMode = direct.authMode;
+
+    if (direct.res.ok) {
+      const parsed = await safeParseGitlabJson<GitlabProjectRecord>(direct.res);
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          status: 502,
+          isHtml: parsed.isHtml,
+          message: parsed.message,
+          authMode: direct.authMode,
+        };
+      }
+      const idForApi = parsed.data.id ? String(parsed.data.id) : directEncoded;
       return {
-        ok: false,
-        status: 502,
-        isHtml: parsed.isHtml,
-        message: parsed.message,
+        ok: true,
+        project: parsed.data,
+        projectIdForApi: idForApi,
         authMode: direct.authMode,
       };
     }
-    const idForApi = parsed.data.id ? String(parsed.data.id) : directEncoded;
-    return {
-      ok: true,
-      project: parsed.data,
-      projectIdForApi: idForApi,
-      authMode: direct.authMode,
-    };
+
+    const directErrText = await direct.res.text();
+    directStatus = direct.res.status;
+    directErrMsg = parseGitlabErrorMessage(directErrText);
+    directIsHtml = looksLikeHtmlBody(directErrText, direct.res.headers?.get?.('content-type'));
   }
 
-  const directErrText = await direct.res.text();
-  const directErrMsg = parseGitlabErrorMessage(directErrText);
+  // Fallback for reverse proxies (`%2F`), casing differences, subgroups, or Display Name vs URL slug mismatch
+  if (directStatus === 404 && repoPath.includes('/')) {
+    const segments = repoPath.split('/').filter(Boolean);
+    const projectSlug = segments[segments.length - 1] || repoPath;
+    const namespace = segments.slice(0, -1).join('/');
+    const namespaceLower = namespace.toLowerCase();
 
-  // Fallback for reverse proxies (Apache/Nginx) that break on `%2F` or casing differences
-  if (direct.res.status === 404 && repoPath.includes('/')) {
-    const projectSlug = repoPath.split('/').pop() || repoPath;
+    const candidateMap = new Map<string, GitlabProjectRecord>();
+    const addCandidates = (list: GitlabProjectRecord[]) => {
+      for (const p of list) {
+        const key = p.id ? `id:${p.id}` : (p.path_with_namespace || '').toLowerCase();
+        if (key && !candidateMap.has(key)) {
+          candidateMap.set(key, p);
+        }
+      }
+    };
+
     try {
-      const searchCall = await fetchGitlabAuthed(
-        `${baseUrl}/api/v4/projects?search=${encodeURIComponent(projectSlug)}&per_page=20`,
-        token,
-        {},
-        direct.authMode
-      );
-      if (searchCall.res.ok) {
+      const searchUrl = token
+        ? `${baseUrl}/api/v4/projects?search=${encodeURIComponent(projectSlug)}&membership=true&per_page=50`
+        : `${baseUrl}/api/v4/projects?search=${encodeURIComponent(projectSlug)}&per_page=20`;
+      const groupUrl = `${baseUrl}/api/v4/groups/${encodeURIComponent(namespace)}/projects?include_subgroups=true&per_page=100`;
+
+      const [groupCall, searchCall] = await Promise.all([
+        fetchGitlabAuthed(groupUrl, token, {}, activeAuthMode).catch(() => null),
+        fetchGitlabAuthed(searchUrl, token, {}, activeAuthMode).catch(() => null),
+      ]);
+
+      if (groupCall?.res.ok) {
+        activeAuthMode = groupCall.authMode;
+        const groupParsed = await safeParseGitlabJson<GitlabProjectRecord[]>(groupCall.res);
+        if (groupParsed.ok && Array.isArray(groupParsed.data)) {
+          addCandidates(groupParsed.data);
+        }
+      }
+
+      if (searchCall?.res.ok) {
+        activeAuthMode = searchCall.authMode;
         const searchParsed = await safeParseGitlabJson<GitlabProjectRecord[]>(searchCall.res);
         if (searchParsed.ok && Array.isArray(searchParsed.data)) {
-          const targetLower = repoPath.toLowerCase();
-          const matched = searchParsed.data.find(
-            (p) => (p.path_with_namespace || '').toLowerCase() === targetLower
-          );
-          if (matched && matched.id) {
-            return {
-              ok: true,
-              project: matched,
-              projectIdForApi: String(matched.id),
-              authMode: searchCall.authMode,
-            };
+          addCandidates(searchParsed.data);
+        }
+      }
+
+      const candidates = Array.from(candidateMap.values());
+      const matched = findMatchingGitlabProject(candidates, repoPath);
+      if (matched && matched.project.id) {
+        return {
+          ok: true,
+          project: matched.project,
+          projectIdForApi: String(matched.project.id),
+          authMode: activeAuthMode,
+          resolvedFromAlias: matched.resolvedFromAlias,
+        };
+      }
+
+      // If still not found and authenticated, inspect token's accessible projects to give exact diagnostics
+      let membershipList: GitlabProjectRecord[] = [];
+      if (token) {
+        const memCall = await fetchGitlabAuthed(
+          `${baseUrl}/api/v4/projects?membership=true&per_page=25`,
+          token,
+          {},
+          activeAuthMode
+        ).catch(() => null);
+        if (memCall?.res.ok) {
+          activeAuthMode = memCall.authMode;
+          const memParsed = await safeParseGitlabJson<GitlabProjectRecord[]>(memCall.res);
+          if (memParsed.ok && Array.isArray(memParsed.data)) {
+            membershipList = memParsed.data;
+            addCandidates(membershipList);
+            const lateMatch = findMatchingGitlabProject(Array.from(candidateMap.values()), repoPath);
+            if (lateMatch && lateMatch.project.id) {
+              return {
+                ok: true,
+                project: lateMatch.project,
+                projectIdForApi: String(lateMatch.project.id),
+                authMode: activeAuthMode,
+                resolvedFromAlias: lateMatch.resolvedFromAlias,
+              };
+            }
           }
         }
+      }
+
+      const allPaths = Array.from(candidateMap.values())
+        .map((p) => (p.path_with_namespace || '').trim())
+        .filter(Boolean);
+      const sameNamespacePaths = allPaths.filter((p) =>
+        p.toLowerCase().startsWith(`${namespaceLower}/`)
+      );
+      const otherPaths = allPaths.filter(
+        (p) => !p.toLowerCase().startsWith(`${namespaceLower}/`)
+      );
+      const suggestedRepos = [...sameNamespacePaths, ...otherPaths].slice(0, 8);
+
+      // Detect single-repo Project Access Token (token can only see 1 project, e.g. msp-automation/mobility)
+      let singleRepoTokenHint: string | undefined;
+      if (token && membershipList.length === 1 && membershipList[0].path_with_namespace) {
+        const onlyPath = membershipList[0].path_with_namespace;
+        if (onlyPath.toLowerCase() !== repoPath.toLowerCase()) {
+          singleRepoTokenHint = `This token only has access to "${onlyPath}" (likely a single-project GitLab Access Token). Use a Group Access Token for "${namespace}", a Personal Access Token (PAT), or add a per-repo token for "${repoPath}".`;
+        }
+      }
+
+      if (singleRepoTokenHint || suggestedRepos.length > 0) {
+        const detail = singleRepoTokenHint
+          ? `${directErrMsg}. ${singleRepoTokenHint}`
+          : `${directErrMsg}. Accessible projects found: ${suggestedRepos.slice(0, 6).join(', ')}.`;
+        return {
+          ok: false,
+          status: directStatus,
+          isHtml: directIsHtml,
+          message: detail,
+          authMode: activeAuthMode,
+          suggestedRepos,
+          singleRepoTokenHint,
+        };
       }
     } catch {
       // fall through to original 404 response
@@ -548,10 +714,10 @@ async function resolveGitlabProject(params: {
 
   return {
     ok: false,
-    status: direct.res.status,
-    isHtml: looksLikeHtmlBody(directErrText, direct.res.headers?.get?.('content-type')),
+    status: directStatus,
+    isHtml: directIsHtml,
     message: directErrMsg,
-    authMode: direct.authMode,
+    authMode: activeAuthMode,
   };
 }
 
@@ -769,6 +935,8 @@ export async function listGitlabRepoBranches(
   source: 'gitlab-live' | 'fallback';
   warning?: string;
   error?: string;
+  suggestedRepos?: string[];
+  singleRepoTokenHint?: string;
 }> {
   const parsed = normalizeGitlabRepoSlug(repoFullName, '', baseUrlInput || '');
   const baseUrl = resolveGitlabBaseUrl(baseUrlInput, parsed.detectedBaseUrl);
@@ -798,6 +966,11 @@ export async function listGitlabRepoBranches(
     let resolvedRepoPath = parsed.repoPath;
     let workingAuthMode: GitlabAuthMode = token ? 'private-token' : 'none';
     let warning: string | undefined;
+    let projectFound = false;
+    let isEmptyRepo = false;
+    let suggestedRepos: string[] | undefined;
+    let singleRepoTokenHint: string | undefined;
+    let resolvedErrMsg: string | undefined;
 
     // 1. Fetch project metadata + branches in parallel first (fast path)
     const [projCall, branchCallInitial] = await Promise.all([
@@ -811,29 +984,57 @@ export async function listGitlabRepoBranches(
     if (projCall.res.ok) {
       const projParsed = await safeParseGitlabJson<GitlabProjectRecord>(projCall.res);
       if (projParsed.ok) {
+        projectFound = true;
         defaultBranch = projParsed.data.default_branch;
+        isEmptyRepo = Boolean(projParsed.data.empty_repo);
         if (projParsed.data.path_with_namespace) {
           resolvedRepoPath = projParsed.data.path_with_namespace;
         }
         if (projParsed.data.id) {
-          projectIdForApi = String(projParsed.data.id);
+          const numericId = String(projParsed.data.id);
+          projectIdForApi = numericId;
+          // If encoded path failed on branches but project metadata succeeded, retry branches using numeric ID
+          if (!branchRes.ok && branchRes.status === 404) {
+            const retryById = await fetchGitlabAuthed(
+              buildBranchUrl(numericId),
+              token,
+              {},
+              projCall.authMode
+            );
+            branchRes = retryById.res;
+            workingAuthMode = retryById.authMode;
+          }
         }
       }
     }
 
-    // 2. If `%2F`-encoded path returned 404, try resolving the project via search to get its numeric ID
-    if (!branchRes.ok && branchRes.status === 404 && parsed.repoPath.includes('/')) {
+    // 2. If `%2F`-encoded path returned 404, resolve via group listing (with subgroups) & membership-scoped search
+    if (!branchRes.ok && branchRes.status === 404 && !projectFound && parsed.repoPath.includes('/')) {
+      const projErrText = !projCall.res.ok ? await projCall.res.text().catch(() => '') : '';
       const resolved = await resolveGitlabProject({
         baseUrl,
         repoPath: parsed.repoPath,
         token,
         authMode: workingAuthMode,
+        skipDirect: !projCall.res.ok && projCall.res.status === 404,
+        directError: {
+          status: projCall.res.status || 404,
+          message: parseGitlabErrorMessage(projErrText) || '404 Project Not Found',
+        },
       });
       if (resolved.ok) {
+        projectFound = true;
+        isEmptyRepo = Boolean(resolved.project.empty_repo);
         projectIdForApi = resolved.projectIdForApi;
         defaultBranch = resolved.project.default_branch || defaultBranch;
         resolvedRepoPath = resolved.project.path_with_namespace || resolvedRepoPath;
         workingAuthMode = resolved.authMode;
+        if (
+          resolved.resolvedFromAlias &&
+          resolvedRepoPath.toLowerCase() !== parsed.repoPath.toLowerCase()
+        ) {
+          warning = `Matched GitLab project "${resolvedRepoPath}" for "${parsed.repoPath}".`;
+        }
         const retryBranch = await fetchGitlabAuthed(
           buildBranchUrl(projectIdForApi),
           token,
@@ -841,7 +1042,25 @@ export async function listGitlabRepoBranches(
           workingAuthMode
         );
         branchRes = retryBranch.res;
+      } else {
+        suggestedRepos = resolved.suggestedRepos;
+        singleRepoTokenHint = resolved.singleRepoTokenHint;
+        resolvedErrMsg = resolved.message;
       }
+    }
+
+    // Handle freshly initialized GitLab repos with zero commits cleanly
+    if (!branchRes.ok && branchRes.status === 404 && projectFound && isEmptyRepo) {
+      const resolvedDefault = defaultBranch || 'main';
+      return {
+        ok: true,
+        connected: true,
+        repo: resolvedRepoPath,
+        defaultBranch: resolvedDefault,
+        branches: searchQuery ? [] : [{ name: resolvedDefault, protected: true }],
+        source: 'gitlab-live',
+        warning: warning || 'Repository has no commits yet; showing its default branch.',
+      };
     }
 
     // 3. If authenticated request failed (401/403/404), retry unauthenticated so public GitLab repos still load
@@ -876,7 +1095,13 @@ export async function listGitlabRepoBranches(
             ? `GitLab token unauthorized (401) on ${baseUrl}: ${authErrMsg}. Check your GitLab Access Token.`
             : authStatus === 403
             ? `GitLab token forbidden (403) on ${baseUrl}: ${authErrMsg}. Ensure token has "api" or "read_api" scope.`
-            : `GitLab repository "${parsed.repoPath}" not found on ${baseUrl} (HTTP 404: ${authErrMsg}), or token lacks access to this private repo.`;
+            : projectFound
+            ? `GitLab project "${resolvedRepoPath}" was found on ${baseUrl}, but its branches returned HTTP ${authStatus} (${authErrMsg}). Verify the repository is enabled and token has "read_api" or "api" scope.`
+            : singleRepoTokenHint
+            ? `GitLab project "${parsed.repoPath}" returned 404 on ${baseUrl}. ${singleRepoTokenHint}`
+            : suggestedRepos && suggestedRepos.length > 0
+            ? `GitLab project "${parsed.repoPath}" not found on ${baseUrl}. Accessible projects found: ${suggestedRepos.slice(0, 6).join(', ')}.`
+            : `GitLab repository "${parsed.repoPath}" not found on ${baseUrl} (HTTP 404: ${resolvedErrMsg || authErrMsg}), or token lacks access to this private repo.`;
         return {
           ok: false,
           connected: false,
@@ -884,6 +1109,8 @@ export async function listGitlabRepoBranches(
           branches: DEFAULT_GITLAB_FALLBACK_BRANCHES,
           source: 'fallback',
           error: redactSecretsInText(hint, [token]),
+          ...(suggestedRepos && suggestedRepos.length > 0 ? { suggestedRepos } : {}),
+          ...(singleRepoTokenHint ? { singleRepoTokenHint } : {}),
         };
       }
     }
@@ -892,8 +1119,14 @@ export async function listGitlabRepoBranches(
       const msg = parseGitlabErrorMessage(await branchRes.text());
       const hint =
         branchRes.status === 404
-          ? token
-            ? `GitLab project "${parsed.repoPath}" not found on ${baseUrl} (404: ${msg}), or token lacks access.`
+          ? projectFound
+            ? `GitLab project "${resolvedRepoPath}" was found on ${baseUrl}, but its branches returned 404 (${msg}).`
+            : singleRepoTokenHint
+            ? `GitLab project "${parsed.repoPath}" returned 404 on ${baseUrl}. ${singleRepoTokenHint}`
+            : suggestedRepos && suggestedRepos.length > 0
+            ? `GitLab project "${parsed.repoPath}" not found on ${baseUrl}. Accessible projects found: ${suggestedRepos.slice(0, 6).join(', ')}.`
+            : token
+            ? `GitLab project "${parsed.repoPath}" not found on ${baseUrl} (404: ${resolvedErrMsg || msg}), or token lacks access.`
             : `GitLab project "${parsed.repoPath}" not found on public ${baseUrl} (404: ${msg}) — if private, enter your GitLab Access Token first.`
           : branchRes.status === 401
           ? `GitLab authentication required (401) on ${baseUrl}: ${msg}. Enter a valid GitLab Access Token.`
@@ -905,6 +1138,8 @@ export async function listGitlabRepoBranches(
         branches: DEFAULT_GITLAB_FALLBACK_BRANCHES,
         source: 'fallback',
         error: redactSecretsInText(hint, [token]),
+        ...(suggestedRepos && suggestedRepos.length > 0 ? { suggestedRepos } : {}),
+        ...(singleRepoTokenHint ? { singleRepoTokenHint } : {}),
       };
     }
 

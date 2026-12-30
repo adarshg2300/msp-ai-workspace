@@ -133,7 +133,7 @@ export function AppinventivFooter({
   branch?: string | null;
   startedAt?: string | null;
 } = {}) {
-  const displayVersion = version || process.env.NEXT_PUBLIC_APP_VERSION || '2.1.0';
+  const displayVersion = version || process.env.NEXT_PUBLIC_APP_VERSION || '2.1.1';
   const versionTitle = [
     `MSP AI Workspace v${displayVersion}`,
     commit ? `Commit: ${commit}` : null,

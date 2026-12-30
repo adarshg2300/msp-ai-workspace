@@ -1,6 +1,6 @@
 {
   "name": "msp-frontend",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "description": "MSP AI WORKSPACE — Pure Next.js 14 Frontend UI (Connected to Standalone Backend API)",
   "scripts": {

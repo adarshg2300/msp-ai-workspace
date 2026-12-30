@@ -51,7 +51,7 @@ import {
 import { isTerminalAutoRunStatus } from '@/lib/utils/taskExecutionPopup';
 import { createInitialSeedState } from '@/services/storage/seed';
 
-const DEFAULT_APP_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || '2.1.0';
+const DEFAULT_APP_VERSION = process.env.NEXT_PUBLIC_APP_VERSION || '2.1.1';
 
 const DEFAULT_PROD_LIVE: ProdLiveSnapshot = {
   loaded: false,

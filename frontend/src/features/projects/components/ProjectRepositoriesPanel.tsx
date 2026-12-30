@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -28,6 +28,7 @@ import {
   normalizeGithubRepoSlug,
   resolveFrontendGitlabBaseUrl,
 } from '@/lib/utils/github';
+import { BranchSelectCombobox } from '@/components/shared/BranchSelectCombobox';
 
 export interface DraftRepoEntry {
   key: string;
@@ -45,6 +46,10 @@ export interface DraftRepoEntry {
   branches: Array<{ name: string; protected: boolean }>;
   loadingBranches: boolean;
   branchNotice: { tone: 'ok' | 'warn' | 'error'; text: string } | null;
+  hasLiveBranches?: boolean;
+  branchDropdownTrigger?: number;
+  suggestedRepos?: string[];
+  showTokenOverride?: boolean;
 }
 
 export const REPO_ROLE_OPTIONS: Array<{
@@ -128,6 +133,10 @@ export function createEmptyDraftRepo(
     branches: [],
     loadingBranches: false,
     branchNotice: null,
+    hasLiveBranches: false,
+    branchDropdownTrigger: 0,
+    suggestedRepos: [],
+    showTokenOverride: false,
   };
 }
 
@@ -162,12 +171,24 @@ export function MultiRepoSetupBuilder({
   projectGitlabBaseUrl,
   isProd,
 }: MultiRepoSetupBuilderProps) {
+  const reposRef = useRef(repos);
+  reposRef.current = repos;
+
+  const updateByKey = (rowKey: string, patch: Partial<DraftRepoEntry>) => {
+    const next = reposRef.current.map((r) => (r.key === rowKey ? { ...r, ...patch } : r));
+    reposRef.current = next;
+    onChange(next);
+  };
+
   const updateAt = (index: number, patch: Partial<DraftRepoEntry>) => {
-    onChange(repos.map((r, i) => (i === index ? { ...r, ...patch } : r)));
+    const target = reposRef.current[index];
+    if (!target) return;
+    updateByKey(target.key, patch);
   };
 
   const handleAddRepoRow = (role?: RepositoryRole) => {
-    const usedRoles = new Set(repos.map((r) => r.role));
+    const current = reposRef.current;
+    const usedRoles = new Set(current.map((r) => r.role));
     const nextRole: RepositoryRole =
       role ??
       (!usedRoles.has('web')
@@ -177,24 +198,30 @@ export function MultiRepoSetupBuilder({
         : !usedRoles.has('mobile')
         ? 'mobile'
         : 'shared');
-    onChange([
-      ...repos,
+    const next = [
+      ...current,
       createEmptyDraftRepo(nextRole, {
         gitProvider: projectGitProvider,
       }),
-    ]);
+    ];
+    reposRef.current = next;
+    onChange(next);
   };
 
   const handleRemoveRow = (index: number) => {
-    if (repos.length <= 1) return;
-    onChange(repos.filter((_, i) => i !== index));
+    if (reposRef.current.length <= 1) return;
+    const next = reposRef.current.filter((_, i) => i !== index);
+    reposRef.current = next;
+    onChange(next);
   };
 
-  const handleLoadBranches = async (index: number) => {
-    const row = repos[index];
+  const handleLoadBranches = async (index: number, repoPathOverride?: string) => {
+    const row = reposRef.current[index];
     if (!row) return;
+    const rowKey = row.key;
+    const rawInput = (repoPathOverride ?? row.fullName).trim();
     const token = isProd ? (row.gitToken.trim() || projectGitToken?.trim() || '') : '';
-    const urlInfo = detectGitlabUrlInfo(row.fullName);
+    const urlInfo = detectGitlabUrlInfo(rawInput);
     const tokenLooksGitlab = token.replace(/^Bearer\s+/i, '').startsWith('glpat-');
     const isGitlab =
       row.gitProvider === 'gitlab' ||
@@ -202,10 +229,10 @@ export function MultiRepoSetupBuilder({
       urlInfo.isGitlab ||
       tokenLooksGitlab;
     const repoSlug = isGitlab
-      ? row.fullName.trim()
-      : normalizeGithubRepoSlug(row.fullName, defaultOwner);
+      ? rawInput
+      : normalizeGithubRepoSlug(rawInput, defaultOwner);
     if (!repoSlug) {
-      updateAt(index, {
+      updateByKey(rowKey, {
         branchNotice: {
           tone: 'error',
           text: isGitlab
@@ -217,14 +244,15 @@ export function MultiRepoSetupBuilder({
     }
 
     const gitlabUrl = isGitlab
-      ? resolveFrontendGitlabBaseUrl(row.gitlabBaseUrl || projectGitlabBaseUrl, row.fullName)
+      ? resolveFrontendGitlabBaseUrl(row.gitlabBaseUrl || projectGitlabBaseUrl, rawInput)
       : undefined;
 
-    updateAt(index, {
-      fullName: isGitlab ? row.fullName.trim() : repoSlug,
+    updateByKey(rowKey, {
+      fullName: isGitlab ? rawInput : repoSlug,
       ...(isGitlab ? { gitProvider: 'gitlab' as const, gitlabBaseUrl: gitlabUrl || '' } : {}),
       loadingBranches: true,
       branchNotice: null,
+      suggestedRepos: [],
     });
 
     try {
@@ -248,9 +276,13 @@ export function MultiRepoSetupBuilder({
         : await fetch(`/api/prod/github/branches?${qs.toString()}`, { cache: 'no-store' });
 
       const json = await res.json().catch(() => ({}));
+      const latestRow = reposRef.current.find((r) => r.key === rowKey);
+      if (!latestRow) return;
+
       if (!res.ok || !json?.ok) {
-        updateAt(index, {
+        updateByKey(rowKey, {
           loadingBranches: false,
+          hasLiveBranches: false,
           branchNotice: {
             tone: 'error',
             text: json?.error?.message || `Could not load branches (HTTP ${res.status}).`,
@@ -263,37 +295,61 @@ export function MultiRepoSetupBuilder({
         ? (json.data.branches as Array<{ name: string; protected: boolean }>)
         : [];
       const isLive = json.data?.source === 'github' || json.data?.source === 'gitlab-live';
+      const suggested = Array.isArray(json.data?.suggestedRepos)
+        ? (json.data.suggestedRepos as string[]).filter((s) => typeof s === 'string' && s.trim())
+        : [];
 
       if (isLive) {
         const names = list.map((b) => b.name);
         const detectedMaster =
           json.data?.defaultBranch ||
           names.find((n) => n === 'main' || n === 'master') ||
-          row.protectedBranch ||
+          latestRow.protectedBranch ||
           'master';
-        const detectedWorking =
-          names.find((n) => n === 'develop') ||
-          names.find((n) => n === 'dev') ||
-          names.find((n) => n !== detectedMaster && !['main', 'master'].includes(n.toLowerCase())) ||
-          row.workingBranch ||
-          'develop';
+        const existingWorkingValid =
+          latestRow.workingBranch &&
+          names.includes(latestRow.workingBranch) &&
+          !['main', 'master', detectedMaster.toLowerCase()].includes(
+            latestRow.workingBranch.toLowerCase()
+          );
+        const detectedWorking = existingWorkingValid
+          ? latestRow.workingBranch
+          : names.find((n) => n === 'develop') ||
+            names.find((n) => n === 'dev') ||
+            names.find(
+              (n) => n !== detectedMaster && !['main', 'master'].includes(n.toLowerCase())
+            ) ||
+            latestRow.workingBranch ||
+            'develop';
 
-        updateAt(index, {
+        const canonicalRepo =
+          isGitlab && typeof json.data?.repo === 'string' && json.data.repo.includes('/')
+            ? json.data.repo
+            : latestRow.fullName;
+
+        updateByKey(rowKey, {
+          fullName: canonicalRepo,
           loadingBranches: false,
           branches: list,
+          hasLiveBranches: true,
+          suggestedRepos: [],
           protectedBranch: detectedMaster,
           workingBranch: detectedWorking,
+          branchDropdownTrigger: (latestRow.branchDropdownTrigger || 0) + 1,
           branchNotice: {
             tone: json.data?.warning ? 'warn' : 'ok',
             text: json.data?.warning
               ? `Loaded ${list.length} live branch(es) from ${json.data?.repo || repoSlug} — ${json.data.warning}`
-              : `Loaded ${list.length} live branch(es) from ${json.data?.repo || repoSlug}.`,
+              : `Loaded ${list.length} live branch(es) from ${json.data?.repo || repoSlug}. Select your branch below.`,
           },
         });
       } else {
-        updateAt(index, {
+        updateByKey(rowKey, {
           loadingBranches: false,
           branches: list,
+          hasLiveBranches: false,
+          suggestedRepos: suggested,
+          ...(json.data?.singleRepoTokenHint && isProd ? { showTokenOverride: true } : {}),
           branchNotice: {
             tone: json.data?.error ? 'error' : 'warn',
             text: json.data?.error
@@ -303,8 +359,9 @@ export function MultiRepoSetupBuilder({
         });
       }
     } catch {
-      updateAt(index, {
+      updateByKey(rowKey, {
         loadingBranches: false,
+        hasLiveBranches: false,
         branchNotice: { tone: 'error', text: 'Network error fetching branches.' },
       });
     }
@@ -325,6 +382,27 @@ export function MultiRepoSetupBuilder({
         <div className="flex flex-wrap gap-1">
           <button
             type="button"
+            onClick={() => handleAddRepoRow('web')}
+            className="inline-flex items-center gap-0.5 rounded-md border border-sky-200 bg-sky-50 px-2 py-1 text-[10px] font-bold text-sky-800 hover:bg-sky-100"
+          >
+            + Web
+          </button>
+          <button
+            type="button"
+            onClick={() => handleAddRepoRow('mobile')}
+            className="inline-flex items-center gap-0.5 rounded-md border border-purple-200 bg-purple-50 px-2 py-1 text-[10px] font-bold text-purple-800 hover:bg-purple-100"
+          >
+            + Mobile
+          </button>
+          <button
+            type="button"
+            onClick={() => handleAddRepoRow('backend')}
+            className="inline-flex items-center gap-0.5 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-800 hover:bg-emerald-100"
+          >
+            + Backend
+          </button>
+          <button
+            type="button"
             data-testid="setup-add-repo-btn"
             onClick={() => handleAddRepoRow()}
             className="inline-flex items-center gap-1 rounded-md border border-blue-300 bg-blue-50 px-2.5 py-1 text-[11px] font-bold text-blue-800 hover:bg-blue-100"
@@ -336,8 +414,11 @@ export function MultiRepoSetupBuilder({
 
       <div className="space-y-2.5">
         {repos.map((row, idx) => {
-          const datalistId = `setup-repo-branches-${row.key}`;
           const badge = getRepoRoleBadge(row.role);
+          const rowIsGitlab =
+            row.gitProvider === 'gitlab' ||
+            projectGitProvider === 'gitlab' ||
+            detectGitlabUrlInfo(row.fullName).isGitlab;
           return (
             <div
               key={row.key}
@@ -356,15 +437,34 @@ export function MultiRepoSetupBuilder({
                     {idx === 0 ? ' (Primary)' : ''}
                   </span>
                 </div>
-                {repos.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveRow(idx)}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 hover:bg-rose-50"
-                  >
-                    <Trash2 className="h-3 w-3" /> Remove
-                  </button>
-                )}
+                <div className="flex items-center gap-1.5">
+                  {isProd && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateByKey(row.key, { showTokenOverride: !row.showTokenOverride })
+                      }
+                      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                        row.gitToken.trim()
+                          ? 'bg-purple-50 text-purple-700 hover:bg-purple-100'
+                          : 'text-slate-500 hover:bg-slate-100 hover:text-ink-800'
+                      }`}
+                      title="Optional per-repo access token (useful if this GitLab repo uses its own Project Access Token)"
+                    >
+                      <KeyRound className="h-3 w-3" />
+                      {row.gitToken.trim() ? 'Custom Token' : 'Repo Token'}
+                    </button>
+                  )}
+                  {repos.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveRow(idx)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 hover:bg-rose-50"
+                    >
+                      <Trash2 className="h-3 w-3" /> Remove
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="mt-2 grid grid-cols-2 gap-2">
@@ -412,7 +512,9 @@ export function MultiRepoSetupBuilder({
 
               <div className="mt-2">
                 <label className="block text-[10px] font-bold text-ink-700">
-                  Repository (owner/repo or URL) *
+                  {rowIsGitlab
+                    ? 'GitLab Project Path (group/project or full URL) *'
+                    : 'Repository (owner/repo or URL) *'}
                 </label>
                 <div className="mt-0.5 flex gap-1.5">
                   <input
@@ -424,6 +526,7 @@ export function MultiRepoSetupBuilder({
                       const info = detectGitlabUrlInfo(val);
                       updateAt(idx, {
                         fullName: val,
+                        suggestedRepos: [],
                         ...(info.isGitlab
                           ? {
                               gitProvider: 'gitlab' as const,
@@ -436,7 +539,7 @@ export function MultiRepoSetupBuilder({
                       });
                     }}
                     placeholder={
-                      row.gitProvider === 'gitlab' || projectGitProvider === 'gitlab'
+                      rowIsGitlab
                         ? 'group/project or https://gitlab.com/group/project'
                         : defaultOwner
                         ? `${defaultOwner}/app-${row.role}`
@@ -469,42 +572,78 @@ export function MultiRepoSetupBuilder({
                     {row.branchNotice.text}
                   </p>
                 )}
+                {row.suggestedRepos && row.suggestedRepos.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] font-semibold text-ink-600">
+                      Accessible projects:
+                    </span>
+                    {row.suggestedRepos.map((repoPath) => (
+                      <button
+                        key={repoPath}
+                        type="button"
+                        onClick={() => void handleLoadBranches(idx, repoPath)}
+                        className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-800 hover:bg-blue-100"
+                      >
+                        {repoPath}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
+
+              {isProd && row.showTokenOverride && (
+                <div className="mt-2 rounded-md border border-purple-200 bg-purple-50/50 p-2">
+                  <label className="block text-[10px] font-bold text-purple-900">
+                    Per-Repo Access Token Override (optional — AES-256-GCM encrypted)
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={row.gitToken}
+                    onChange={(e) => updateAt(idx, { gitToken: e.target.value })}
+                    placeholder="Leave blank to inherit Project token, or paste this repo's glpat-... / ghp_... token"
+                    className="mt-1 w-full rounded-md border border-purple-200 bg-white px-2 py-1 font-mono text-[11px]"
+                  />
+                </div>
+              )}
 
               <div className="mt-2 grid grid-cols-2 gap-2">
                 <div>
                   <label className="block text-[10px] font-bold text-rose-800">
                     Protected Master *
                   </label>
-                  <input
+                  <BranchSelectCombobox
                     required
-                    type="text"
-                    list={datalistId}
+                    size="sm"
+                    variant="protected"
                     value={row.protectedBranch}
-                    onChange={(e) => updateAt(idx, { protectedBranch: e.target.value })}
+                    onChange={(nextVal) => updateAt(idx, { protectedBranch: nextVal })}
+                    branches={row.branches}
+                    hasLiveBranches={Boolean(row.hasLiveBranches)}
+                    loading={row.loadingBranches}
                     placeholder="master or main"
-                    className="mt-0.5 w-full rounded-md border border-rose-200 bg-rose-50/40 px-2 py-1 font-mono text-[11px]"
+                    dataTestId={`setup-repo-protected-branch-${idx}`}
                   />
                 </div>
                 <div>
                   <label className="block text-[10px] font-bold text-emerald-800">
                     Working PR Branch *
                   </label>
-                  <input
+                  <BranchSelectCombobox
                     required
-                    type="text"
-                    list={datalistId}
+                    size="sm"
+                    variant="working"
                     value={row.workingBranch}
-                    onChange={(e) => updateAt(idx, { workingBranch: e.target.value })}
+                    onChange={(nextVal) => updateAt(idx, { workingBranch: nextVal })}
+                    branches={row.branches}
+                    protectedBranchName={row.protectedBranch}
+                    hasLiveBranches={Boolean(row.hasLiveBranches)}
+                    loading={row.loadingBranches}
+                    autoOpenTrigger={row.branchDropdownTrigger || 0}
                     placeholder="develop"
-                    className="mt-0.5 w-full rounded-md border border-emerald-200 bg-emerald-50/40 px-2 py-1 font-mono text-[11px]"
+                    dataTestId={`setup-repo-working-branch-${idx}`}
                   />
                 </div>
-                <datalist id={datalistId}>
-                  {row.branches.map((b) => (
-                    <option key={b.name} value={b.name} />
-                  ))}
-                </datalist>
               </div>
 
               <div className="mt-2 grid grid-cols-2 gap-2">
@@ -593,6 +732,9 @@ export function ProjectRepositoriesPanel({
   const [saving, setSaving] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [modalBranches, setModalBranches] = useState<Array<{ name: string; protected: boolean }>>([]);
+  const [modalHasLiveBranches, setModalHasLiveBranches] = useState(false);
+  const [modalBranchDropdownTrigger, setModalBranchDropdownTrigger] = useState(0);
+  const [modalSuggestedRepos, setModalSuggestedRepos] = useState<string[]>([]);
   const [loadingModalBranches, setLoadingModalBranches] = useState(false);
   const [modalBranchNotice, setModalBranchNotice] = useState<{
     tone: 'ok' | 'warn' | 'error';
@@ -627,6 +769,9 @@ export function ProjectRepositoriesPanel({
     setClearGitToken(false);
     setIsDefault(project.repositories.length === 0);
     setModalBranches([]);
+    setModalHasLiveBranches(false);
+    setModalBranchDropdownTrigger(0);
+    setModalSuggestedRepos([]);
     setModalBranchNotice(null);
     setModalError(null);
     setModalMode('add');
@@ -653,19 +798,26 @@ export function ProjectRepositoriesPanel({
     setClearGitToken(false);
     setIsDefault(Boolean(repo.isDefault));
     setModalBranches([]);
+    setModalHasLiveBranches(false);
+    setModalBranchDropdownTrigger(0);
+    setModalSuggestedRepos([]);
     setModalBranchNotice(null);
     setModalError(null);
     setModalMode('edit');
   };
 
-  const handleLoadModalBranches = async () => {
-    const urlInfo = detectGitlabUrlInfo(fullName);
+  const handleLoadModalBranches = async (repoPathOverride?: string) => {
+    const rawName = (repoPathOverride ?? fullName).trim();
+    if (repoPathOverride) {
+      setFullName(rawName);
+    }
+    const urlInfo = detectGitlabUrlInfo(rawName);
     const tokenTrimmed = isProd ? gitToken.trim() : '';
     const tokenLooksGitlab = tokenTrimmed.replace(/^Bearer\s+/i, '').startsWith('glpat-');
     const isGitlab = gitProvider === 'gitlab' || urlInfo.isGitlab || tokenLooksGitlab;
     const repoSlug = isGitlab
-      ? fullName.trim()
-      : normalizeGithubRepoSlug(fullName, defaultOwner);
+      ? rawName
+      : normalizeGithubRepoSlug(rawName, defaultOwner);
     if (!repoSlug) {
       setModalBranchNotice({
         tone: 'error',
@@ -679,7 +831,7 @@ export function ProjectRepositoriesPanel({
     const effectiveGitlabUrl = isGitlab
       ? resolveFrontendGitlabBaseUrl(
           gitlabBaseUrl || project.integrationConfig?.gitlabBaseUrl,
-          fullName
+          rawName
         )
       : undefined;
 
@@ -690,6 +842,7 @@ export function ProjectRepositoriesPanel({
 
     setLoadingModalBranches(true);
     setModalBranchNotice(null);
+    setModalSuggestedRepos([]);
     try {
       const res = await fetch('/api/prod/github/branches', {
         method: 'POST',
@@ -705,6 +858,7 @@ export function ProjectRepositoriesPanel({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.ok) {
+        setModalHasLiveBranches(false);
         setModalBranchNotice({
           tone: 'error',
           text: json?.error?.message || `Could not fetch branches (HTTP ${res.status}).`,
@@ -716,7 +870,11 @@ export function ProjectRepositoriesPanel({
         ? (json.data.branches as Array<{ name: string; protected: boolean }>)
         : [];
       const isLive = json.data?.source === 'github' || json.data?.source === 'gitlab-live';
+      const suggested = Array.isArray(json.data?.suggestedRepos)
+        ? (json.data.suggestedRepos as string[]).filter((s) => typeof s === 'string' && s.trim())
+        : [];
       setModalBranches(list);
+      setModalHasLiveBranches(isLive);
 
       if (isLive) {
         const names = list.map((b) => b.name);
@@ -724,20 +882,35 @@ export function ProjectRepositoriesPanel({
           json.data?.defaultBranch ||
           names.find((n) => n === 'main' || n === 'master') ||
           protectedBranch;
-        const detectedWorking =
-          names.find((n) => n === 'develop') ||
-          names.find((n) => n === 'dev') ||
-          names.find((n) => n !== detectedMaster && !['main', 'master'].includes(n.toLowerCase())) ||
-          workingBranch;
+        const existingWorkingValid =
+          workingBranch &&
+          names.includes(workingBranch) &&
+          !['main', 'master', (detectedMaster || '').toLowerCase()].includes(
+            workingBranch.toLowerCase()
+          );
+        const detectedWorking = existingWorkingValid
+          ? workingBranch
+          : names.find((n) => n === 'develop') ||
+            names.find((n) => n === 'dev') ||
+            names.find(
+              (n) => n !== detectedMaster && !['main', 'master'].includes(n.toLowerCase())
+            ) ||
+            workingBranch;
+        if (isGitlab && typeof json.data?.repo === 'string' && json.data.repo.includes('/')) {
+          setFullName(json.data.repo);
+        }
         if (detectedMaster) setProtectedBranch(detectedMaster);
         if (detectedWorking) setWorkingBranch(detectedWorking);
+        setModalSuggestedRepos([]);
+        setModalBranchDropdownTrigger((c) => c + 1);
         setModalBranchNotice({
           tone: json.data?.warning ? 'warn' : 'ok',
           text: json.data?.warning
             ? `Loaded ${list.length} live branch(es) from ${json.data?.repo || repoSlug} — ${json.data.warning}`
-            : `Loaded ${list.length} live branch(es) from ${json.data?.repo || repoSlug}.`,
+            : `Loaded ${list.length} live branch(es) from ${json.data?.repo || repoSlug}. Select your branch below.`,
         });
       } else {
+        setModalSuggestedRepos(suggested);
         setModalBranchNotice({
           tone: json.data?.error ? 'error' : 'warn',
           text: json.data?.error
@@ -746,6 +919,7 @@ export function ProjectRepositoriesPanel({
         });
       }
     } catch {
+      setModalHasLiveBranches(false);
       setModalBranchNotice({ tone: 'error', text: 'Network error fetching branches.' });
     } finally {
       setLoadingModalBranches(false);
@@ -1164,6 +1338,24 @@ export function ProjectRepositoriesPanel({
                 </p>
               )}
 
+              {modalSuggestedRepos.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] font-semibold text-ink-600">
+                    Accessible projects:
+                  </span>
+                  {modalSuggestedRepos.map((repoPath) => (
+                    <button
+                      key={repoPath}
+                      type="button"
+                      onClick={() => void handleLoadModalBranches(repoPath)}
+                      className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-800 hover:bg-blue-100"
+                    >
+                      {repoPath}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {gitProvider === 'gitlab' && (
                 <div>
                   <label className="block font-bold text-ink-800">GitLab Base URL</label>
@@ -1180,33 +1372,36 @@ export function ProjectRepositoriesPanel({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-bold text-rose-800">Protected Master Branch *</label>
-                  <input
+                  <BranchSelectCombobox
                     required
-                    type="text"
-                    list="repo-modal-branches-datalist"
+                    size="md"
+                    variant="protected"
                     value={protectedBranch}
-                    onChange={(e) => setProtectedBranch(e.target.value)}
+                    onChange={setProtectedBranch}
+                    branches={modalBranches}
+                    hasLiveBranches={modalHasLiveBranches}
+                    loading={loadingModalBranches}
                     placeholder="master or main"
-                    className="mt-1 w-full rounded-lg border border-rose-200 bg-rose-50/40 px-3 py-2 font-mono"
+                    dataTestId="repo-modal-protected-branch"
                   />
                 </div>
                 <div>
                   <label className="block font-bold text-emerald-800">Working / Target PR Branch *</label>
-                  <input
+                  <BranchSelectCombobox
                     required
-                    type="text"
-                    list="repo-modal-branches-datalist"
+                    size="md"
+                    variant="working"
                     value={workingBranch}
-                    onChange={(e) => setWorkingBranch(e.target.value)}
+                    onChange={setWorkingBranch}
+                    branches={modalBranches}
+                    protectedBranchName={protectedBranch}
+                    hasLiveBranches={modalHasLiveBranches}
+                    loading={loadingModalBranches}
+                    autoOpenTrigger={modalBranchDropdownTrigger}
                     placeholder="develop"
-                    className="mt-1 w-full rounded-lg border border-emerald-200 bg-emerald-50/40 px-3 py-2 font-mono"
+                    dataTestId="repo-modal-working-branch"
                   />
                 </div>
-                <datalist id="repo-modal-branches-datalist">
-                  {modalBranches.map((b) => (
-                    <option key={b.name} value={b.name} />
-                  ))}
-                </datalist>
               </div>
 
               <div>
